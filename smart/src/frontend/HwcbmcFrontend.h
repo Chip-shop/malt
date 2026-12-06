@@ -31,6 +31,11 @@ struct HwcbmcOptions {
 
 struct ElaboratedInstance {
     std::string path;  // Dotted path below the top.
+    // The same instance as an SV hierarchical reference below the top, each
+    // segment escaped and each generate-loop index outside the escape:
+    // `\lane [0].\u `. A simulator resolves it, so SMART never spells a
+    // simulator's internal names.
+    std::string reference;
     std::string module;
     std::vector<FreeReg> freeRegs;
     std::vector<std::string> inputs;

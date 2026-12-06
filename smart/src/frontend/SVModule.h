@@ -30,6 +30,14 @@ struct FreeReg {
     std::string name;
 };
 
+// A variable the top module declares itself, as the elaborating frontend sees
+// it. The fuzzer hashes these as the design's state.
+struct Variable {
+    std::string name;
+    int width;
+    bool isPort;  // an output port; inputs are never listed
+};
+
 struct ResetInfo {
     std::string signal;
     int active;        // 1 = active high, 0 = active low
@@ -44,8 +52,19 @@ struct ModuleInfo {
     std::vector<FreeReg> freeRegs;
     bool hasAssume = false;
 
+    // Filled only by the hw-cbmc frontends: the top's own non-input scalar
+    // variables of at most 64 bits, sorted by name.
+    std::vector<Variable> variables;
+
     std::vector<Port> inputs() const;
 };
+
+// `name` as an SV escaped identifier. Escaping is always legal: `\u ` and `u`
+// are the same identifier (IEEE 1800-2017 5.6.1), so a generated hierarchical
+// reference never has to decide which names need it.
+inline std::string escapedIdentifier(const std::string& name) {
+    return "\\" + name + " ";
+}
 
 // Parse module `top` out of SystemVerilog source `text`.
 // Throws std::runtime_error("module '<top>' not found") when absent

@@ -9,21 +9,14 @@
 // (gen_bench.render_sim_py), not the language it is written in.
 
 #include "Harness.h"
-#include "../helper/Shell.h"
 
 #include <algorithm>
-#include <cctype>
-#include <filesystem>
-#include <fstream>
-#include <map>
 #include <sstream>
-#include <system_error>
+#include <utility>
 
 namespace smart {
 namespace simgen {
 namespace {
-
-namespace fs = std::filesystem;
 
 int effectiveWidth(int width) { return width > 0 ? width : 1; }
 
@@ -36,10 +29,62 @@ std::string randomDraw(int width) {
     return "(::random() & ((1u << " + std::to_string(w) + ") - 1u))";
 }
 
-// Internal free registers are reached through Verilator's flattened public
-// names: --public-flat-rw exposes them on the root as <top>__DOT__<name>.
-std::string freeRegRef(const std::string& top, const std::string& name) {
-    return "top->rootp->" + top + "__DOT__" + name;
+// The bound driver's names. Only these are SMART's own; the design's are left
+// to Verilator. options.driverTag keeps them apart from the design's names.
+std::string driverModule(const HarnessOptions& options) {
+    return "smart_harness_drive" + options.driverTag;
+}
+std::string driverInstance(const HarnessOptions& options) {
+    return "smart_drive" + options.driverTag;
+}
+// The exported DPI functions that copy the driver's signals into the
+// design's free registers of one kind: anyconst once, anyseq every cycle.
+std::string driverApply(const HarnessOptions& options, const std::string& kind) {
+    return driverInstance(options) + "_" + kind;
+}
+std::string freeRegSignal(const HarnessOptions& options, std::size_t index) {
+    return "smart" + options.driverTag + "_fr" + std::to_string(index);
+}
+std::string stateSignal(const HarnessOptions& options, std::size_t index) {
+    return "smart" + options.driverTag + "_st" + std::to_string(index);
+}
+// A driver signal as C++ on the model's root.
+std::string driverRef(const std::string& top, const HarnessOptions& options,
+                      const std::string& signal) {
+    return "top->rootp->" + top + "__DOT__" + driverInstance(options) + "__DOT__" + signal;
+}
+
+// The state vector the harness hashes, in order. Explicit signals win; the
+// fuzz policy uses the top's own variables, because one output port is far
+// too coarse to steer a search. Otherwise nothing reads the hash, and outputs
+// plus the free registers' driven values keep it cheap.
+bool hashesOutputsOnly(const frontend::ModuleInfo& info, const HarnessOptions& options) {
+    return options.stateSignals.empty() &&
+           !(options.policy == TracePolicy::Fuzz && !info.variables.empty());
+}
+
+std::vector<StateSignal> hashedState(const frontend::ModuleInfo& info,
+                                     const HarnessOptions& options) {
+    if (!options.stateSignals.empty()) return options.stateSignals;
+    std::vector<StateSignal> state;
+    if (!hashesOutputsOnly(info, options)) {
+        for (const auto& variable : info.variables)
+            state.push_back({variable.name, variable.isPort, variable.width});
+        return state;
+    }
+    for (const auto& port : info.ports)
+        if (port.dir == "output" && port.width <= 64)
+            state.push_back({port.name, true, port.width});
+    return state;
+}
+
+// Internal (non-port) signals of the hashed state; each gets a smart_stN.
+std::vector<StateSignal> internalState(const frontend::ModuleInfo& info,
+                                       const HarnessOptions& options) {
+    std::vector<StateSignal> internal;
+    for (const auto& signal : hashedState(info, options))
+        if (!signal.isPort) internal.push_back(signal);
+    return internal;
 }
 
 // Wrap a drive in "use the scripted value if the stimulus file still has one".
@@ -88,190 +133,6 @@ const SignalSpec* specFor(const HarnessOptions& options, const std::string& name
 
 }  // namespace
 
-
-// --- state signal enumeration ------------------------------------------------
-//
-// `verilator --xml-only` elaborates and dumps the AST without compiling, which
-// is the cheapest way to learn what signals a design has. We want the top
-// module's outputs and internals: the driven inputs are excluded on purpose,
-// because a state vector containing them is dominated by the stimulus itself
-// and tells a search nothing about where the design went.
-namespace {
-
-// The generated XML is regular, so a scan beats pulling in an XML library.
-std::string attribute(const std::string& tag, const std::string& name) {
-    const auto key = name + "=\"";
-    const auto at = tag.find(key);
-    if (at == std::string::npos) return {};
-    const auto from = at + key.size();
-    const auto to = tag.find('"', from);
-    if (to == std::string::npos) return {};
-    return tag.substr(from, to - from);
-}
-
-}  // namespace
-
-namespace {
-
-// Run `verilator --xml-only` and return the XML, or empty on failure.
-std::string elaborateXml(const std::vector<std::string>& designFiles,
-                         const std::string& top, const std::string& verilator,
-                         const std::string& scratchDir, bool refresh = false) {
-    if (designFiles.empty()) return {};
-    std::error_code error;
-    fs::create_directories(scratchDir, error);
-
-    // Two callers want this — the instance list and the state signals — and
-    // elaborating twice is pure waste. The XML is written into the workdir, so
-    // reuse it when it is already there.
-    const auto cached = scratchDir + "/xml/V" + top + ".xml";
-    if (!refresh && fs::exists(cached, error)) {
-        std::ifstream in(cached);
-        if (in)
-            return std::string((std::istreambuf_iterator<char>(in)),
-                               std::istreambuf_iterator<char>());
-    }
-
-    std::ostringstream command;
-    command << helper::shellQuote(verilator)
-            << " --xml-only -Wno-fatal --top-module " << helper::shellQuote(top)
-            << " --Mdir " << helper::shellQuote(scratchDir + "/xml");
-    for (const auto& file : designFiles)
-        command << " " << helper::shellQuote(file);
-    command << " > /dev/null 2>&1";
-    if (std::system(command.str().c_str()) != 0) return {};
-
-    std::ifstream in(scratchDir + "/xml/V" + top + ".xml");
-    if (!in) return {};
-    return std::string((std::istreambuf_iterator<char>(in)),
-                       std::istreambuf_iterator<char>());
-}
-
-}  // namespace
-
-std::vector<Instance> enumerateInstances(
-    const std::vector<std::string>& designFiles, const std::string& top,
-    const std::string& verilator, const std::string& scratchDir) {
-    std::vector<Instance> instances;
-    const auto xml = elaborateXml(designFiles, top, verilator, scratchDir, true);
-    if (xml.empty()) return instances;
-
-    for (std::size_t at = xml.find("<cell "); at != std::string::npos;
-         at = xml.find("<cell ", at + 1)) {
-        const auto end = xml.find('>', at);
-        if (end == std::string::npos) break;
-        const auto tag = xml.substr(at, end - at);
-
-        Instance instance;
-        instance.hierarchy = attribute(tag, "hier");
-        if (instance.hierarchy.empty()) continue;
-        // The top names itself; it is not an instance of anything.
-        if (instance.hierarchy == top) continue;
-        // The XML cell path uses the same bracket encoding as the C++ member.
-        instance.verilogHierarchy = instance.hierarchy;
-        for (const auto& [encoded, bracket] :
-             {std::pair<std::string, char>{"__BRA__", '['}, {"__KET__", ']'}}) {
-            std::size_t offset = 0;
-            while ((offset = instance.verilogHierarchy.find(encoded, offset)) != std::string::npos) {
-                instance.verilogHierarchy.replace(offset, encoded.size(), 1, bracket);
-                ++offset;
-            }
-        }
-        instance.module = attribute(tag, "submodname");
-        const auto specialization = instance.module.find("__");
-        if (specialization != std::string::npos)
-            instance.module.resize(specialization);
-        instances.push_back(std::move(instance));
-    }
-    return instances;
-}
-
-std::vector<StateSignal> enumerateStateSignals(
-    const std::vector<std::string>& designFiles, const std::string& top,
-    const std::string& verilator, const std::string& scratchDir) {
-    std::vector<StateSignal> signals;
-    const auto xml = elaborateXml(designFiles, top, verilator, scratchDir);
-    if (xml.empty()) return signals;
-
-    // dtype id -> width. A basicdtype with no left/right is one bit.
-    std::map<std::string, int> widths;
-    for (std::size_t at = xml.find("<basicdtype"); at != std::string::npos;
-         at = xml.find("<basicdtype", at + 1)) {
-        const auto end = xml.find('>', at);
-        if (end == std::string::npos) break;
-        const auto tag = xml.substr(at, end - at);
-        const auto id = attribute(tag, "id");
-        if (id.empty()) continue;
-        const auto left = attribute(tag, "left"), right = attribute(tag, "right");
-        int width = 1;
-        if (!left.empty() && !right.empty()) {
-            try {
-                width = std::stoi(left) - std::stoi(right) + 1;
-            } catch (const std::exception&) {
-                width = 1;
-            }
-        }
-        widths[id] = width;
-    }
-
-    // Only the module marked topModule="1"; a submodule's signals are not
-    // reachable through the flat accessors we generate.
-    const auto topAt = xml.find("topModule=\"1\"");
-    if (topAt == std::string::npos) return signals;
-    const auto scopeEnd = xml.find("</module>", topAt);
-
-    // Only direct declarations can be accessed with <top>__DOT__<name>.
-    // In particular, generate blocks contain genvars and localparams which
-    // may appear as scalar <var> nodes but never become C++ members.
-    std::size_t depth = 0;
-    std::size_t cursor = xml.find('>', topAt) + 1;
-    for (;;) {
-        const auto at = xml.find('<', cursor);
-        if (at == std::string::npos || at >= scopeEnd) break;
-        const auto end = xml.find('>', at);
-        if (end == std::string::npos) break;
-        cursor = end + 1;
-        if (xml[at + 1] == '/') {
-            if (depth == 0) break;
-            --depth;
-            continue;
-        }
-        const bool directVariable = depth == 0 && xml.compare(at, 5, "<var ") == 0;
-        if (xml[end - 1] != '/') ++depth;
-        if (!directVariable) continue;
-        const auto tag = xml.substr(at, end - at);
-        if (!attribute(tag, "param").empty() || !attribute(tag, "localparam").empty())
-            continue;
-        const auto name = attribute(tag, "name");
-        const auto dir = attribute(tag, "dir");
-        if (name.empty() || dir == "input") continue;
-        // Verilator's own temporaries (__VdfgTmp_*, __Vtask*, ...) appear in
-        // the AST but are not emitted as members of the root class, so naming
-        // one produces code that does not compile. They are not design state
-        // in any case.
-        if (name.rfind("__", 0) == 0) continue;
-
-        const auto found = widths.find(attribute(tag, "dtype_id"));
-        // Only a direct basicdtype has a scalar C++ accessor. Unpacked arrays,
-        // structs and other aggregate dtypes are represented by wrapper types
-        // such as VlUnpacked and cannot be cast to long long by the generated
-        // state hasher. Conservatively omitting them affects only the fuzzing
-        // score; treating an unknown dtype as a one-bit scalar breaks the whole
-        // Verilator build (axis_fifo's mem used to do exactly that).
-        if (found == widths.end()) continue;
-
-        StateSignal signal;
-        signal.name = name;
-        signal.isPort = !dir.empty();
-        signal.width = found->second;
-        // Wider than a QData has no plain integral accessor; hashing it would
-        // not compile. Rare for control state, and skipping is honest.
-        if (signal.width > 64) continue;
-        signals.push_back(signal);
-    }
-    return signals;
-}
-
 DrivenWidths drivenWidths(const frontend::ModuleInfo& info,
                           const HarnessOptions& options) {
     DrivenWidths widths;
@@ -300,6 +161,78 @@ DrivenWidths drivenWidths(const frontend::ModuleInfo& info,
     return widths;
 }
 
+std::string renderDriver(const frontend::ModuleInfo& info,
+                         const HarnessOptions& options) {
+    struct Reg { std::string reference, kind; int width; };
+    std::vector<Reg> regs;
+    for (const auto& reg : info.freeRegs)
+        regs.push_back({frontend::escapedIdentifier(reg.name), reg.kind, effectiveWidth(reg.width)});
+    for (const auto& reg : options.hierFreeRegs)
+        regs.push_back({reg.reference, reg.kind, effectiveWidth(reg.width)});
+    const auto internal = internalState(info, options);
+    if (regs.empty() && internal.empty()) return {};
+
+    // Bound into the top, the driver names the top's scope by the top's own
+    // name: IEEE 1800-2017 23.8 resolves `top.x` upwards from the bound
+    // instance. It is excluded from the trace, so the VCD is the design's.
+    //
+    // The harness writes the driver's signals and then calls the exported
+    // function of that kind, before eval(), at the points where it used to
+    // write the registers themselves: anyconst once, before the design's
+    // initial blocks run; anyseq every cycle. A register is written only then,
+    // as before, so a design's own initializer is not overwritten later.
+    const auto top = frontend::escapedIdentifier(info.top);
+    std::ostringstream os;
+    os << "// Auto-generated by SMART (simgen/Verilator.cpp) - do not edit.\n"
+       << "// Drives free registers and exposes state for the C++ harness.\n"
+       << "/*verilator tracing_off*/\n"
+       << "module " << driverModule(options) << ";\n";
+    for (std::size_t i = 0; i < regs.size(); ++i)
+        os << "  logic [" << regs[i].width - 1 << ":0] " << freeRegSignal(options, i)
+           << " /*verilator public_flat_rw*/;\n";
+    for (std::size_t i = 0; i < internal.size(); ++i)
+        os << "  logic [63:0] " << stateSignal(options, i) << " /*verilator public_flat_rw*/;\n";
+    for (const std::string kind : {"anyconst", "anyseq"}) {
+        if (std::none_of(regs.begin(), regs.end(),
+                         [&](const Reg& reg) { return reg.kind == kind; }))
+            continue;
+        const auto function = driverApply(options, kind);
+        os << "  export \"DPI-C\" function " << function << ";\n"
+           << "  function void " << function << "();\n";
+        for (std::size_t i = 0; i < regs.size(); ++i)
+            if (regs[i].kind == kind)
+                os << "    " << top << "." << regs[i].reference << " = "
+                   << freeRegSignal(options, i) << ";\n";
+        os << "  endfunction\n";
+    }
+    for (std::size_t i = 0; i < internal.size(); ++i)
+        os << "  assign " << stateSignal(options, i) << " = 64'(" << top << "."
+           << frontend::escapedIdentifier(internal[i].name) << ");\n";
+    os << "endmodule\n"
+       << "/*verilator tracing_on*/\n"
+       << "bind " << top << " " << driverModule(options) << " " << driverInstance(options)
+       << " ();\n";
+    return os.str();
+}
+
+std::string driverTagFor(const std::vector<std::string>& sources) {
+    for (int n = 0;; ++n) {
+        HarnessOptions candidate;
+        candidate.driverTag = n == 0 ? "" : std::to_string(n);
+        // Prefixes of every driver name: module, instance (and the DPI
+        // functions, which extend it), and the signals.
+        const std::vector<std::string> names{driverModule(candidate), driverInstance(candidate),
+                                             "smart" + candidate.driverTag + "_fr",
+                                             "smart" + candidate.driverTag + "_st"};
+        const bool used = std::any_of(sources.begin(), sources.end(), [&](const auto& text) {
+            return std::any_of(names.begin(), names.end(), [&](const auto& name) {
+                return text.find(name) != std::string::npos;
+            });
+        });
+        if (!used) return candidate.driverTag;
+    }
+}
+
 std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
                                    const HarnessOptions& options) {
     const auto clock = options.clock.empty()
@@ -310,13 +243,20 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
                              : std::optional<frontend::ResetInfo>();
 
     const std::string model = "V" + info.top;
-    // The root header is what makes <top>__DOT__<name> a complete type. Free
-    // registers need it, and so does any internal signal in the state vector.
-    const bool needsRoot =
-        !info.freeRegs.empty() || !options.hierFreeRegs.empty() ||
-        std::any_of(options.stateSignals.begin(), options.stateSignals.end(),
-                    [](const StateSignal& s) { return !s.isPort; });
-    const bool hasFreeRegs = needsRoot;
+    // The root header makes the driver's members a complete type.
+    const bool hasDriver = !renderDriver(info, options).empty();
+    // Free register i is driven through the driver's smart_fr<i>.
+    const auto freeRegTarget = [&](std::size_t index) {
+        return driverRef(info.top, options, freeRegSignal(options, index));
+    };
+    const bool hasFreeRegs = !info.freeRegs.empty() || !options.hierFreeRegs.empty();
+    const auto hasKind = [&](const char* kind) {
+        const auto of = [&](const auto& reg) { return reg.kind == kind; };
+        return std::any_of(info.freeRegs.begin(), info.freeRegs.end(), of) ||
+               std::any_of(options.hierFreeRegs.begin(), options.hierFreeRegs.end(), of);
+    };
+    const bool hasConst = hasKind("anyconst"), hasSeq = hasKind("anyseq");
+    const std::size_t hierBase = info.freeRegs.size();
 
     std::ostringstream os;
     os << "// Auto-generated by SMART (simgen/Verilator.cpp) — do not edit.\n"
@@ -326,7 +266,8 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
        << "#include <verilated.h>\n"
        << "#include <verilated_vcd_c.h>\n"
        << "#include \"" << model << ".h\"\n";
-    if (hasFreeRegs) os << "#include \"" << model << "___024root.h\"\n";
+    if (hasDriver) os << "#include \"" << model << "___024root.h\"\n";
+    if (hasFreeRegs) os << "#include \"" << model << "__Dpi.h\"\n";
     os << "#include <cstdlib>\n"
        << "#include <fstream>\n"
        << "#include <set>\n"
@@ -371,7 +312,12 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
        << "    " << model << "* top = new " << model << ";\n"
        << "    VerilatedVcdC* trace = new VerilatedVcdC;\n"
        << "    if (dump) { top->trace(trace, 99); trace->open(vcdPath.c_str()); }\n"
-       << "    ::srandom(seed);\n\n"
+       << "    ::srandom(seed);\n\n";
+    if (hasFreeRegs)
+        os << "    // The driver's exported functions run in the driver's scope.\n"
+           << "    svSetScope(svGetScopeFromName(\"TOP." << info.top << "."
+           << driverInstance(options) << "\"));\n\n";
+    os
        << "    auto randomWord = [] {\n"
        << "        const auto lo = static_cast<QData>(::random());\n"
        << "        const auto mid = static_cast<QData>(::random());\n"
@@ -381,22 +327,26 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
 
     // anyconst: drawn once, before anything runs. These consume the first
     // entries of the stimulus file, so a fuzzer writes them ahead of cycle 0.
-    for (const auto& reg : info.freeRegs) {
+    for (std::size_t i = 0; i < info.freeRegs.size(); ++i) {
+        const auto& reg = info.freeRegs[i];
         if (reg.kind != "anyconst") continue;
-        const auto target = freeRegRef(info.top, reg.name);
+        const auto target = freeRegTarget(i);
         os << scripted(target,
                        driveLine(target, reg.width, specFor(options, reg.name),
                                  "      "),
                        "    ");
     }
-    for (const auto& reg : options.hierFreeRegs) {
+    for (std::size_t i = 0; i < options.hierFreeRegs.size(); ++i) {
+        const auto& reg = options.hierFreeRegs[i];
         if (reg.kind != "anyconst") continue;
-        const auto target = "top->rootp->" + reg.flatPath;
+        const auto target = freeRegTarget(hierBase + i);
         os << scripted(target,
                        driveLine(target, reg.width, specFor(options, reg.name),
                                  "      "),
                        "    ");
     }
+
+    if (hasConst) os << "    " << driverApply(options, "anyconst") << "();\n";
 
     std::vector<frontend::Port> driven;
     for (const auto& port : info.inputs()) {
@@ -427,22 +377,26 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
                        driveLine("top->" + port.name, port.width,
                                  specFor(options, port.name), "          "),
                        "        ");
-    for (const auto& reg : info.freeRegs) {
+    for (std::size_t i = 0; i < info.freeRegs.size(); ++i) {
+        const auto& reg = info.freeRegs[i];
         if (reg.kind != "anyseq") continue;
-        const auto target = freeRegRef(info.top, reg.name);
+        const auto target = freeRegTarget(i);
         os << scripted(target,
                        driveLine(target, reg.width, specFor(options, reg.name),
                                  "          "),
                        "        ");
     }
-    for (const auto& reg : options.hierFreeRegs) {
+    for (std::size_t i = 0; i < options.hierFreeRegs.size(); ++i) {
+        const auto& reg = options.hierFreeRegs[i];
         if (reg.kind != "anyseq") continue;
-        const auto target = "top->rootp->" + reg.flatPath;
+        const auto target = freeRegTarget(hierBase + i);
         os << scripted(target,
                        driveLine(target, reg.width, specFor(options, reg.name),
                                  "          "),
                        "        ");
     }
+
+    if (hasSeq) os << "        " << driverApply(options, "anyseq") << "();\n";
 
     if (clock) {
         // One full clock period per cycle, sampled on both edges so the trace
@@ -459,27 +413,17 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
     // What the fuzzer scores a sequence by: how many distinct states the run
     // visits. Uniform random stimulus tends to revisit a small corner of a
     // control FSM, and a state never visited cannot appear in a constraint.
-    //
-    // The vector is the observable state -- output ports and free registers.
-    // It is a PROXY: internal registers with no port of their own are only
-    // counted where they show through. Widening it means naming internal
-    // signals, which ModuleInfo does not currently carry.
+    // See hashedState for what the vector holds.
     {
         std::vector<std::string> observed;
-        if (!options.stateSignals.empty()) {
-            // Enumerated from the design, so internal registers count too.
-            for (const auto& signal : options.stateSignals)
-                observed.push_back(signal.isPort
-                                       ? "top->" + signal.name
-                                       : freeRegRef(info.top, signal.name));
-        } else {
-            for (const auto& port : info.ports)
-                if (port.dir == "output" && port.width <= 64)
-                    observed.push_back("top->" + port.name);
-            for (const auto& reg : info.freeRegs)
-                if (reg.width <= 64)
-                    observed.push_back(freeRegRef(info.top, reg.name));
-        }
+        std::size_t internal = 0;
+        for (const auto& signal : hashedState(info, options))
+            observed.push_back(signal.isPort ? "top->" + signal.name
+                                             : driverRef(info.top, options,
+                                                         stateSignal(options, internal++)));
+        if (hashesOutputsOnly(info, options))
+            for (std::size_t i = 0; i < info.freeRegs.size(); ++i)
+                if (info.freeRegs[i].width <= 64) observed.push_back(freeRegTarget(i));
 
         if (!observed.empty()) {
             os << "        {\n"
