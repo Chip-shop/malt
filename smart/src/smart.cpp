@@ -56,7 +56,7 @@ void intersectionSignals(std::string);
 void printCoreSignals(std::vector<Signal>*);
 bool writeStringToFile(const std::string&, const std::string&,std::ios::openmode);
 bool append_with_lock_posix(const std::string&, const std::string&);
-SygusFunction* parseSygusFunction(const std::string&,SyGuSGenerater*,bool);
+SygusFunction* parseSygusFunction(const std::string&,SyGuSGenerater*,bool,const std::string&);
 State* createNegativeState();
 
 // One synthesis block, start to finish: load traces, narrow the signals to
@@ -195,14 +195,17 @@ int runSmartBlock(int argc, char* argv[]){
       sygus->addConstraints(negativeState.get(), false);
   }
 
+  // Why this problem's grammar cannot solve it, if it cannot: then cvc5 is
+  // not called and the block ends with no assertion.
+  std::string infeasibility;
   if(latency == 0){
-    sygus->printSysgusPath(sygusPath);
+    infeasibility = sygus->printSysgusPath(sygusPath);
   }
   else{
-    sygus->printLTLSygusPath(sygusPath,latency);
+    infeasibility = sygus->printLTLSygusPath(sygusPath,latency);
   }
   
-  SygusFunction* sygusfunc = parseSygusFunction(sygusPath, sygus,isLTL);
+  SygusFunction* sygusfunc = parseSygusFunction(sygusPath, sygus,isLTL,infeasibility);
   print("\twe get assertion:" + sygusfunc->getBodyVerilogExpr());
 
   std::string SMTVCDfilePath = generateSMTResultPath();
@@ -227,13 +230,13 @@ int runSmartBlock(int argc, char* argv[]){
     sygus->addConstraints(new_c.constraints,c.isTrue);
     sygus->addConstraintComments("Getting constraints from the trace :\t"+c.tracePath,c.isTrue);
     if(isLTL){
-      sygus->printLTLSygusPath(sygusPath,latency);
+      infeasibility = sygus->printLTLSygusPath(sygusPath,latency);
     }
     else{
-      sygus->printSysgusPath(sygusPath);
+      infeasibility = sygus->printSysgusPath(sygusPath);
     }
     delete sygusfunc;
-    sygusfunc = parseSygusFunction(sygusPath, sygus,isLTL);
+    sygusfunc = parseSygusFunction(sygusPath, sygus,isLTL,infeasibility);
     print("\tGet assertion:" + sygusfunc->getBodyVerilogExpr());
 
     SMTVCDfilePath = generateSMTResultPath();
@@ -368,11 +371,12 @@ void modifySignals(std::string removeVariablesPath,int mode){
 
 }
 
-SygusFunction* parseSygusFunction(const std::string& sygusPath,SyGuSGenerater* sygus,bool isLTL){
+SygusFunction* parseSygusFunction(const std::string& sygusPath,SyGuSGenerater* sygus,bool isLTL,
+                                  const std::string& infeasibility){
   SygusFunction* sygusfunc = nullptr;
   try{
       timer->start(CVC5_Timer);
-      Cvc5result = sygus->runCVC5Sygus(sygusPath);
+      Cvc5result = sygus->solve(sygusPath, infeasibility);
       timer->stop(CVC5_Timer);
       sygusfunc = (SygusFunction*) parser.parseSmtFunction(Cvc5result, isLTL);
     }

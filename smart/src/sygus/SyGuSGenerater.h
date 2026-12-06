@@ -20,13 +20,20 @@ class SyGuSGenerater
         void addConstraints(State*,bool);
         void addConstraintComments(std::string,bool);
 
-        void printSysgusPath(std::string);
-        void printLTLSygusPath(std::string,int);
+        // Write the problem to `path`. Returns why its grammar cannot solve
+        // it, or "" if it may: see solve().
+        std::string printSysgusPath(std::string);
+        std::string printLTLSygusPath(std::string,int);
         void debugPrint();
 
         // Solve the SyGuS problem in `path` and return cvc5's answer verbatim
         // (the `(define-fun inv ...)` block the caller parses).
         std::string runCVC5Sygus(std::string);
+
+        // runCVC5Sygus for a problem this generator just printed, given the
+        // verdict that print returned: a non-empty one returns "" at once,
+        // without calling cvc5.
+        std::string solve(const std::string& path, const std::string& infeasibility);
 
         // Per-call time limit, in milliseconds. Used to be a hardcoded
         // `timeout 5` on the command line.
@@ -54,6 +61,7 @@ class SyGuSGenerater
         std::map<std::pair<SignalType,int>,std::vector<Signal>> sameTypeSignals;
         std::map<Signal,std::vector<Value*>> signalValuesMap;
         std::map<std::string, std::string> bitSignalGrammerMap;
+
 
         int sygusTimeoutMs = 5000;
         bool useSubprocess = false;
@@ -86,6 +94,13 @@ class SyGuSGenerater
         std::string renderArguments(const std::vector<std::vector<Value*>>&, int,
                                     std::vector<std::string>& bound) const;
         bool checkConstraintsDefined(int,bool);
+        // Which `inv` arguments a grammar term can depend on, in argument
+        // order (signals, then their next-state copies for latency > 0).
+        std::vector<bool> readableArguments(int latency) const;
+        // infeasibility() for the given emitted constraint lines.
+        std::string findInfeasibility(const std::vector<std::string>& positive,
+                                      const std::vector<std::string>& negative,
+                                      int latency) const;
 
         
 
