@@ -307,6 +307,115 @@ void fillWidthsAndParams(const symbol_tablet& symbol_table,
     }
 }
 
+std::vector<Variable> topVariables(const symbol_tablet& symbol_table, const std::string& top)
+{
+    const auto module = moduleSymbol(top);
+    const auto prefix = id2string(module) + ".";
+    std::vector<Variable> result;
+    for(const auto& [id, symbol] : symbol_table.symbols)
+    {
+        if(symbol.module != module || symbol.is_macro || symbol.is_auxiliary ||
+           symbol.is_type || (symbol.is_input && !symbol.is_output) ||
+           id2string(id) != prefix + id2string(symbol.base_name))
+            continue;
+        const int width = widthOf(symbol.type);
+        if(width <= 0 || width > 64)
+            continue;
+        result.push_back({id2string(symbol.base_name), width, symbol.is_output});
+    }
+    std::sort(result.begin(), result.end(),
+              [](const auto& a, const auto& b) { return a.name < b.name; });
+    return result;
+}
+
+// This hw-cbmc names loop iteration i of `L` "L[i]" and keeps no symbol for
+// the loop itself, so an escaped label `\L[i] ` cannot be told apart and is
+// taken for a loop iteration. Unnamed generate blocks are not scopes here
+// either. The shared EBMC frontend (SMART_EXTERNAL_HWCBMC) has neither gap.
+std::string legacyReference(const std::string& scopes, const std::string& name)
+{
+    std::string reference;
+    std::size_t start = 0;
+    while(start < scopes.size())
+    {
+        auto end = scopes.find('.', start);
+        if(end == std::string::npos)
+            end = scopes.size();
+        const auto segment = scopes.substr(start, end - start);
+        const auto open = segment.rfind('[');
+        const bool loop = open != std::string::npos && open > 0 && segment.back() == ']' &&
+                          segment.find_first_not_of("-0123456789", open + 1) ==
+                              segment.size() - 1;
+        reference += loop ? escapedIdentifier(segment.substr(0, open)) + segment.substr(open)
+                          : escapedIdentifier(segment);
+        reference += ".";
+        start = end + 1;
+    }
+    return reference + escapedIdentifier(name);
+}
+
+// Every module instance below the top. This hw-cbmc copies the whole
+// instance hierarchy into the top's own symbols (`Verilog::top.w.m`), each
+// instance's registers included, so no walk through the modules is needed.
+std::vector<ElaboratedInstance> listInstances(
+    const symbol_tablet& symbol_table, const std::string& top,
+    const std::map<std::string, std::vector<FreeReg>>& freeRegs)
+{
+    const auto scope = moduleSymbol(top);
+    const auto prefix = id2string(scope) + ".";
+    std::vector<ElaboratedInstance> instances;
+    for(const auto& [id, symbol] : symbol_table.symbols)
+    {
+        if(symbol.module != scope || symbol.type.id() != ID_module_instance)
+            continue;  // Gate primitives are primitive_module_instance.
+        const auto local = id2string(id).substr(prefix.size());
+        const auto base = id2string(symbol.base_name);
+        if(local.size() < base.size() ||
+           local.compare(local.size() - base.size(), base.size(), base) != 0)
+            continue;
+        const auto scopes = local.size() > base.size()
+                                ? local.substr(0, local.size() - base.size() - 1)
+                                : std::string();
+
+        const auto target = id2string(symbol.value.get(ID_module));
+        const auto name = target.rfind("Verilog::", 0) == 0 ? target.substr(9) : target;
+        const auto* target_symbol = symbol_table.lookup(target);
+        const auto regs = freeRegs.find(name);
+        if(target_symbol == nullptr || regs == freeRegs.end())
+            continue;  // not a Verilog module of this design
+
+        ElaboratedInstance instance;
+        instance.path = local;
+        instance.reference = legacyReference(scopes, base);
+        instance.module = name;
+        instance.freeRegs = regs->second;
+        for(auto& reg : instance.freeRegs)
+        {
+            // The instance's own copy carries its parameter overrides.
+            const auto* reg_symbol = symbol_table.lookup(id2string(id) + "." + reg.name);
+            if(reg_symbol == nullptr)
+                reg_symbol = symbol_table.lookup(target + "." + reg.name);
+            if(reg_symbol != nullptr)
+                reg.width = widthOf(reg_symbol->type);
+        }
+        const auto& ports =
+            static_cast<const exprt&>(target_symbol->type.find(ID_ports)).operands();
+        for(const auto& port : ports)
+            if(port.get_bool(ID_input) && !port.get_bool(ID_output))
+            {
+                const std::string identifier =
+                    id2string(to_symbol_expr(port).get_identifier());
+                const auto dot = identifier.rfind('.');
+                instance.inputs.push_back(
+                    dot == std::string::npos ? identifier : identifier.substr(dot + 1));
+            }
+        instances.push_back(std::move(instance));
+    }
+    std::sort(instances.begin(), instances.end(),
+              [](const auto& a, const auto& b) { return a.path < b.path; });
+    return instances;
+}
+
 }  // namespace
 
 bool declaresModule(const std::string& path, const std::string& name)
@@ -407,7 +516,7 @@ std::vector<std::string> designFiles(const std::string& path,
 }  // namespace
 
 ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
-                           HwcbmcOptions& options, std::vector<ElaboratedInstance>*,
+                           HwcbmcOptions& options, std::vector<ElaboratedInstance>* instances,
                            std::vector<std::string>* inputs)
 {
     CollectingMessageHandler message_handler;
@@ -433,6 +542,8 @@ ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
     // Points into a parse tree owned by language_files; only read before
     // typecheck() runs.
     const verilog_module_sourcet* module = nullptr;
+    // Free registers of every module, by module name, for the instance list.
+    std::map<std::string, std::vector<FreeReg>> moduleFreeRegs;
 
     for(const auto& file : designFiles(path, top, options))
     {
@@ -462,6 +573,15 @@ ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
 
         if(module == nullptr)
             module = findModule(language->get_parse_tree(), top);
+        for(const auto& item : language->get_parse_tree().items)
+        {
+            if(item.id() != ID_verilog_module)
+                continue;
+            const auto& source = to_verilog_module_source(item);
+            ModuleInfo regs;
+            collectFreeRegs(source, regs);
+            moduleFreeRegs.emplace(id2string(source.base_name()), std::move(regs.freeRegs));
+        }
 
         language_file.language = std::move(language);
         language_file.get_modules();
@@ -520,6 +640,9 @@ ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
     {
         fillPortsFromSymbolTable(symbol_table, info.top, info);
         fillWidthsAndParams(symbol_table, info.top, info);
+        info.variables = topVariables(symbol_table, info.top);
+        if(instances != nullptr)
+            *instances = listInstances(symbol_table, info.top, moduleFreeRegs);
     }
     else
     {

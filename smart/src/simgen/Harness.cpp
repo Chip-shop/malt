@@ -260,7 +260,8 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
                          const std::vector<std::string>& designFiles,
                          const std::string& workDir,
                          const std::string& outputDir,
-                         const HarnessOptions& options) {
+                         const HarnessOptions& requested) {
+    auto options = requested;
     if (designFiles.empty())
         throw std::runtime_error("no design files to simulate");
 
@@ -285,13 +286,14 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
     const auto simSrcDir = fs::path(workDir) / "sim_src";
     fs::create_directories(simSrcDir);
 
-    std::vector<std::string> strippedFiles;
+    std::vector<std::string> strippedFiles, sources;
     strippedFiles.reserve(designFiles.size());
     for (const auto& file : designFiles) {
         std::ifstream in(file);
         if (!in) throw std::runtime_error("cannot read " + file);
         std::ostringstream text;
         text << in.rdbuf();
+        sources.push_back(text.str());
 
         const auto stripped = simSrcDir / fs::path(file).filename();
         std::ofstream out(stripped);
@@ -301,6 +303,22 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
     }
 
     const bool useVerilator = options.simulator == Simulator::Verilator;
+
+    // The driver module is compiled with the design: its names must be free.
+    // A macro can form a name the raw text never spells (`p``_drive`), so
+    // reserve against the text Verilator compiles too: its preprocessor
+    // output, with the build's include path. Should that fail, the build
+    // below fails the same way and reports it.
+    if (useVerilator) {
+        std::ostringstream preprocess;
+        preprocess << helper::shellQuote(options.verilator) << " -E -P -I"
+                   << helper::shellQuote(simSrcDir.string());
+        for (const auto& file : strippedFiles) preprocess << " " << helper::shellQuote(file);
+        int preprocessCode = 0;
+        sources.push_back(run(preprocess.str(), preprocessCode));
+    }
+    options.driverTag = driverTagFor(sources);
+
     const auto simPath = fs::path(workDir) /
                          (useVerilator ? "obj_dir/sim_" + info.top : "sim.vvp");
 
@@ -312,38 +330,17 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
         // The C++ testbench replaces tb.sv; keep both names distinct so a
         // workdir from the other simulator is never mistaken for this one.
         const auto harnessPath = fs::path(workDir) / "sim_main.cpp";
+        const auto driverPath = fs::path(workDir) / "smart_drive.sv";
         {
-            // Learn the design's own signals first, so state diversity is
-            // measured over internal registers and not just the ports. This
-            // elaborates without compiling; on failure the harness falls back
-            // to outputs and free registers.
-            HarnessOptions withState = options;
-            if (!withState.hierFreeRegs.empty()) {
-                const auto instances = enumerateInstances(strippedFiles, info.top, options.verilator, workDir);
-                std::map<std::string, std::string> flattened;
-                for (const auto& instance : instances) {
-                    std::string path;
-                    for (char c : instance.hierarchy) {
-                        if (c == '.') path += "__DOT__";
-                        else path += c;
-                    }
-                    flattened.emplace(instance.verilogHierarchy, std::move(path));
-                }
-                for (auto& reg : withState.hierFreeRegs) {
-                    const auto found = flattened.find(info.top + "." + reg.instance);
-                    if (found == flattened.end())
-                        throw std::runtime_error("Verilator did not elaborate free register instance '" +
-                                                 info.top + "." + reg.instance + "'");
-                    reg.flatPath = found->second + "__DOT__" + reg.name;
-                }
-            }
-            if (withState.stateSignals.empty())
-                withState.stateSignals = enumerateStateSignals(
-                    strippedFiles, info.top, options.verilator, workDir);
-
             std::ofstream out(harnessPath);
             if (!out) throw std::runtime_error("cannot write " + harnessPath.string());
-            out << renderVerilatorHarness(info, withState);
+            out << renderVerilatorHarness(info, options);
+        }
+        const auto driver = renderDriver(info, options);
+        if (!driver.empty()) {
+            std::ofstream out(driverPath);
+            if (!out) throw std::runtime_error("cannot write " + driverPath.string());
+            out << driver;
         }
 
         compile << helper::shellQuote(options.verilator)
@@ -356,8 +353,12 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
                 << " -Wno-fatal"
                 << " -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT"
                 << " -Wno-CASEOVERLAP -Wno-MULTIDRIVEN -Wno-BLKANDNBLK"
-                // Internal free registers are only reachable when they are
-                // public; the old cocotb flow passed this unconditionally.
+                // The harness reaches only the driver's signals, which are
+                // public on their own. The flag stays so the model matches
+                // the one master built: without it Verilator 5.047 optimizes
+                // differently and a design's own concurrent assertion fails
+                // when its inputs and clock change in one eval() (Crisp
+                // review_xor).
                 << " --public-flat-rw"
                 << " --Mdir "
                 << helper::shellQuote((fs::path(workDir) / "obj_dir").string())
@@ -366,6 +367,7 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
         compile << " -I" << helper::shellQuote(simSrcDir.string());
         for (const auto& file : strippedFiles)
             compile << " " << helper::shellQuote(file);
+        if (!driver.empty()) compile << " " << helper::shellQuote(driverPath.string());
         compile << " " << helper::shellQuote(harnessPath.string());
     } else {
         std::ofstream out(tbPath);

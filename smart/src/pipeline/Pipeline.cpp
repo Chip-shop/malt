@@ -265,33 +265,6 @@ ExitCode Pipeline::run(RunSummary& summary) {
 
     if (!frontendOptions.elaborated)
         say("warning: widths unresolved (" + frontendOptions.elaborationError + ")");
-#if !SMART_EXTERNAL_HWCBMC
-    if (useVerilator || !requestedModule.empty()) {
-        std::map<std::string, frontend::ModuleInfo> modules;
-        const auto prefix = top + ".";
-        for (const auto& instance :
-             simgen::enumerateInstances(designFiles, top, "verilator", work.root())) {
-            if (instance.module.empty() || instance.verilogHierarchy.rfind(prefix, 0) != 0)
-                continue;
-            auto [module, inserted] = modules.try_emplace(instance.module);
-            if (inserted) {
-                auto moduleOptions = frontendOptions;
-                try {
-                    module->second = frontend::parseModuleFile(mainFile, instance.module,
-                                                               moduleOptions);
-                } catch (const std::exception&) {
-                    // A module unavailable to the legacy frontend has no metadata.
-                }
-            }
-            std::vector<std::string> inputs;
-            for (const auto& port : module->second.ports)
-                if (port.dir == "input")
-                    inputs.push_back(port.name);
-            instances.push_back({instance.verilogHierarchy.substr(prefix.size()),
-                                 instance.module, module->second.freeRegs, std::move(inputs)});
-        }
-    }
-#endif
 
     // Resolve the exact trace scope and the source module separately. The
     // property is inserted into the module, so EBMC checks every instance.
@@ -410,7 +383,9 @@ ExitCode Pipeline::run(RunSummary& summary) {
     if (useVerilator) {
         for (const auto& instance : instances)
             for (const auto& reg : instance.freeRegs)
-                harness.hierFreeRegs.push_back({reg.kind, reg.width, {}, reg.name, instance.path});
+                harness.hierFreeRegs.push_back(
+                    {reg.kind, reg.width,
+                     instance.reference + "." + frontend::escapedIdentifier(reg.name), reg.name});
     }
     if (!harness.hierFreeRegs.empty())
         say("[" + timestamp() + "] driving " +

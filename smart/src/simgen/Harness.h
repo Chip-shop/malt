@@ -47,43 +47,23 @@ enum class Simulator { Verilator, Icarus };
 // count and depth. See Fuzz.h for why depth is not the lever.
 enum class TracePolicy { Random, Fuzz };
 
-// A signal the fuzzer scores state diversity over. `isPort` picks the
-// accessor: ports are members of the model, internals live on the flattened
-// root as <top>__DOT__<name>.
+// A signal the fuzzer scores state diversity over. Ports are read off the
+// model; anything else through the generated driver module (see renderDriver).
 struct StateSignal {
     std::string name;
     bool isPort = false;
     int width = 1;
 };
 
-// Enumerate the top module's non-input signals with `verilator --xml-only`,
-// which elaborates without compiling. Returns an empty vector if verilator
-// cannot be run or the XML cannot be read — the caller then falls back to the
-// ports it already knows.
-std::vector<StateSignal> enumerateStateSignals(
-    const std::vector<std::string>& designFiles, const std::string& top,
-    const std::string& verilator, const std::string& scratchDir);
-
 // A free register that lives inside an instance rather than in the top
 // module. `(* anyseq *)` means "drive this like an input" wherever it is
-// written, and Verilator reaches it by its flattened path.
+// written; the driver module reaches it by hierarchical reference.
 struct HierarchicalFreeReg {
-    std::string kind;      // "anyseq" | "anyconst"
+    std::string kind;       // "anyseq" | "anyconst"
     int width = 1;
-    std::string flatPath;  // resolved Verilator member name
-    std::string name;      // local name, for looking up an input spec
-    std::string instance;  // Verilog path from the top, before Verilator's encoding
+    std::string reference;  // SV reference below the top: `\lane [0].\u .\r `
+    std::string name;       // local name, for looking up an input spec
 };
-
-// Paths in Verilator's XML and their Verilog spellings.
-struct Instance {
-    std::string hierarchy;
-    std::string verilogHierarchy;  // generate indices spelled as [n]
-    std::string module;
-};
-std::vector<Instance> enumerateInstances(
-    const std::vector<std::string>& designFiles, const std::string& top,
-    const std::string& verilator, const std::string& scratchDir);
 
 struct FuzzOutcome {
     bool ran = false;
@@ -112,13 +92,19 @@ struct HarnessOptions {
     std::string vvp = "vvp";
     std::string verilator = "verilator";
 
-    // What to hash when measuring state diversity. Empty means "outputs and
-    // free registers only", which on a design with one output port is far too
-    // coarse to steer a search.
+    // What to hash when measuring state diversity. Empty means the top's own
+    // variables (ModuleInfo::variables) under the fuzz policy, and outputs and
+    // free registers otherwise, where nothing reads the hash.
     std::vector<StateSignal> stateSignals;
 
     // Free registers inside instances; the top's own are in ModuleInfo.
     std::vector<HierarchicalFreeReg> hierFreeRegs;
+
+    // Appended to the Verilator driver's names (module, instance, signals and
+    // DPI functions) so that none of them occurs in the design; runSimulations
+    // picks it with driverTagFor from the design as Verilator preprocesses it. Empty gives smart_harness_drive, smart_drive,
+    // smart_frN and smart_stN.
+    std::string driverTag;
 
     TracePolicy policy = TracePolicy::Random;
     int fuzzIterations = 500;
@@ -139,10 +125,28 @@ std::string renderTestbench(const frontend::ModuleInfo& info,
                             const HarnessOptions& options);
 
 // The Verilator equivalent: a C++ testbench driving the model directly.
-// Internal `(* anyseq *)` registers are reached through the flattened public
-// names Verilator generates under --public-flat-rw (`rootp->top__DOT__name`).
+// Free registers and internal state go through the driver module below; the
+// harness touches only the top's ports and the driver's own signals.
 std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
                                    const HarnessOptions& options);
+
+// The SystemVerilog module SMART binds into the top for Verilator: one
+// `smart_frN` per free register (top-level first, then hierarchical, the
+// order the harness drives them in), copied to the register by hierarchical
+// reference in the exported DPI function of its kind: `smart_drive_anyconst`,
+// which the harness calls once before the first eval(), and
+// `smart_drive_anyseq`, which it calls each cycle before the clock edge,
+// where it used to write the registers directly; and one 64-bit
+// `smart_stN` per internal state signal. Verilator resolves the references,
+// so SMART never spells Verilator's flattened member names beyond
+// `<top>__DOT__smart_drive`. Names carry options.driverTag. Empty when there
+// is nothing to drive or read.
+std::string renderDriver(const frontend::ModuleInfo& info,
+                         const HarnessOptions& options);
+
+// The first driver tag ("", "1", "2", ...) whose driver names occur nowhere
+// in the given source texts.
+std::string driverTagFor(const std::vector<std::string>& sources);
 
 // Bit widths of the values the generated harness consumes, in the order it
 // reads them: anyconst registers once, then per cycle the driven ports

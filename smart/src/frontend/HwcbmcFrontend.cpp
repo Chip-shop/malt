@@ -11,6 +11,8 @@
 #include <verilog/verilog_typecheck_base.h>
 
 #include <util/arith_tools.h>
+#include <util/mp_arith.h>
+#include <util/std_types.h>
 #include <util/cmdline.h>
 #include <util/invariant.h>
 #include <util/message.h>
@@ -142,6 +144,135 @@ std::vector<FreeReg> freeRegs(const verilog_module_sourcet& module,
     return regs;
 }
 
+// hw-cbmc names iteration i of a generate loop labelled `L` "L[i]", and a
+// block labelled `\L[i] ` the same, with the same type; neither records a
+// column, and the loop may have no iterations or the label sit in a branch
+// that is not generated. So before elaboration every labelled generate block
+// that is not a loop body gets this flag in its source location. hw-cbmc
+// copies the location to the elaborated block's scope symbol, and uses it
+// for nothing that names or resolves anything. A scope "L[i]" without the
+// flag is a loop iteration; only blocks that were generated have scopes.
+const irep_idt kLabelledBlock = "#smart_labelled_block";
+
+void markLabelledBlocks(irept& node, bool loopBody = false)
+{
+    if(node.id() == ID_generate_block && !loopBody && !node.get(ID_base_name).empty())
+        node.add(ID_C_source_location).set(kLabelledBlock, true);
+    auto& subs = node.get_sub();
+    for(std::size_t i = 0; i < subs.size(); ++i)
+        markLabelledBlocks(subs[i], node.id() == ID_generate_for && i == 3);  // 3: body
+    for(auto& named : node.get_named_sub())
+        markLabelledBlocks(named.second);
+}
+
+// Splits "L[i]" (integer i) into L and i.
+bool loopIteration(const std::string& name, std::string& loop, std::string& index)
+{
+    const auto open = name.rfind('[');
+    if(open == std::string::npos || open == 0 || name.back() != ']')
+        return false;
+    index = name.substr(open + 1, name.size() - open - 2);
+    loop = name.substr(0, open);
+    return !index.empty() && index != "-" &&
+           std::all_of(index.begin() + (index[0] == '-' ? 1 : 0), index.end(),
+                       [](unsigned char c) { return std::isdigit(c); });
+}
+
+// One named-block scope of an elaborated path as an SV reference segment.
+std::string referenceSegment(const symbolt& scope)
+{
+    const auto name = id2string(scope.base_name);
+    std::string loop, index;
+    if(!scope.location.get_bool(kLabelledBlock) && loopIteration(name, loop, index))
+        return escapedIdentifier(loop) + "[" + index + "]";
+    return escapedIdentifier(name);
+}
+
+// One instance of an elaborated path as an SV reference segment. hw-cbmc
+// names element i of an instance array `X` "X[i]", like an escaped instance
+// name `\X[i] `; the array leaves a symbol `X` of array type, whose range
+// tells the two apart.
+std::string instanceSegment(const symbol_tablet& symbols, const std::string& parent,
+                            const symbolt& scope)
+{
+    const auto name = id2string(scope.base_name);
+    std::string array, index;
+    if(loopIteration(name, array, index))
+    {
+        const auto* arraySymbol = symbols.lookup(parent + "." + array);
+        if(arraySymbol != nullptr && arraySymbol->type.id() == ID_array)
+        {
+            const auto& type = to_array_type(arraySymbol->type);
+            const auto size = numeric_cast<mp_integer>(type.size());
+            const auto offset = string2integer(type.get_string(ID_offset));
+            const auto element = string2integer(index);
+            if(size.has_value() && element >= offset && element < offset + *size)
+                return escapedIdentifier(array) + "[" + index + "]";
+        }
+    }
+    return escapedIdentifier(name);
+}
+
+using ModuleSources = std::map<irep_idt, const verilog_module_sourcet*>;
+
+// The SV hierarchical reference of `id` below `root`. Walks up by base name,
+// never by splitting on '.', because an escaped name may contain one.
+std::string hierarchicalReference(const symbol_tablet& symbols, std::string id,
+                                  const std::string& root)
+{
+    std::vector<std::pair<std::string, const symbolt*>> chain;  // (parent, scope)
+    while(id != root)
+    {
+        const auto* scope = symbols.lookup(id);
+        if(scope == nullptr)
+            throw std::runtime_error("no hw-cbmc symbol for scope '" + id + "'");
+        const auto suffix = "." + id2string(scope->base_name);
+        if(id.size() <= suffix.size() ||
+           id.compare(id.size() - suffix.size(), suffix.size(), suffix) != 0)
+            throw std::runtime_error("cannot split hw-cbmc scope '" + id + "'");
+        const auto parent = id.substr(0, id.size() - suffix.size());
+        chain.emplace_back(parent, scope);
+        id = parent;
+    }
+
+    std::string reference;
+    for(auto link = chain.rbegin(); link != chain.rend(); ++link)
+    {
+        const auto& [parent, scope] = *link;
+        const auto segment = scope->value.id() == ID_verilog_module_instance
+                                 ? instanceSegment(symbols, parent, *scope)
+                                 : referenceSegment(*scope);
+        reference += (reference.empty() ? "" : ".") + segment;
+    }
+    return reference;
+}
+
+// The top's own scalar variables that are not inputs: what the fuzzer can
+// hash as state. Generate-block and instance contents are not the top's own.
+std::vector<Variable> variables(const symbol_tablet& symbols, const std::string& instance)
+{
+    std::vector<Variable> result;
+    for(const auto& [id, symbol] : symbols.symbols)
+    {
+        if(symbol.is_macro || symbol.is_auxiliary || symbol.is_type ||
+           (symbol.is_input && !symbol.is_output) ||
+           id2string(id) != instance + "." + id2string(symbol.base_name))
+            continue;
+        const auto& type = symbol.type.id();
+        if(type != ID_bool && type != ID_unsignedbv && type != ID_signedbv &&
+           type != ID_verilog_unsignedbv && type != ID_verilog_signedbv)
+            continue;
+        const auto width = verilog_bits_opt(symbol.type);
+        if(!width || *width <= 0 || *width > 64)
+            continue;
+        result.push_back({id2string(symbol.base_name), static_cast<int>(width->to_long()),
+                          symbol.is_output});
+    }
+    std::sort(result.begin(), result.end(),
+              [](const auto& a, const auto& b) { return a.name < b.name; });
+    return result;
+}
+
 ModuleInfo moduleInfo(const verilog_module_sourcet& module, const symbol_tablet& symbols)
 {
     ModuleInfo info;
@@ -175,6 +306,7 @@ ModuleInfo moduleInfo(const verilog_module_sourcet& module, const symbol_tablet&
     }
 
     info.freeRegs = freeRegs(module, symbols, instance);
+    info.variables = variables(symbols, instance);
     info.hasAssume = std::any_of(module.module_items().begin(), module.module_items().end(),
                                 [](const auto& item) { return containsAssume(item); });
     return info;
@@ -310,7 +442,10 @@ ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
     cbmc_invariants_should_throwt invariantsThrow;
     try
     {
-        const auto trees = frontend.parse();
+        auto trees = frontend.parse();
+        for(auto& tree : trees)
+            for(auto& item : tree.items)
+                markLabelledBlocks(item);
         const auto tops = top_level_modules(trees, command);
         if (tops.size() != 1) {
             std::string message = "multiple top-level modules";
@@ -318,7 +453,7 @@ ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
                 message += " " + id2string(name);
             throw std::runtime_error(message + "; specify top explicitly");
         }
-        std::map<irep_idt, const verilog_module_sourcet*> sources;
+        ModuleSources sources;
         for(const auto& tree : trees)
         {
             for(const auto& item : tree.items)
@@ -357,7 +492,10 @@ ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
                 for (const auto& port : to_module_type(target.type).ports())
                     if (port.input() && !port.output())
                         inputPorts.push_back(id2string(port.base_name()));
-                instances->push_back({instance.substr(prefix.size()), id2string(target.base_name),
+                instances->push_back({instance.substr(prefix.size()),
+                                      hierarchicalReference(symbols, instance,
+                                                            prefix.substr(0, prefix.size() - 1)),
+                                      id2string(target.base_name),
                                       freeRegs(*module->second, symbols, instance), std::move(inputPorts)});
             }
             std::sort(instances->begin(), instances->end(),

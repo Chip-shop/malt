@@ -174,8 +174,8 @@ target_link_libraries(smart_simgen PUBLIC smart_frontend)
 add_executable(simgen_run ${SMART_SRC}/simgen/simgen_run.cpp)
 target_link_libraries(simgen_run PRIVATE smart_simgen smart_hwcbmc_frontend)
 
-add_executable(test_verilator_state ${SMART_SRC}/simgen/test_verilator_state.cpp)
-target_link_libraries(test_verilator_state PRIVATE smart_simgen)
+add_executable(test_verilator_driver ${SMART_SRC}/simgen/test_verilator_driver.cpp)
+target_link_libraries(test_verilator_driver PRIVATE smart_simgen)
 
 # --- pipeline (WP4): options/config, workdir, orchestration ----------------
 # Options is separate from the rest of the pipeline because smart_core needs it
@@ -277,13 +277,10 @@ add_test(NAME trace COMMAND test_trace)
 add_test(NAME blocks COMMAND test_blocks)
 add_test(NAME smt_parser COMMAND test_smt_parser)
 add_test(NAME bv_predicates COMMAND test_bv_predicates)
-add_test(NAME verilator_state COMMAND test_verilator_state)
-if(SMART_EXTERNAL_HWCBMC)
-    # The legacy (bundled hw-cbmc) frontend does not list instances.
-    add_executable(test_hwcbmc_frontend ${SMART_SRC}/frontend/test_hwcbmc_frontend.cpp)
-    target_link_libraries(test_hwcbmc_frontend PRIVATE smart_hwcbmc_frontend)
-    add_test(NAME hwcbmc_frontend COMMAND test_hwcbmc_frontend)
-endif()
+add_test(NAME verilator_driver COMMAND test_verilator_driver)
+add_executable(test_hwcbmc_frontend ${SMART_SRC}/frontend/test_hwcbmc_frontend.cpp)
+target_link_libraries(test_hwcbmc_frontend PRIVATE smart_hwcbmc_frontend)
+add_test(NAME hwcbmc_frontend COMMAND test_hwcbmc_frontend)
 
 # The legacy benchmark generator is not in the product pipeline, but it is
 # still shipped and has self-contained regression tests.
