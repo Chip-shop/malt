@@ -342,8 +342,14 @@ ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
                    instance.compare(0, prefix.size(), prefix) != 0)
                     continue;
 
-                const auto& target = symbols.lookup_ref(
+                // Built-in gate primitives (and, nor, buf, ...) are instances
+                // too, but of no module: there is no Verilog::nor symbol. They
+                // hold no free registers and need no scope, so skip them.
+                const auto* targetSymbol = symbols.lookup(
                     to_verilog_module_instance(symbol.value).module_identifier());
+                if(targetSymbol == nullptr)
+                    continue;
+                const auto& target = *targetSymbol;
                 const auto module = sources.find(target.base_name);
                 if(module == sources.end())
                     continue;  // Interfaces and checkers are not Verilog modules.

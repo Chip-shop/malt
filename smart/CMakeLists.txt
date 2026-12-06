@@ -278,6 +278,12 @@ add_test(NAME blocks COMMAND test_blocks)
 add_test(NAME smt_parser COMMAND test_smt_parser)
 add_test(NAME bv_predicates COMMAND test_bv_predicates)
 add_test(NAME verilator_state COMMAND test_verilator_state)
+if(SMART_EXTERNAL_HWCBMC)
+    # The legacy (bundled hw-cbmc) frontend does not list instances.
+    add_executable(test_hwcbmc_frontend ${SMART_SRC}/frontend/test_hwcbmc_frontend.cpp)
+    target_link_libraries(test_hwcbmc_frontend PRIVATE smart_hwcbmc_frontend)
+    add_test(NAME hwcbmc_frontend COMMAND test_hwcbmc_frontend)
+endif()
 
 # The legacy benchmark generator is not in the product pipeline, but it is
 # still shipped and has self-contained regression tests.
