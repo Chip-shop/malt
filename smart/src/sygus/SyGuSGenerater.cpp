@@ -155,8 +155,9 @@ void SyGuSGenerater::addConstraintComments(std::string comment,bool isTrueConstr
     }
 }
 
-void SyGuSGenerater::printSysgusPath(std::string path)
+std::string SyGuSGenerater::printSysgusPath(std::string path)
 {
+    std::string infeasibility;
     printDebug("Printing the SyGuS file to the path: "+path,2);
     std::ofstream file;
     file.open(path);
@@ -182,6 +183,7 @@ void SyGuSGenerater::printSysgusPath(std::string path)
         // reason "more states" and "harder synthesis" looked like the same
         // knob.
         std::set<std::string> emitted;
+        std::vector<std::string> positive, negative;
         std::size_t repeats = 0;
         if(constraints.size() >0){
             //we believe that the constraints are the same length with the signals
@@ -197,6 +199,7 @@ void SyGuSGenerater::printSysgusPath(std::string path)
                     file<<"; "<<comments[i]<<std::endl;
                 }
                 file<<line;
+                positive.push_back(line);
             }
         }
         if(repeats > 0){
@@ -211,26 +214,31 @@ void SyGuSGenerater::printSysgusPath(std::string path)
                 if(falseComments.find(i) != falseComments.end()){
                     file<<"; "<<falseComments[i]<<std::endl;
                 }
-                file<<createConstraint(false,i);
+                negative.push_back(createConstraint(false,i));
+                file<<negative.back();
             }
         }
        
         file<<"(check-synth)"<<std::endl;
         file.close();
+        infeasibility = findInfeasibility(positive, negative, 0);
     }
     else{
         std::cout<<"Error opening file"<<std::endl;
     }
     printDebug("Printing the SyGuS file to the path: "+path,2);
+    return infeasibility;
 }
 
-void SyGuSGenerater::printLTLSygusPath(std::string path,int latency)
+std::string SyGuSGenerater::printLTLSygusPath(std::string path,int latency)
 {
+    std::string infeasibility;
     printDebug("Printing the SyGuS file to the path: "+path,2);
     std::ofstream file;
     file.open(path);
     if(file.is_open()){
         if(signals.size()>0){
+            std::vector<std::string> positive, negative;
             file<<"(set-logic BV)\n"; 
             file<<"; The latency is "<<latency<<"\n";
 
@@ -244,7 +252,8 @@ void SyGuSGenerater::printLTLSygusPath(std::string path,int latency)
                     if(comments.find(i) != comments.end()){
                         file<<"; "<<comments[i]<<std::endl;
                     }
-                    file<<createLTLConstraint(true,i,latency);
+                    positive.push_back(createLTLConstraint(true,i,latency));
+                    file<<positive.back();
                 }
             }
             printDebug("True Constraints Down in file",3);
@@ -255,19 +264,22 @@ void SyGuSGenerater::printLTLSygusPath(std::string path,int latency)
                     if(falseComments.find(i) != falseComments.end()){
                         file<<"; "<<falseComments[i]<<std::endl;
                     }
-                    file<<createLTLConstraint(false,i,latency);
+                    negative.push_back(createLTLConstraint(false,i,latency));
+                    file<<negative.back();
                 }
             }
 
             printDebug("False Constraints Down in file",3);
             file<<"(check-synth)"<<std::endl;
         file.close();
+            infeasibility = findInfeasibility(positive, negative, latency);
         }
     }
     else{
         std::cout<<"Error opening file"<<std::endl;
     }
     printDebug("Finish Printing the SyGuS file to the path: "+path,2);
+    return infeasibility;
 }
 void SyGuSGenerater::debugPrint()
 {
@@ -319,6 +331,79 @@ void SyGuSGenerater::removeTempFile(const std::string& sygusPath){
     printDebug("Deleted file "+sygusPath,3);
 }
 
+std::vector<bool> SyGuSGenerater::readableArguments(int latency) const{
+  std::vector<bool> readable;
+  for(const auto& signal : signals){
+    const int width = signal.lindex - signal.rindex + 1;
+    const auto group = sameTypeSignals.find({signal.type, width});
+    readable.push_back(signal.type == SignalType::BOOLEAN ||
+                       (bvPredicateMode == BvPredicateMode::Unsigned &&
+                        group != sameTypeSignals.end() && group->second.size() >= 2));
+  }
+  if(latency > 0){
+    const auto current = readable;
+    readable.insert(readable.end(), current.begin(), current.end());
+  }
+  return readable;
+}
+
+// Whether any term of the grammar can tell the positive examples from the
+// negative ones, decided without cvc5.
+//
+// The start symbol reaches only Atom (and AtomX), whose leaves are the
+// Boolean arguments and, under --bv-predicates unsigned, comparisons between
+// BitVec arguments of a width at least two signals share; MixBv is never
+// reachable. So every term is a function of those arguments alone:
+//  - with none of them, Atom derives no term at all. cvc5 1.4.2 does not
+//    reject such a grammar but overflows its stack enumerating it.
+//  - if a positive and a negative example agree on all of them, no term
+//    separates the two. cvc5 cannot prove that and searches until killed.
+// Both are sound: a problem reported here has no solution. They are also
+// complete for the plain Boolean grammar, where Atom expresses every Boolean
+// function of its leaves, but not with predicates, nor for LTL, whose ExprX
+// admits only implications.
+std::string SyGuSGenerater::findInfeasibility(const std::vector<std::string>& positive,
+                                              const std::vector<std::string>& negative,
+                                              int latency) const{
+  const auto readable = readableArguments(latency);
+  if(std::none_of(readable.begin(), readable.end(), [](bool r){ return r; }))
+    return "the grammar has no terminal: no Boolean signal, and no BitVec "
+           "comparison (--bv-predicates off, or no two signals of one width)";
+
+  // The readable arguments of one emitted `(constraint (=(inv a b ...) v))`.
+  // Values print as single tokens; a commented-out line constrains nothing.
+  const auto project = [&](const std::string& line, std::string& key){
+    if(line.rfind("; ", 0) == 0) return false;
+    const auto open = line.find("(inv ");
+    const auto close = open == std::string::npos ? open : line.find(')', open);
+    if(close == std::string::npos) return false;
+    std::istringstream tokens(line.substr(open + 5, close - open - 5));
+    std::string token;
+    std::size_t index = 0;
+    key.clear();
+    for(; tokens >> token; ++index)
+      if(index < readable.size() && readable[index]) key += token + " ";
+    return index == readable.size();
+  };
+  std::set<std::string> positiveKeys;
+  std::string key;
+  for(const auto& line : positive)
+    if(project(line, key)) positiveKeys.insert(key);
+  for(const auto& line : negative)
+    if(project(line, key) && positiveKeys.count(key))
+      return "a positive and a negative example agree on every argument the "
+             "grammar can read (" + key.substr(0, key.size() - 1) + ")";
+  return "";
+}
+
+std::string SyGuSGenerater::solve(const std::string& path, const std::string& infeasibility){
+  if(infeasibility.empty())
+    return runCVC5Sygus(path);
+  print("\tSyGuS has no solution in its grammar, cvc5 not called: " + infeasibility);
+  removeTempFile(path);
+  return "";
+}
+
 std::string SyGuSGenerater::runCVC5Sygus(std::string sygusPath){
   const std::string result = useSubprocess ? runCVC5SygusSubprocess(sygusPath)
                                            : runCVC5SygusInProcess(sygusPath);
@@ -339,7 +424,10 @@ std::string SyGuSGenerater::runCVC5SygusInProcess(const std::string& sygusPath){
     // Without this the parser refuses synth-fun; the cvc5 binary sets it from
     // --lang=sygus2.
     solver.setOption("sygus", "true");
-    solver.setOption("tlimit", std::to_string(sygusTimeoutMs));
+    // tlimit is enforced only by the cvc5 driver binary; in the library it
+    // is a no-op and a hard block searches until the core timeout kills it.
+    // tlimit-per bounds each check, and this problem has one check-synth.
+    solver.setOption("tlimit-per", std::to_string(sygusTimeoutMs));
 
     cvc5::parser::SymbolManager symbols(tm);
     cvc5::parser::InputParser parser(&solver, &symbols);
@@ -744,7 +832,9 @@ std::string SyGuSGenerater::renderArguments(
 
 std::string SyGuSGenerater::createConstraint(bool constraintType,int index)
 {
-    assert(index >= 0 && static_cast<std::size_t>(index) < constraints[0].size());
+    const auto& selected = constraintType ? constraints : falseConstraints;
+    assert(index >= 0 && !selected.empty() &&
+           static_cast<std::size_t>(index) < selected[0].size());
 
     std::vector<std::string> bound;
     const std::string arguments =

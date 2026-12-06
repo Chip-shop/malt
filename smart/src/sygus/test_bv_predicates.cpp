@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -7,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 #include "SyGuSGenerater.h"
 #include "SmtFunctionParser.h"
@@ -260,6 +263,152 @@ void testLtlCvc5ResultParsesToSystemVerilog() {
     fs::remove(path, error);
 }
 
+Value* bitValue(bool value) {
+    VCDValue encoded(value ? VCD_1 : VCD_0);
+    return new Value(&encoded);
+}
+
+// Solve one generated problem; returns cvc5's answer and the generator's
+// infeasibility verdict.
+struct Solved {
+    std::string answer, infeasibility;
+    double seconds = 0;
+};
+
+Solved solve(std::vector<Signal> signals, const std::string& mode,
+             const std::vector<std::vector<Value*>>& positive,
+             const std::vector<std::vector<Value*>>& negative, int latency = 0,
+             int timeoutMs = 5000) {
+    const fs::path path = fs::temp_directory_path() / "smart-sygus-feasibility.sl";
+    Solved solved;
+    SyGuSGenerater generator;
+    generator.setSignals(&signals);
+    generator.setBvPredicateMode(mode);
+    generator.setSygusTimeoutMs(timeoutMs);
+    generator.addConstraints(positive, true);
+    if (!negative.empty()) generator.addConstraints(negative, false);
+    solved.infeasibility = latency == 0
+                               ? generator.printSysgusPath(path.string())
+                               : generator.printLTLSygusPath(path.string(), latency);
+    const auto start = std::chrono::steady_clock::now();
+    solved.answer = generator.solve(path.string(), solved.infeasibility);
+    solved.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::error_code error;
+    fs::remove(path, error);
+    return solved;
+}
+
+void testGrammarWithoutTerminalIsNotSolved() {
+    // Every signal multi-bit and no predicates: Atom has no leaf. cvc5 1.4.2
+    // overflowed its stack on this grammar and killed the block.
+    std::vector<std::unique_ptr<Value>> values;
+    auto own = [&](Value* value) { values.emplace_back(value); return value; };
+    const auto solved = solve({bits("count", 8), bits("limit", 4)}, "off",
+                              {{own(vectorValue(1, 8))}, {own(vectorValue(2, 4))}},
+                              {{own(vectorValue(3, 8))}, {own(vectorValue(2, 4))}});
+    check(solved.infeasibility.find("no terminal") != std::string::npos &&
+              solved.answer.empty(),
+          "a grammar without terminals is reported and cvc5 is not called");
+}
+
+void testIndistinguishableExamplesAreNotSolved() {
+    std::vector<std::unique_ptr<Value>> values;
+    auto own = [&](Value* value) { values.emplace_back(value); return value; };
+    // valid is the only argument the grammar reads; both examples have it 1.
+    const auto collide = solve({boolean("valid"), bits("count", 8)}, "unsigned",
+                               {{own(bitValue(true))}, {own(vectorValue(5, 8))}},
+                               {{own(bitValue(true))}, {own(vectorValue(9, 8))}});
+    check(collide.infeasibility.find("agree on every argument") != std::string::npos &&
+              collide.infeasibility.find("(true)") != std::string::npos &&
+              collide.answer.empty(),
+          "examples equal on every readable argument are reported, cvc5 not called");
+
+    const auto separate = solve({boolean("valid"), bits("count", 8)}, "off",
+                                {{own(bitValue(true))}, {own(vectorValue(5, 8))}},
+                                {{own(bitValue(false))}, {own(vectorValue(5, 8))}});
+    check(separate.infeasibility.empty() &&
+              separate.answer.find("define-fun inv") != std::string::npos,
+          "examples a readable argument separates still go to cvc5 and solve");
+
+    // Under unsigned predicates two 8-bit signals are readable.
+    const auto readable = solve({boolean("valid"), bits("count", 8), bits("limit", 8)},
+                                "unsigned",
+                                {{own(bitValue(true))}, {own(vectorValue(1, 8))},
+                                 {own(vectorValue(2, 8))}},
+                                {{own(bitValue(true))}, {own(vectorValue(2, 8))},
+                                 {own(vectorValue(1, 8))}});
+    check(readable.infeasibility.empty() &&
+              readable.answer.find("define-fun inv") != std::string::npos,
+          "BitVec signals a predicate reads count as readable");
+
+    // LTL: the negative's next state differs only in a multi-bit signal.
+    const auto ltl = solve({boolean("valid"), bits("count", 8)}, "off",
+                           {{own(bitValue(true)), own(bitValue(true))},
+                            {own(vectorValue(1, 8)), own(vectorValue(2, 8))}},
+                           {{own(bitValue(true))}, {own(vectorValue(3, 8))}}, 1);
+    check(ltl.infeasibility.find("agree on every argument") != std::string::npos &&
+              ltl.answer.empty(),
+          "the check covers both halves of an LTL argument list");
+}
+
+void testVerdictComesFromTheCaller() {
+    // The verdict is what printing returned, passed back by the caller; the
+    // file holds only the problem. One generator prints a solvable problem
+    // (one positive, one negative) and then an unsolvable one (a second
+    // negative equal to the positive).
+    std::vector<std::unique_ptr<Value>> values;
+    auto own = [&](Value* value) { values.emplace_back(value); return value; };
+    const fs::path dir = fs::temp_directory_path() /
+                         ("smart-sygus-verdicts-" + std::to_string(::getpid()));
+    std::error_code error;
+    fs::remove_all(dir, error);
+    fs::create_directories(dir);
+    const auto solvable = (dir / "solvable.sl").string();
+    const auto unsolvable = (dir / "unsolvable.sl").string();
+
+    SyGuSGenerater generator;
+    std::vector<Signal> signals = {boolean("readable")};
+    generator.setSignals(&signals);
+    generator.setKeepTempFiles(true);
+    // An ordinary comment that reads like a verdict changes nothing.
+    generator.addConstraintComments("smart: no solution in this grammar: prior attempt", true);
+    generator.addConstraints({{own(bitValue(true))}}, true);
+    generator.addConstraints({{own(bitValue(false))}}, false);
+    const auto solvableVerdict = generator.printSysgusPath(solvable);
+    generator.addConstraints({{own(bitValue(true))}}, false);
+    const auto unsolvableVerdict = generator.printSysgusPath(unsolvable);
+
+    const auto solves = [](const std::string& answer) {
+        return answer.find("define-fun inv") != std::string::npos;
+    };
+    check(solvableVerdict.empty() && !unsolvableVerdict.empty() &&
+              readFile(unsolvable).find(unsolvableVerdict) == std::string::npos,
+          "printing returns the verdict and leaves the file to the problem");
+    check(solves(generator.solve(solvable, solvableVerdict)) &&
+              generator.solve(unsolvable, unsolvableVerdict).empty(),
+          "solve skips cvc5 only for the verdict its caller passes");
+    check(solves(generator.runCVC5Sygus(solvable)),
+          "solving a file ignores its comments, as cvc5 does");
+    fs::remove_all(dir, error);
+}
+
+void testTimeLimitHoldsInProcess() {
+    // Infeasible, but only through what the predicates can say: count < limit
+    // and count != limit hold in both examples. cvc5 cannot prove that and
+    // searches; libcvc5 ignored `tlimit` and searched on until killed.
+    std::vector<std::unique_ptr<Value>> values;
+    auto own = [&](Value* value) { values.emplace_back(value); return value; };
+    const auto solved = solve({bits("count", 2), bits("limit", 2)}, "unsigned",
+                              {{own(vectorValue(1, 2))}, {own(vectorValue(2, 2))}},
+                              {{own(vectorValue(0, 2))}, {own(vectorValue(3, 2))}}, 0,
+                              1000);
+    check(solved.infeasibility.empty() &&
+              solved.answer.find("define-fun inv") == std::string::npos &&
+              solved.seconds < 4.0,
+          "the in-process time limit stops an unsolvable search (took " +
+              std::to_string(solved.seconds) + " s, limit 1 s)");
+}
+
 void testGeneratorRejectsUnknownMode() {
     bool failed = false;
     try {
@@ -283,6 +432,10 @@ int main() {
     testCvc5SolvesGeneratedGrammar();
     testLtlCvc5ResultParsesToSystemVerilog();
     testGeneratorRejectsUnknownMode();
+    testGrammarWithoutTerminalIsNotSolved();
+    testIndistinguishableExamplesAreNotSolved();
+    testVerdictComesFromTheCaller();
+    testTimeLimitHoldsInProcess();
 
     if (failures != 0) {
         std::cout << failures << " BitVec predicate test(s) failed\n";
