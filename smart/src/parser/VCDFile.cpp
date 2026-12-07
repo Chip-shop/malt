@@ -88,7 +88,16 @@ void VCDFile::add_signal_value(
     VCDTimedValue * time_val,
     VCDSignalHash   hash
 ){
-    this -> val_map[hash] -> push_back(time_val);
+    auto values = this -> val_map.find(hash);
+    if(values == this -> val_map.end()) {
+        // No $var declares this identifier, so there is no signal to record
+        // the value under. EBMC writes such values for compilation-unit
+        // constants (`$unit::NAME`).
+        delete time_val -> value;
+        delete time_val;
+        return;
+    }
+    values -> second -> push_back(time_val);
 }
 
 

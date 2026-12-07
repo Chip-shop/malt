@@ -134,6 +134,41 @@ void testTimescale(const std::string& dir) {
     }
 }
 
+// EBMC names each signal by its hierarchical path, and also writes values
+// for compilation-unit constants (here an enum member of a package) that it
+// never declares. Such a value change used to crash the parser.
+const char* kEbmcCounterexample = R"(
+$timescale 1ns $end
+$scope module top $end
+  $var wire 5 top.ALU_AND ALU_AND [4:0] $end
+  $var wire 1 top.valid valid $end
+$upscope $end
+$enddefinitions $end
+#0
+b00100 $unit::ALU_AND
+1$unit::FLAG
+b00100 top.ALU_AND
+1top.valid
+#1
+0top.valid
+)";
+
+void testUndeclaredValueIsIgnored(const std::string& dir) {
+    const auto path = dir + "/ebmc_result.vcd";
+    std::ofstream(path) << kEbmcCounterexample;
+    VCDFileParser parser;
+    VCDFile* file = parser.parse_file(path);
+    check(file != nullptr, "a counterexample with undeclared constant values parses");
+    if (file != nullptr) {
+        const auto* valid = file->get_signal_values("top.valid");
+        const auto* alu = file->get_signal_values("top.ALU_AND");
+        check(valid != nullptr && valid->size() == 2 && alu != nullptr && alu->size() == 1 &&
+                  file->get_signal_values("$unit::ALU_AND") == nullptr,
+              "declared signals keep their values; undeclared ones get none");
+        delete file;
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -143,6 +178,7 @@ int main() {
     testDepthIsNotTruncated(dir);
     testMiningASubmoduleScope(dir);
     testTimescale(dir);
+    testUndeclaredValueIsIgnored(dir);
     fs::remove_all(dir);
 
     if (failures != 0) {
