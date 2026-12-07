@@ -268,6 +268,8 @@ int main() {
                       "a user module and instance named like the driver by macros keep working");
                 check(values.count("ic") && values.at("ic") == 7,
                       "an anyconst register's own initializer is not overwritten later");
+                check(values.count("cnt") && values.at("cnt") == opts.cycles,
+                      "every cycle clocks the design once, the first included");
                 std::ifstream vcd(result.vcdPaths.front());
                 std::stringstream text;
                 text << vcd.rdbuf();

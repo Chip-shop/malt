@@ -356,7 +356,11 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
     }
 
     if (clock) {
-        os << "\n    top->" << *clock << " = 0;\n";
+        // Settle the model at clock 0 before the first rising edge. Without
+        // an evaluated low value, Verilator 5.037 takes the first
+        // `clock = 1` eval for no edge and never clocks cycle 0 in, while
+        // 5.047 (and the iverilog testbench) count it as a posedge.
+        os << "\n    top->" << *clock << " = 0; top->eval();\n";
         if (reset) {
             os << "    top->" << reset->signal << " = " << reset->active << ";\n"
                << "    for (int i = 0; i < " << reset->cycles << "; ++i) {\n"
