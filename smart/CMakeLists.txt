@@ -14,7 +14,7 @@ if(SMART_EXTERNAL_HWCBMC)
     execute_process(COMMAND "${CVC5_EXECUTABLE}" --version
         RESULT_VARIABLE CVC5_VERSION_RESULT OUTPUT_VARIABLE CVC5_VERSION_TEXT)
     if(NOT CVC5_VERSION_RESULT STREQUAL "0" OR
-       NOT CVC5_VERSION_TEXT MATCHES "^cvc5 1[.]4[.]2( |$)")
+       NOT CVC5_VERSION_TEXT MATCHES "^cvc5 1[.]4[.]2([ \n]|$)")
         message(FATAL_ERROR "Expected cvc5 1.4.2 under ${CVC5_ROOT}. Run 'make deps' or set CVC5_ROOT.")
     endif()
 
