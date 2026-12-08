@@ -115,6 +115,10 @@ module top(input clk, output [3:0] a, output [3:0] b, output [3:0] c, output [7:
   (* anyconst *) reg [3:0] ci = 4'd7;  // the design's initializer wins, as before
   assign ic = ci;
   reg [7:0] cnt = 0;
+  reg [3:0] dly;
+  initial begin
+    #0 dly = 4'd6;  // Vitis HLS writes delays like this one
+  end
   reg [7:0] seen;
   initial seen = k;  // an anyconst value is in place before initial blocks
   always @(posedge clk) cnt <= cnt + 1;
@@ -270,6 +274,8 @@ int main() {
                       "an anyconst register's own initializer is not overwritten later");
                 check(values.count("cnt") && values.at("cnt") == opts.cycles,
                       "every cycle clocks the design once, the first included");
+                check(values.count("dly") && values.at("dly") == 6,
+                      "a delay in an initial block is ignored, as in EBMC");
                 std::ifstream vcd(result.vcdPaths.front());
                 std::stringstream text;
                 text << vcd.rdbuf();
