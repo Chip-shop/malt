@@ -75,6 +75,11 @@ std::vector<OptionSpec> buildTable() {
          "keep the working directory on success"},
         {"assume", "assume", 0, T::StringList, std::vector<std::string>{}, "",
          "EXPR", "extra assume, repeatable; formal side only"},
+        {"define", "define", 'D', T::StringList, std::vector<std::string>{}, "",
+         "NAME[=VALUE]", "preprocessor define for the frontend, simulation and "
+         "EBMC, repeatable"},
+        {"include_dir", "include-dir", 'I', T::StringList, std::vector<std::string>{}, "",
+         "DIR", "include directory for the frontend, simulation and EBMC, repeatable"},
 
         // --- design / stimulus -----------------------------------------
         {"clock", "clock", 0, T::String, std::string(""), "", "NAME",

@@ -233,11 +233,20 @@ ExitCode Pipeline::run(RunSummary& summary) {
     const auto simulatorName = options_.getString("simulator");
     const bool useVerilator = simulatorName.empty() || simulatorName == "verilator";
 
+    // Every tool sees the same preprocessor input. The tools run in other
+    // directories, so an include directory is resolved here.
+    const auto defines = helper::resolveDefines(options_.getStringList("define"));
+    std::vector<std::string> includeDirs;
+    for (const auto& dir : options_.getStringList("include_dir"))
+        includeDirs.push_back(fs::absolute(dir).string());
+
     // ---- frontend ------------------------------------------------------
     frontend::ModuleInfo info;
     std::vector<frontend::ElaboratedInstance> instances;
     frontend::HwcbmcOptions frontendOptions;
     frontendOptions.autoDiscoverSiblings = discoverSiblings;
+    frontendOptions.defines = defines;
+    frontendOptions.includePaths = includeDirs;
     for (std::size_t i = 1; i < inputs.size(); ++i)
         frontendOptions.extraFiles.push_back(inputs[i]);
     try {
@@ -333,6 +342,7 @@ ExitCode Pipeline::run(RunSummary& summary) {
         }
         auto blockOptions = options_;
         blockOptions.set("clock", assertionClock);
+        blockOptions.set("include_dir", includeDirs);
         writeFile(work.effectiveConfigFile(), blockOptions.toJson());
         // Start fresh: a stale log from a previous run in the same workdir
         // would be worse than none.
@@ -366,6 +376,8 @@ ExitCode Pipeline::run(RunSummary& summary) {
     harness.clock = options_.getString("clock");
     harness.reset = parseResetOption(options_.getString("reset"));
     harness.firstIndex = 1;  // sim1.vcd .. simN.vcd, as the legacy tree had
+    harness.defines = defines;
+    harness.includeDirs = includeDirs;
     harness.simulationTimeoutSeconds =
         static_cast<int>(options_.getInt("simulation_timeout"));
 
@@ -880,6 +892,8 @@ ExitCode Pipeline::run(RunSummary& summary) {
         check.timeoutSeconds = static_cast<int>(options_.getInt("check_timeout"));
         check.jobs = jobs;
         check.scratchDir = work.formalDir();
+        check.defines = defines;
+        check.includeDirs = includeDirs;
         // The property goes into whichever file declares the target module,
         // and every other file is handed to EBMC untouched.
         auto target = emit::fileDeclaringModule(workdirDesign, injectModule);

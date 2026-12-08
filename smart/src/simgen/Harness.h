@@ -92,6 +92,10 @@ struct HarnessOptions {
     std::string vvp = "vvp";
     std::string verilator = "verilator";
 
+    // --define and --include-dir, passed to the simulator's compile.
+    std::vector<std::string> defines;
+    std::vector<std::string> includeDirs;
+
     // What to hash when measuring state diversity. Empty means the top's own
     // variables (ModuleInfo::variables) under the fuzz policy, and outputs and
     // free registers otherwise, where nothing reads the hash.

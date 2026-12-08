@@ -20,6 +20,7 @@
 #include "Options.h"
 #include "Pipeline.h"
 #include "SVModule.h"
+#include "Shell.h"
 
 namespace {
 
@@ -74,6 +75,8 @@ int dumpFrontend(const smart::pipeline::Options& options) {
     frontendOptions.autoDiscoverSiblings =
         files.size() == 1 && options.getBool("discover_siblings");
     frontendOptions.extraFiles.assign(files.begin() + 1, files.end());
+    frontendOptions.defines = smart::helper::resolveDefines(options.getStringList("define"));
+    frontendOptions.includePaths = options.getStringList("include_dir");
     const auto info = smart::frontend::parseModuleFile(file, top, frontendOptions);
     std::cout << smart::frontend::dumpJson(info) << "\n";
     return 0;

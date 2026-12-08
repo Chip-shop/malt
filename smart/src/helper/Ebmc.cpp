@@ -2,6 +2,7 @@
 
 #include "Shell.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cerrno>
@@ -148,7 +149,12 @@ std::string ebmcCommand(const std::string& designFile, const EbmcOptions& option
     files.insert(files.begin() + options.designFileIndex, designFile);
     for(const auto& file : files)
         command << ' ' << shellQuote(file);
-    command << " -D FORMAL --systemverilog";
+    // FORMAL is only the default: EBMC would ignore a user's own definition.
+    const bool userFormal = std::any_of(options.defines.begin(), options.defines.end(),
+        [](const std::string& define) { return macroName(define) == "FORMAL"; });
+    if(!userFormal)
+        command << " -D FORMAL";
+    command << " --systemverilog" << preprocessorFlags(options.defines, options.includeDirs);
     if(allowConstantOobRead())
         command << " --allow-constant-oob-read";
     if(options.unbounded)

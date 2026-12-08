@@ -24,6 +24,7 @@ namespace fs = std::filesystem;
 #include <sys/types.h>
 #include "Options.h"
 #include "BlockRunner.h"
+#include "Shell.h"
 
 //global variables
 int latency = 0;
@@ -167,6 +168,8 @@ int runSmartBlock(int argc, char* argv[]){
       static_cast<int>(options.getInt("reachability_bound")));
   checker->setUnboundCheck(unboundCheckSet);
   checker->setLegacyEbmcOutput(options.getString("ebmc_checker") == "legacy");
+  checker->setPreprocessor(smart::helper::resolveDefines(options.getStringList("define")),
+                           options.getStringList("include_dir"));
   
   //Read from trace & Generate Signals
   module->addTracesfromDir(SIM,sim_path);
