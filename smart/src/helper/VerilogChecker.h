@@ -59,6 +59,8 @@ class VerilogChecker {
         void setReachabilityBound(int);
         void setUnboundCheck(bool);
         void setLegacyEbmcOutput(bool legacy);
+        void setPreprocessor(const std::vector<std::string>& defines,
+                             const std::vector<std::string>& includeDirs);
         void setTopModule(std::string);
         void setInjectModule(std::string);
         void setClock(std::string);
@@ -69,6 +71,7 @@ class VerilogChecker {
     private:
         Timer* timer;
         bool legacyEbmcOutput = false;
+        std::vector<std::string> defines, includeDirs;
         bool unboundCheck;
         int bound;
         int reachabilityBound = 10;

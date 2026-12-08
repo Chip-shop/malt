@@ -312,7 +312,8 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
     if (useVerilator) {
         std::ostringstream preprocess;
         preprocess << helper::shellQuote(options.verilator) << " -E -P -I"
-                   << helper::shellQuote(simSrcDir.string());
+                   << helper::shellQuote(simSrcDir.string())
+                   << helper::preprocessorFlags(options.defines, options.includeDirs);
         for (const auto& file : strippedFiles) preprocess << " " << helper::shellQuote(file);
         int preprocessCode = 0;
         sources.push_back(run(preprocess.str(), preprocessCode));
@@ -368,7 +369,8 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
                 << helper::shellQuote((fs::path(workDir) / "obj_dir").string())
                 << " --top-module " << helper::shellQuote(info.top)
                 << " -o " << helper::shellQuote("sim_" + info.top);
-        compile << " -I" << helper::shellQuote(simSrcDir.string());
+        compile << " -I" << helper::shellQuote(simSrcDir.string())
+                << helper::preprocessorFlags(options.defines, options.includeDirs);
         for (const auto& file : strippedFiles)
             compile << " " << helper::shellQuote(file);
         if (!driver.empty()) compile << " " << helper::shellQuote(driverPath.string());
@@ -386,7 +388,8 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
         compile << " -I " << helper::shellQuote(simSrcDir.string());
         compile << " -I "
                 << helper::shellQuote(
-                       fs::path(designFiles.front()).parent_path().string());
+                       fs::path(designFiles.front()).parent_path().string())
+                << helper::preprocessorFlags(options.defines, options.includeDirs);
         for (const auto& file : strippedFiles)
             compile << " " << helper::shellQuote(file);
         compile << " " << helper::shellQuote(tbPath.string());

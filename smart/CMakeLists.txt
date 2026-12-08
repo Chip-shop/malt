@@ -278,6 +278,11 @@ add_test(NAME blocks COMMAND test_blocks)
 add_test(NAME smt_parser COMMAND test_smt_parser)
 add_test(NAME bv_predicates COMMAND test_bv_predicates)
 add_test(NAME verilator_driver COMMAND test_verilator_driver)
+add_test(NAME preprocessor
+         COMMAND ${CMAKE_COMMAND} -DSMART=$<TARGET_FILE:smart>
+                 -DWORK=${CMAKE_CURRENT_BINARY_DIR}/preprocessor-test
+                 -P ${SMART_SRC}/pipeline/testdata/preprocessor/check.cmake)
+set_tests_properties(preprocessor PROPERTIES TIMEOUT 300)
 add_executable(test_hwcbmc_frontend ${SMART_SRC}/frontend/test_hwcbmc_frontend.cpp)
 target_link_libraries(test_hwcbmc_frontend PRIVATE smart_hwcbmc_frontend)
 add_test(NAME hwcbmc_frontend COMMAND test_hwcbmc_frontend)

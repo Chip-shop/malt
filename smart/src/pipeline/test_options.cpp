@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "Options.h"
+#include "../helper/Shell.h"
 
 using smart::pipeline::Options;
 
@@ -129,6 +130,17 @@ void testCommandLine() {
     auto predicates = parse({"design.sv", "--bv-predicates", "unsigned"});
     check(predicates.getString("bv_predicates") == "unsigned",
           "--bv-predicates accepts unsigned");
+
+    auto preprocessor = parse({"design.sv", "-DFORMAL", "-D", "WIDTH=4", "--define=X",
+                               "-Iinc", "--include-dir", "dir two"});
+    check(preprocessor.getStringList("define") ==
+                  std::vector<std::string>({"FORMAL", "WIDTH=4", "X"}) &&
+              preprocessor.getStringList("include_dir") ==
+                  std::vector<std::string>({"inc", "dir two"}),
+          "-D/--define and -I/--include-dir repeat, attached or not");
+    check(smart::helper::resolveDefines({"A=1", "B", "A=2"}) ==
+              std::vector<std::string>({"A=2", "B"}),
+          "a repeated define is passed once, its last definition winning");
 
     auto assumptions =
         parse({"design.sv", "--assumption-mining", "suggest"});

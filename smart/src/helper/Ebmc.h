@@ -15,6 +15,8 @@ struct EbmcOptions {
     int timeoutSeconds = 0;  // A synthesis block already has its own deadline.
     std::vector<std::string> extraFiles;
     std::size_t designFileIndex = 0;
+    std::vector<std::string> defines;      // --define
+    std::vector<std::string> includeDirs;  // --include-dir
 };
 
 enum class EbmcStatus { Verified, Refuted, Unknown, TimedOut, Error };
