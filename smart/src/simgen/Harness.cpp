@@ -360,6 +360,10 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
                 // when its inputs and clock change in one eval() (Crisp
                 // review_xor).
                 << " --public-flat-rw"
+                // Ignore delays, as EBMC's proofs do. Without one of
+                // --timing / --no-timing, Verilator 5 rejects any delay, such
+                // as the `#0` in the initial blocks Vitis HLS writes.
+                << " --no-timing"
                 << " --Mdir "
                 << helper::shellQuote((fs::path(workDir) / "obj_dir").string())
                 << " --top-module " << helper::shellQuote(info.top)
