@@ -1,6 +1,9 @@
 #ifndef SETUPS_H
 #define SETUPS_H
 
+#include <iostream>
+#include <string>
+
 // Debugging Settings
 //
 // Verbosity is a RUNTIME setting now (`smart -v` / `-q`); it used to be the
@@ -9,7 +12,6 @@
 // block writes into its own log.
 inline int smartVerbosity = 0;
 #define deleteTempFile true
-#define runRandomState true
 
 inline void print(std::string message)
 {

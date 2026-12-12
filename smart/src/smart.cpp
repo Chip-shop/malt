@@ -3,9 +3,12 @@
 #include <memory>
 #include <vector>
 #include <cassert>
+#include <cerrno>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <algorithm>
+#include <stdexcept>
 namespace fs = std::filesystem;
 
 #include "Trace.h"
@@ -30,8 +33,6 @@ namespace fs = std::filesystem;
 int latency = 0;
 std::string sim_path    = "runtime/sim_results";
 std::string smt_path    = "runtime/smt_results";
-std::string ebmcPath = "runtime/formal/formal.sv";
-std::string ebmcReachable = "runtime/formal/reachable.sv";
 std::string moduleName = "";
 std::string mineModule = "";
 std::string injectModule = "";
@@ -52,8 +53,7 @@ Timer* timer;
 SmtFunctionParser parser;
 
 //Help function
-void modifySignals(std::string,int mode);
-void intersectionSignals(std::string);
+void modifySignals(const std::string&);
 void printCoreSignals(std::vector<Signal>*);
 bool writeStringToFile(const std::string&, const std::string&,std::ios::openmode);
 bool append_with_lock_posix(const std::string&, const std::string&);
@@ -175,7 +175,7 @@ int runSmartBlock(int argc, char* argv[]){
   module->addTracesfromDir(SIM,sim_path);
   module->addTracesfromDir(SMT,smt_path);
   signals = module->getAllSignals();
-  modifySignals(initVariables,1);
+  modifySignals(initVariables);
   std::sort(signals->begin(),signals->end());
   sygus->setSignals(signals);
   checker->setSignals(signals);
@@ -250,8 +250,15 @@ int runSmartBlock(int argc, char* argv[]){
   }
   if(checked.status == EbmcStatus::Verified){
     writeStringToFile(resultFileDir,sygusfunc->getBodyVerilogExpr(),std::ios::out);
-    writeStringToFile("runtime/SygusResult.sl",Cvc5result,std::ios::app);
-    writeStringToFile("runtime/CompareResult.txt",sygusfunc->getBodyVerilogExpr()+":\n"+Cvc5result+"\n",std::ios::app);
+    if (!append_with_lock_posix("runtime/SygusResult.sl", Cvc5result)) {
+      delete sygusfunc;
+      throw std::runtime_error("failed to append verified assertion to runtime/SygusResult.sl");
+    }
+    if (!append_with_lock_posix("runtime/CompareResult.txt",
+                                sygusfunc->getBodyVerilogExpr()+":\n"+Cvc5result+"\n")) {
+      delete sygusfunc;
+      throw std::runtime_error("failed to append verified assertion to runtime/CompareResult.txt");
+    }
     print("Last assertion "+sygusfunc->getBodyVerilogExpr()+" is verified and written to "+resultFileDir);
   }
   else{
@@ -259,8 +266,10 @@ int runSmartBlock(int argc, char* argv[]){
       print(checked.detail + "\n");
   }
 
-  writeStringToFile("log.txt", "Block " + core_id + ": " + helper::statusName(checked.status) +
-                    "\n" + timer->printTime() + "\n", std::ios::out | std::ios::app);
+  if (!append_with_lock_posix("log.txt", "Block " + core_id + ": " + helper::statusName(checked.status) +
+                              "\n" + timer->printTime() + "\n")) {
+    printError("Warning: failed to append block summary to log.txt");
+  }
   delete sygusfunc;
   fs::remove_all(smt_path);
   switch (checked.status) {
@@ -309,69 +318,77 @@ bool writeStringToFile(const std::string& filename, const std::string& content, 
 }
 
 bool append_with_lock_posix(const std::string& path, const std::string& content) {
-    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
-    if (fd == -1) return false;
-    if (::flock(fd, LOCK_EX) != 0) { ::close(fd); return false; }
+    int fd;
+    do {
+        fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    } while (fd == -1 && errno == EINTR);
+    if (fd == -1) {
+        std::cerr << "Error: Unable to open file " << path << " for appending: "
+                  << std::strerror(errno) << std::endl;
+        return false;
+    }
+    while (::flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        const int err = errno;
+        std::cerr << "Error: Unable to lock file " << path << ": "
+                  << std::strerror(err) << std::endl;
+        ::close(fd);
+        return false;
+    }
     const char* p = content.data();
     size_t n = content.size();
+    bool ok = true;
     while (n > 0) {
         ssize_t w = ::write(fd, p, n);
-        if (w < 0) { ::flock(fd, LOCK_UN); ::close(fd); return false; }
-        p += w; n -= (size_t)w;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            const int err = errno;
+            std::cerr << "Error: Unable to write to file " << path << ": "
+                      << std::strerror(err) << std::endl;
+            ok = false;
+            break;
+        }
+        if (w == 0) {
+            std::cerr << "Error: Short write (0 bytes) to file " << path << std::endl;
+            ok = false;
+            break;
+        }
+        p += w;
+        n -= static_cast<size_t>(w);
     }
 
     ::flock(fd, LOCK_UN);
     ::close(fd);
-    return true;
+    return ok;
 }
 
-void modifySignals(std::string removeVariablesPath,int mode){
+void modifySignals(const std::string& keepVariablesPath){
   std::vector<std::string> lines;
-  std::ifstream file(removeVariablesPath); // Open the file
+  std::ifstream file(keepVariablesPath); // Open the file
 
   if (!file.is_open()) {
-      std::cerr << "Error: Unable to open file " << removeVariablesPath << std::endl;
+      std::cerr << "Error: Unable to open file " << keepVariablesPath << std::endl;
       return;
-      // exit(1);
-      // return lines; // Return an empty vector if the file cannot be opened
   }
 
   std::string line;
   while (std::getline(file, line)) { // Read the file line by line
       lines.push_back(line); // Add each line to the vector
   }
-  if(mode == 0){
-    for(auto &line : lines){
-      //if in mode 0, we remove the signal with the same name in file
-      for(auto it = signals->begin(); it != signals->end();){
 
-          if(it->name == line){
-          it = signals->erase(it);
-          }
-          else{
-            ++it;
-          }
-        }
-    }
-  }
-
-  if(mode == 1){
-    // we will keep the signals inside the file
-    std::vector<Signal> tempSignals;
-    for(auto &line : lines){
-      for(auto &signal : *signals){
-        if(signal.name == line){
-          tempSignals.push_back(signal);
-        }
+  // Keep only the signals listed in the file
+  std::vector<Signal> tempSignals;
+  for(const auto &name : lines){
+    for(const auto &signal : *signals){
+      if(signal.name == name){
+        tempSignals.push_back(signal);
       }
     }
-    signals->clear();
-    for(auto &signal : tempSignals){
-      signals->push_back(signal);
-    }
   }
-
-
+  signals->clear();
+  for(const auto &signal : tempSignals){
+    signals->push_back(signal);
+  }
 }
 
 SygusFunction* parseSygusFunction(const std::string& sygusPath,SyGuSGenerater* sygus,bool isLTL,
@@ -385,7 +402,9 @@ SygusFunction* parseSygusFunction(const std::string& sygusPath,SyGuSGenerater* s
     }
     catch(const std::exception& e){
       timer->stop(CVC5_Timer);
-      writeStringToFile("log.txt","This "+core_id+" 's Result: -1(Sygus infeasible)\n"+timer->printTime()+"\n",std::ios::out|std::ios::app);
+      if (!append_with_lock_posix("log.txt","This "+core_id+" 's Result: -1(Sygus infeasible)\n"+timer->printTime()+"\n")) {
+        printError("Warning: failed to append infeasibility entry to log.txt");
+      }
       fs::remove_all(smt_path);
       exit(static_cast<int>(smart::pipeline::BlockExit::NoAssertion));
   }

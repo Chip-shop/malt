@@ -24,13 +24,6 @@
 
 namespace fs = std::filesystem;
 
-std::string trim(const std::string &str) {
-    size_t first = str.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return "";
-    size_t last = str.find_last_not_of(" \t\r\n");
-    return str.substr(first, last - first + 1);
-}
-
 VerilogChecker::VerilogChecker() {
     verilogSrcPath = "";
     formalFilePath = "";
@@ -202,9 +195,6 @@ bool VerilogChecker::checkStateReachability(State* state) {
         unboundCheck = savedUnboundCheck;
         bound = savedBound;
     }
-    else if(solver==BackEndSolver::SBY) {
-        result = runSby();
-    }
     if(deleteTempFile)
         deleteVerilogFile();
     return !result;
@@ -224,16 +214,6 @@ smart::helper::EbmcResult VerilogChecker::checkExprSafety(SygusFunction* func,
     smart::helper::EbmcResult result{EbmcStatus::Error, {}};
     if(solver == BackEndSolver::EBMC)
         result = runEBMC(tracePath, scope);
-    else if(solver == BackEndSolver::SBY)
-    {
-        result.status = runSby() ? EbmcStatus::Verified : EbmcStatus::Refuted;
-        if(result.status == EbmcStatus::Refuted)
-        {
-            const auto vcdPath = homePath + "/runtime/formal/dis_task/engine_0/trace.vcd";
-            fs::copy_file(vcdPath, tracePath, fs::copy_options::overwrite_existing);
-            result.counterexample = tracePath;
-        }
-    }
     if(deleteTempFile)
         deleteVerilogFile();
     return result;
@@ -303,63 +283,6 @@ void VerilogChecker::setTopModule(std::string topModule) {
 
 void VerilogChecker::setClock(std::string clock) {
     this->clock = std::move(clock);
-}
-
-bool VerilogChecker::runSby() {
-    //we should write an dis.sby file
-    std::string sbyFilePath = "runtime/formal/dis.sby";
-    std::ofstream sbyFile(sbyFilePath);
-    if(!sbyFile.is_open()) {
-        printError("Error: Unable to open sby file "+sbyFilePath+"\n");
-        exit(1);
-    }    
-    sbyFile << "[tasks]" << std::endl;
-    sbyFile << "task bmc_check files" << std::endl;
-    sbyFile << std::endl;
-
-    sbyFile << "[options]" << std::endl;
-    sbyFile << "bmc_check:" << std::endl;
-    sbyFile << "mode bmc" << std::endl;
-    sbyFile << "depth " << 3 << std::endl;
-    // sbyFile << "depth " << bound << std::endl;
-    sbyFile << "timeout 120" << std::endl;
-    sbyFile << "vcd_sim on"<<std::endl;
-    // sbyFile << "append 10"<<std::endl;
-    // sbyFile << "skip 5"<<std::endl;
-    
-    // sbyFile << "vcd_sim on" << std::endl;
-    sbyFile << std::endl;
-
-    sbyFile << "[engines]" << std::endl;
-    sbyFile << "bmc_check:" << std::endl;
-    sbyFile << "smtbmc --unroll"<<std::endl;
-    sbyFile << std::endl;
-
-    sbyFile << "[script]" << std::endl;
-    sbyFile << "files:" << std::endl;
-    sbyFile << "read -sv " << formalFilePath << std::endl;
-    for(auto &path : relatedFilePaths) {
-        sbyFile << "read -sv " << path << std::endl;
-    }
-    sbyFile << "prep -top " << topModule << std::endl;
-    sbyFile.close();
-
-    // print("Successfully wrote sby file "+sbyFilePath+"\n");
-
-
-    std::string command = "";
-    command += smart::helper::shellQuote("sby")+" "+smart::helper::shellQuote(sbyFilePath);
-    command += " -f";
-
-    command += " > /dev/null 2>&1";
-    printDebug("Running SBY with command: "+command+"\n",1);
-    timer->start(timerType::FM_Timer);
-    int status = system(command.c_str());
-    // print("The command is "+command+"\n");
-    // print("The status is "+std::to_string(status)+"\n");
-    timer->stop(timerType::FM_Timer);
-    printDebug("SBY result is "+std::to_string(status),1);
-    return status==0;
 }
 
 void VerilogChecker::setHomePath(std::string path) {

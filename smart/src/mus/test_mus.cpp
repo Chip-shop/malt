@@ -95,6 +95,35 @@ void testMinimiser() {
     std::remove(out.c_str());
 }
 
+void testExpiredDeadlineSkipsGroups() {
+    // Three independent nontrivial groups under an already-expired deadline
+    // must mark timedOut without launching fresh solver queries for each group.
+    const auto variables = write("vars_timeout.txt", "a1\na2\nb1\nb2\nc1\nc2\n");
+    const auto sl = write("res_timeout.sl",
+        "(define-fun inv ((a1 Bool) (a2 Bool)) Bool (or a1 a2))\n"
+        "(define-fun inv ((b1 Bool) (b2 Bool)) Bool (or b1 b2))\n"
+        "(define-fun inv ((c1 Bool) (c2 Bool)) Bool (or c1 c2))\n");
+
+    const auto result = smart::mus::getMus(variables, sl, 0);
+    check(result.groups == 3, "three independent groups are detected");
+    check(result.timedOut, "expired deadline sets timedOut");
+    check(result.assignments.empty(),
+          "expired deadline skips solver queries across all nontrivial groups");
+    std::remove(variables.c_str());
+    std::remove(sl.c_str());
+
+    // Minimiser with an already-expired deadline conservatively keeps all assertions.
+    const auto in = write("min_timeout_in.sl",
+        "(define-fun inv ((a Bool) (b Bool)) Bool (and a b))\n"
+        "(define-fun inv ((a Bool) (b Bool)) Bool a)\n");
+    const auto out = write("min_timeout_out.sl", "");
+    const auto minResult = smart::mus::minimiseAssertions(in, out, 0);
+    check(minResult.before == 2 && minResult.after == 2,
+          "minimiser under expired deadline conservatively keeps all assertions");
+    std::remove(in.c_str());
+    std::remove(out.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -102,6 +131,7 @@ int main() {
     testBitVectorBodies();
     testEmptyInputs();
     testMinimiser();
+    testExpiredDeadlineSkipsGroups();
 
     if (failures != 0) {
         std::cout << failures << " mus test(s) failed\n";

@@ -1,5 +1,6 @@
 #include "Module.h"
 #include "Trace.h"
+#include <algorithm>
 #include <vector>
 #include <filesystem>
 #include <set>
@@ -32,8 +33,13 @@ void Module::addTrace(TraceType traceType,std::string input_tracePath){
 }
 
 void Module::addTracesfromDir(TraceType traceType, std::string dirPath){
+    std::vector<fs::path> entries;
     for (const auto & entry : fs::directory_iterator(dirPath)){
-        addTrace(traceType,entry.path());
+        entries.push_back(entry.path());
+    }
+    std::sort(entries.begin(), entries.end());
+    for (const auto & path : entries){
+        addTrace(traceType, path.string());
     }
 }
 

@@ -91,20 +91,29 @@ flex_target(VCDScanner
 add_flex_bison_dependency(VCDScanner VCDParser)
 
 # --- the reusable core ------------------------------------------------------
-file(GLOB SMART_CORE_SOURCES
-    ${SMART_SRC}/parser/*.cpp
-    ${SMART_SRC}/tracer/*.cpp
-    ${SMART_SRC}/helper/*.cpp
-    ${SMART_SRC}/sygus/*.cpp)
-# Tests live next to the code they test, and these four directories are picked
-# up by wildcard. Without this a test_*.cpp added under one of them is linked
-# into the library with its own main() and the build fails on the second one.
-list(FILTER SMART_CORE_SOURCES EXCLUDE REGEX "/test_[^/]*\\.cpp$")
+set(SMART_CORE_SOURCES
+    ${SMART_SRC}/parser/SmtFunctionParser.cpp
+    ${SMART_SRC}/parser/SygusExpr.cpp
+    ${SMART_SRC}/parser/VCDFile.cpp
+    ${SMART_SRC}/parser/VCDFileParser.cpp
+    ${SMART_SRC}/parser/VCDValue.cpp
+    ${SMART_SRC}/tracer/Module.cpp
+    ${SMART_SRC}/tracer/State.cpp
+    ${SMART_SRC}/tracer/Trace.cpp
+    ${SMART_SRC}/tracer/Value.cpp
+    ${SMART_SRC}/helper/Timer.cpp
+    ${SMART_SRC}/helper/VerilogChecker.cpp
+    ${SMART_SRC}/sygus/StateMaker.cpp
+    ${SMART_SRC}/sygus/SyGuSGenerater.cpp)
 
 add_library(smart_ebmc STATIC ${SMART_SRC}/helper/Ebmc.cpp)
 target_compile_definitions(smart_ebmc PRIVATE SMART_EBMC_PATH="${HWCBMC_EBMC}")
 target_link_libraries(smart_ebmc PUBLIC Threads::Threads)
-list(FILTER SMART_CORE_SOURCES EXCLUDE REGEX "/Ebmc\\.cpp$")
+
+# --- emit (WP7): final EBMC gate + the file the user gets -------------------
+add_library(smart_emit STATIC ${SMART_SRC}/emit/AssertionWriter.cpp)
+target_include_directories(smart_emit PUBLIC ${SMART_SRC}/emit)
+target_link_libraries(smart_emit PUBLIC smart_ebmc)
 
 add_library(smart_core STATIC
     ${SMART_CORE_SOURCES}
@@ -121,7 +130,7 @@ target_include_directories(smart_core PUBLIC
     ${SMART_GENERATED}
     ${NLOHMANN_INCLUDE_DIR})
 
-target_link_libraries(smart_core PUBLIC Threads::Threads cvc5_api smart_ebmc)
+target_link_libraries(smart_core PUBLIC Threads::Threads cvc5_api smart_ebmc smart_emit)
 
 # --- frontend ---------------------------------------------------------------
 # SVModule is the frozen regex ORACLE and the ModuleInfo contract (WP2-regex);
@@ -134,11 +143,7 @@ target_include_directories(smart_frontend PUBLIC ${SMART_SRC}/frontend)
 # The block logic itself lives in smart_core as runSmartBlock().
 add_executable(smart_out ${SMART_SRC}/smart_main.cpp)
 set_target_properties(smart_out PROPERTIES OUTPUT_NAME smart.out)
-# smart_emit: runSmartBlock() resolves the file declaring the inject module
-# through emit::fileDeclaringModule (smart.cpp:128). The `smart` binary already
-# linked it; smart.out did not, so `cmake --build build` failed at link since
-# e31e679 while ctest stayed green (no suite builds smart.out).
-target_link_libraries(smart_out PRIVATE smart_core smart_pipeline smart_emit)
+target_link_libraries(smart_out PRIVATE smart_core)
 
 # Standalone frontend dump + spec tests (WP2-regex evidence, kept green).
 add_executable(frontend_dump ${SMART_SRC}/frontend/frontend_dump.cpp)
@@ -188,6 +193,10 @@ target_include_directories(smart_pipeline PUBLIC
 
 target_link_libraries(smart_core PUBLIC smart_pipeline)
 
+add_library(smart_blocks STATIC ${SMART_SRC}/pipeline/Blocks.cpp)
+target_include_directories(smart_blocks PUBLIC ${SMART_SRC}/pipeline)
+target_link_libraries(smart_blocks PUBLIC smart_core)
+
 add_executable(test_options ${SMART_SRC}/pipeline/test_options.cpp)
 target_link_libraries(test_options PRIVATE smart_pipeline)
 
@@ -202,11 +211,6 @@ target_link_libraries(test_mus PRIVATE smart_mus)
 add_executable(mus_bench ${SMART_SRC}/mus/mus_bench.cpp)
 target_link_libraries(mus_bench PRIVATE smart_mus)
 
-# --- emit (WP7): final EBMC gate + the file the user gets -------------------
-add_library(smart_emit STATIC ${SMART_SRC}/emit/AssertionWriter.cpp)
-target_include_directories(smart_emit PUBLIC ${SMART_SRC}/emit)
-target_link_libraries(smart_emit PUBLIC smart_ebmc)
-
 add_executable(test_emit ${SMART_SRC}/emit/test_emit.cpp)
 target_link_libraries(test_emit PRIVATE smart_emit)
 
@@ -217,10 +221,9 @@ add_executable(smart
     ${SMART_SRC}/main.cpp
     ${SMART_SRC}/pipeline/Pipeline.cpp
     ${SMART_SRC}/pipeline/BlockRunner.cpp
-    ${SMART_SRC}/pipeline/Blocks.cpp
     ${SMART_SRC}/pipeline/WorkDir.cpp)
 target_link_libraries(smart PRIVATE
-    smart_core smart_pipeline smart_simgen smart_emit smart_mus
+    smart_blocks smart_core smart_pipeline smart_simgen smart_emit smart_mus
     smart_hwcbmc_frontend)
 # The product sits at the top of the build tree, not among the dev tools.
 set_target_properties(smart PROPERTIES
@@ -231,19 +234,12 @@ set_target_properties(smart PROPERTIES
 add_executable(vcd_signals ${SMART_SRC}/simgen/vcd_signals.cpp)
 target_link_libraries(vcd_signals PRIVATE smart_core)
 
-# Which VCD scopes become candidate variables, and under what name. Blocks.cpp
-# is compiled in directly because it belongs to the `smart` executable rather
-# than to a library, and candidateVariables() is the entry point the pipeline
-# actually calls.
-add_executable(test_trace
-    ${SMART_SRC}/tracer/test_trace.cpp
-    ${SMART_SRC}/pipeline/Blocks.cpp)
-target_link_libraries(test_trace PRIVATE smart_core)
+# Which VCD scopes become candidate variables, and under what name.
+add_executable(test_trace ${SMART_SRC}/tracer/test_trace.cpp)
+target_link_libraries(test_trace PRIVATE smart_blocks)
 
-add_executable(test_blocks
-    ${SMART_SRC}/pipeline/test_blocks.cpp
-    ${SMART_SRC}/pipeline/Blocks.cpp)
-target_link_libraries(test_blocks PRIVATE smart_core)
+add_executable(test_blocks ${SMART_SRC}/pipeline/test_blocks.cpp)
+target_link_libraries(test_blocks PRIVATE smart_blocks)
 # GNU linker's test-only wrapper lets the suite vary the hardware query used
 # by Options::defaultJobs without changing production worker scheduling.
 target_link_options(test_blocks PRIVATE

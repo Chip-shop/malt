@@ -80,19 +80,15 @@ class SyGuSGenerater
         std::string createAtomXGrammar(int);
         std::string createExprGrammar();
         std::string createExprXGrammar();
-        std::string createSingleBvGrammar(Signal);
         std::string createMixBvGrammar(const std::vector<Signal>,int);
         std::string createCmpBvGrammar(const std::vector<Signal>&,int);
         std::string createBvPredicateProductions(int) const;
         std::string createKeyGrammar(int);
         std::string createConstraint(bool,int);
         std::string createLTLConstraint(bool,int,int);
-        std::string sygusSort(const Signal&) const;
-        // Render one `(inv ...)` argument list. Values that are undefined
-        // become fresh universally quantified variables, appended to `bound`,
-        // instead of disqualifying the whole constraint.
-        std::string renderArguments(const std::vector<std::vector<Value*>>&, int,
-                                    std::vector<std::string>& bound) const;
+        // Render one `(inv ...)` argument list, filling undefined values with
+        // concrete zeros instead of disqualifying the whole constraint.
+        std::string renderArguments(const std::vector<std::vector<Value*>>&, int) const;
         bool checkConstraintsDefined(int,bool);
         // Which `inv` arguments a grammar term can depend on, in argument
         // order (signals, then their next-state copies for latency > 0).

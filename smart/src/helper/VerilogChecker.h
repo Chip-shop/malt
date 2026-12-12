@@ -29,8 +29,7 @@ enum PropertyType{
 };
 
 enum BackEndSolver{
-    EBMC,
-    SBY
+    EBMC
 };
 
 class VerilogChecker {
@@ -106,7 +105,6 @@ class VerilogChecker {
         std::size_t designFileIndex = 0;
         smart::helper::EbmcResult runEBMC(const std::string& trace = {},
                                          const std::string& scope = {});
-        bool runSby();
 
         std::string generateFormalFilePath(PropertyType);
         State* makeReachableState(std::vector<Value*>);

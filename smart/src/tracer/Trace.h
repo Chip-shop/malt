@@ -5,7 +5,6 @@
 #include "VCDFile.hpp"
 #include "VCDValue.hpp"
 #include "Value.h"
-#include "SignalGather.h"
 #include "VCDFileParser.hpp"
 #include "State.h"
 

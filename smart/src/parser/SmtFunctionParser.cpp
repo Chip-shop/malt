@@ -43,8 +43,6 @@ SygusExpr* SmtFunctionParser::parseExpression(std::istringstream& stream,bool is
     //print("stream after skipping whitespace: " + stream.str() + "\n");
     char ch = stream.peek();
 
-    std::string parsedChar(1, ch);
-
     if (ch == '(') {
         stream.get();
         std::string opToken = parseToken(stream);

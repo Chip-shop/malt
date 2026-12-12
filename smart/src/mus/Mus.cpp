@@ -321,7 +321,8 @@ struct MusCheck {
 // satisfy every assertion? Assumption tags give us the unsat core when not.
 MusCheck isMus(cvc5::TermManager& tm, const std::vector<cvc5::Term>& assertions,
                const std::map<std::string, cvc5::Term>& variables,
-               const std::set<std::string>& candidate) {
+               const std::set<std::string>& candidate,
+               const std::optional<Clock::time_point>& deadline) {
     MusCheck result;
     if (candidate.empty()) {
         result.isMus = true;
@@ -332,6 +333,12 @@ MusCheck isMus(cvc5::TermManager& tm, const std::vector<cvc5::Term>& assertions,
     solver.setOption("produce-models", "true");
     solver.setOption("produce-unsat-cores", "true");
     solver.setOption("minimal-unsat-cores", "true");
+    if (deadline.has_value()) {
+        const auto remainingMs = std::max<long long>(
+            1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                   *deadline - Clock::now()).count());
+        solver.setOption("tlimit-per", std::to_string(remainingMs));
+    }
 
     std::vector<cvc5::Term> bound;
     for (const auto& name : candidate) {
@@ -469,6 +476,8 @@ MusResult getMus(const std::string& variablesFile, const std::string& sygusResul
     result.groups = static_cast<int>(groups.size());
 
     const auto deadline = Clock::now() + std::chrono::seconds(timeoutSeconds);
+    const std::optional<Clock::time_point> solverDeadline =
+        timeoutSeconds > 0 ? std::optional<Clock::time_point>(deadline) : std::nullopt;
     std::set<std::string> msa;
 
     for (const auto& group : groups) {
@@ -488,8 +497,14 @@ MusResult getMus(const std::string& variablesFile, const std::string& sygusResul
         }
 
         std::set<std::string> candidate = approxMinimalHittingSet(groupVariablesPer);
+        if (Clock::now() >= deadline) {
+            result.timedOut = true;
+            msa.insert(candidate.begin(), candidate.end());
+            continue;
+        }
+
         auto check = isMus(tm, groupAssertions, builder.variables(),
-                           difference(allVariables, candidate));
+                           difference(allVariables, candidate), solverDeadline);
 
         while (!check.isMus) {
             if (Clock::now() >= deadline) {
@@ -504,9 +519,15 @@ MusResult getMus(const std::string& variablesFile, const std::string& sygusResul
             const auto witnesses = minimalWitnesses(candidate, coreVariables);
             if (witnesses.empty()) break;  // no progress possible
             candidate.insert(witnesses.begin(), witnesses.end());
+            if (Clock::now() >= deadline) {
+                result.timedOut = true;
+                break;
+            }
             check = isMus(tm, groupAssertions, builder.variables(),
-                          difference(allVariables, candidate));
+                          difference(allVariables, candidate), solverDeadline);
         }
+
+        if (Clock::now() >= deadline) result.timedOut = true;
 
         msa.insert(candidate.begin(), candidate.end());
         for (const auto& [name, value] : check.assignments)
@@ -544,7 +565,6 @@ MinimiseResult minimiseAssertions(const std::string& inSl, const std::string& ou
 
     std::vector<cvc5::Term> terms;
     std::vector<std::size_t> keep;
-    std::vector<std::set<std::string>> variablesPer;
     for (std::size_t i = 0; i < definitions.size(); ++i) {
         for (const auto& [name, width] : definitions[i].params) builder.variable(name, width);
         try {
@@ -552,7 +572,6 @@ MinimiseResult minimiseAssertions(const std::string& inSl, const std::string& ou
             const auto tokens = tokenize(definitions[i].body);
             const SExpr expression = parseSExpr(tokens, at);
             terms.push_back(builder.build(expression));
-            variablesPer.push_back(freeVariables(terms.back()));
             keep.push_back(i);
         } catch (const std::exception&) {
             // Unparseable bodies are kept verbatim: dropping an assertion we
@@ -578,6 +597,13 @@ MinimiseResult minimiseAssertions(const std::string& inSl, const std::string& ou
         for (std::size_t i = 0; i < kept.size(); ++i)
             if (kept[i] && i != dropped) remaining.push_back(terms[i]);
         if (remaining.empty()) return false;
+
+        if (timeoutSeconds > 0) {
+            const auto remainingMs = std::max<long long>(
+                1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                       deadline - Clock::now()).count());
+            solver.setOption("tlimit-per", std::to_string(remainingMs));
+        }
 
         solver.push();
         for (const auto& term : remaining) solver.assertFormula(term);

@@ -615,28 +615,6 @@ std::string SyGuSGenerater::createFunctionGrammar(int latency)
     return functionGrammar;
 }
 
-std::string SyGuSGenerater::createSingleBvGrammar(Signal signal)
-{   
-    std::string startName = "Single_"+signal.toSygusName();
-
-    std::string bvGrammar=std::string("("+startName+" (_ BitVec " + std::to_string(signal.getWidth()) + ") \n") +std::string("    ( \n");
-    bvGrammar += std::string("\t")+signal.toSygusName()+"\n";
-    bvGrammar += std::string("\t(bvneg ")+ startName + ")\n";
-    bvGrammar += std::string("\t(bvnot ")+ startName + ")\n";
-    bvGrammar += std::string("\t(bvand ")+ startName + " " + startName + ")\n";
-    bvGrammar += std::string("\t(bvor ")+ startName + " " + startName + ")\n";
-    bvGrammar += std::string("\t(bvxor ")+ startName + " " + startName + ")\n";
-    bvGrammar += std::string("\t(bvadd ")+ startName + " " + startName + ")\n";
-    bvGrammar += std::string("\t(bvsub ")+ startName + " " + startName + ")\n";
-    bvGrammar += std::string("\t(bvmul ")+ startName + " " + startName + ")\n";
-    // bvGrammar += std::string("\t(bvudiv ")+ startName + " " + startName + ")\n";
-    // bvGrammar += std::string("\t(bvlshr ")+ startName + " " + startName + ")\n";
-    // bvGrammar += std::string("\t(bvshl ")+ startName + " " + startName + ")\n";
-    bvGrammar += std::string("\t)\n")+
-    std::string(")\n");
-    return bvGrammar;
-}
-
 std::string SyGuSGenerater::createMixBvGrammar(std::vector<Signal> signals, int latency){
     std::string mixBvGrammar = "";
     if(latency == 0){
@@ -777,13 +755,6 @@ std::string SyGuSGenerater::createExprXGrammar()
     return exprXGra;
 }
 
-std::string SyGuSGenerater::sygusSort(const Signal& signal) const
-{
-    if(signal.type == SignalType::BITS)
-        return "(_ BitVec " + std::to_string(signal.lindex - signal.rindex + 1) + ")";
-    return "Bool";
-}
-
 // One `(inv ...)` argument list.
 //
 // An undefined value means "any value of this signal gives the same
@@ -806,10 +777,8 @@ std::string SyGuSGenerater::sygusSort(const Signal& signal) const
 // to 9 on plena_data_flow_control_flat. Saying less, cheaply, is worth more
 // here than saying everything.
 std::string SyGuSGenerater::renderArguments(
-    const std::vector<std::vector<Value*>>& values, int index,
-    std::vector<std::string>& bound) const
+    const std::vector<std::vector<Value*>>& values, int index) const
 {
-    (void)bound;  // no quantified positions any more; kept for the signature
     std::string arguments;
     for(std::size_t i = 0; i < values.size(); ++i){
         Value* value = values[i][index];
@@ -836,21 +805,11 @@ std::string SyGuSGenerater::createConstraint(bool constraintType,int index)
     assert(index >= 0 && !selected.empty() &&
            static_cast<std::size_t>(index) < selected[0].size());
 
-    std::vector<std::string> bound;
-    const std::string arguments =
-        renderArguments(constraintType ? constraints : falseConstraints, index, bound);
+    const std::string arguments = renderArguments(selected, index);
 
-    std::string constraintLine = "(constraint ";
-    if(!bound.empty()){
-        constraintLine += "(forall (";
-        for(const auto& variable : bound) constraintLine += variable;
-        constraintLine += ") ";
-    }
-    constraintLine += "(=(inv " + arguments + ") ";
+    std::string constraintLine = "(constraint (=(inv " + arguments + ") ";
     constraintLine += constraintType ? "true" : "false";
-    constraintLine += ")";
-    if(!bound.empty()) constraintLine += ")";
-    constraintLine += ")\n";
+    constraintLine += "))\n";
     return constraintLine;
 }
 
@@ -883,18 +842,18 @@ std::string SyGuSGenerater::createLTLConstraint(bool constraintType,int index,in
 
     constraintLine += "(constraint (=(inv ";
     if(constraintType){   
-        for(auto constraint : constraints){
+        for(const auto& constraint : constraints){
             constraintLine += constraint[index]->toSyGusString() + " ";
         }
-        for(auto constraint : constraints){
+        for(const auto& constraint : constraints){
             constraintLine += constraint[index + latency]->toSyGusString() + " ";
         }
     }
     else{
-        for(auto constraint : constraints){
+        for(const auto& constraint : constraints){
             constraintLine += constraint[index]->toSyGusString() + " ";
         }
-        for(auto constraint : falseConstraints){
+        for(const auto& constraint : falseConstraints){
             constraintLine += constraint[index]->toSyGusString() + " ";
         }
     }
