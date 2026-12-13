@@ -22,6 +22,7 @@ class Module{
     ~Module();
     void setClock(std::string clock);
     void setTopScope(std::string top);
+    void setDeclaredSignals(std::set<std::string> signals);
     void addTrace(TraceType,std::string);
     void addTracesfromDir(TraceType,std::string);
     std::vector<Signal>* getAllSignals();
@@ -35,6 +36,7 @@ class Module{
     bool hierarchical;
     std::string clockName;
     std::string topScope;
+    std::set<std::string> declaredSignals;
 
     std::vector<Trace*> traces;
     std::vector<std::string> tracePaths;

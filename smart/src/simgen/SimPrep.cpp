@@ -1,5 +1,6 @@
 #include "SimPrep.h"
 
+#include "../frontend/SVModule.h"
 #include "../helper/Shell.h"
 
 #include <cstdlib>
@@ -860,17 +861,6 @@ bool hasLineDirectives(std::string_view text) {
     return false;
 }
 
-std::string escapeSvIdent(std::string_view name) {
-    bool simple = !name.empty() &&
-                  (std::isalpha(static_cast<unsigned char>(name[0])) || name[0] == '_');
-    for (std::size_t i = 1; simple && i < name.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(name[i]);
-        if (!std::isalnum(c) && c != '_' && c != '$') simple = false;
-    }
-    if (simple) return std::string(name);
-    return "\\" + std::string(name) + " ";
-}
-
 std::string joinSvRef(const std::string& prefix, const std::string& seg) {
     return prefix.empty() ? seg : prefix + "." + seg;
 }
@@ -898,9 +888,9 @@ void visitMonitorMember(const slang::ast::Symbol& member,
                         static_cast<int32_t>(inst.arrayPath[i]) + dims[i].lower();
                     idxSuffix += "[" + std::to_string(svIdx) + "]";
                 }
-                segRef = escapeSvIdent(baseName) + idxSuffix;
+                segRef = frontend::escapedIdentifier(baseName) + idxSuffix;
             } else {
-                segRef = escapeSvIdent(inst.name);
+                segRef = frontend::escapedIdentifier(std::string(inst.name));
             }
             const std::string fullRef = joinSvRef(refPrefix, segRef);
             if (inst.body.find("__smart_assume_ok") != nullptr) {
@@ -923,8 +913,8 @@ void visitMonitorMember(const slang::ast::Symbol& member,
                 if (!entry || entry->isUninstantiated) continue;
                 std::string idx;
                 if (entry->arrayIndex) idx = entry->arrayIndex->toString();
-                const std::string fullRef =
-                    joinSvRef(refPrefix, escapeSvIdent(extName) + "[" + idx + "]");
+                const std::string fullRef = joinSvRef(
+                    refPrefix, frontend::escapedIdentifier(extName) + "[" + idx + "]");
                 collectElaboratedMonitors(*entry, fullRef, out);
             }
             break;
@@ -934,7 +924,8 @@ void visitMonitorMember(const slang::ast::Symbol& member,
             if (gen.isUninstantiated) return;
             const std::string extName = gen.getExternalName();
             const std::string fullRef =
-                extName.empty() ? refPrefix : joinSvRef(refPrefix, escapeSvIdent(extName));
+                extName.empty() ? refPrefix
+                                : joinSvRef(refPrefix, frontend::escapedIdentifier(extName));
             collectElaboratedMonitors(gen, fullRef, out);
             break;
         }

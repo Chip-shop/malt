@@ -163,6 +163,15 @@ int runSmartBlock(int argc, char* argv[]){
           : options.getString("clock");
   module->setClock(simClock);
   module->setTopScope(moduleName);
+  {
+    std::set<std::string> selectedNames;
+    std::ifstream varIn(initVariables);
+    std::string line;
+    while (std::getline(varIn, line)) {
+      if (!line.empty()) selectedNames.insert(line);
+    }
+    if (!selectedNames.empty()) module->setDeclaredSignals(std::move(selectedNames));
+  }
   sygus = new SyGuSGenerater();
   sygus->setSygusTimeoutMs(static_cast<int>(options.getInt("sygus_timeout_ms")));
   sygus->setUseSubprocess(options.getBool("sygus_subprocess"));

@@ -356,6 +356,56 @@ $enddefinitions $end
     check(names == std::vector<std::string>({"__VALUE", "a", "clk"}),
           "v2-P2a Trace preserves user RTL __VALUE while excluding __Vclklast/__Vcellinp and __smart_assume_ok");
     delete sigs;
+
+    // v3-P2: Lowercase user RTL signal `__Vvalid` alongside Verilator internal
+    // `__Vclklast__TOP__clk` exercised through BOTH Module (SIM with
+    // declaredSignals) and TraceType::SMT (which must never drop `__V*`).
+    const char* kLowercaseUserVcd = R"(
+$timescale 1ps $end
+$scope module TOP $end
+ $scope module top $end
+  $var wire 1 ! clk $end
+  $var wire 1 " __Vvalid $end
+  $var wire 1 # __Vclklast__TOP__clk $end
+  $var wire 1 $ __smart_assume_ok $end
+ $upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+1!
+1"
+0#
+1$
+#5
+0!
+)";
+    const auto lcVcd = root / "lowercase_user_v.vcd";
+    writeFile(lcVcd, kLowercaseUserVcd);
+
+    Module simMod("top", false);
+    simMod.setClock("clk");
+    simMod.setTopScope("top");
+    simMod.setDeclaredSignals({"clk", "__Vvalid"});
+    simMod.addTrace(TraceType::SIM, lcVcd.string());
+    auto* simSigs = simMod.getAllSignals();
+    std::vector<std::string> simNames;
+    for (const auto& s : *simSigs) simNames.push_back(s.name);
+    std::sort(simNames.begin(), simNames.end());
+    check(simNames == std::vector<std::string>({"__Vvalid", "clk"}),
+          "v3-P2 Module (SIM) with declaredSignals preserves lowercase __Vvalid and excludes __Vclklast");
+    delete simSigs;
+
+    Module smtMod("top", false);
+    smtMod.setTopScope("top");
+    smtMod.addTrace(TraceType::SMT, lcVcd.string());
+    auto* smtSigs = smtMod.getAllSignals();
+    std::vector<std::string> smtNames;
+    for (const auto& s : *smtSigs) smtNames.push_back(s.name);
+    std::sort(smtNames.begin(), smtNames.end());
+    check(std::find(smtNames.begin(), smtNames.end(), "__Vvalid") != smtNames.end() &&
+              std::find(smtNames.begin(), smtNames.end(), "__smart_assume_ok") == smtNames.end(),
+          "v3-P2 Module (SMT) never drops __V* user signals while still excluding __smart_assume_ok");
+    delete smtSigs;
 }
 
 // ---------------------------------------------------------------------------
@@ -784,6 +834,42 @@ endmodule
               std::string("v2-P1 `ifdef VERILATOR child monitor (") +
                   (withTopMonitor ? "with passing top monitor" : "without top monitor") +
                   "): Fuzz & Trace both agree on 0 valid cycles");
+    }
+
+    // v3-P1: Monitored child with an escaped keyword instance name (`\wire `)
+    // must use `frontend::escapedIdentifier` in XMRs so Verilator compiles and
+    // Fuzz + Trace both observe the monitor cleanly.
+    {
+        const auto dir = root / "v3_p1_escaped_kw_inst";
+        const auto srcPath = dir / "escaped_kw.sv";
+        writeFile(srcPath, R"sv(
+module kw_child(input logic clk);
+  initial assume (1'b0);
+endmodule
+module kw_top(input logic clk, input logic d, output logic [2:0] y);
+  initial y = 3'd0;
+  always @(posedge clk) y <= y + {2'b0, d};
+  kw_child \wire (.clk(clk));
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "kw_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "d"}, {"output", 3, "y"}};
+        info.variables = {{"y", 3, true}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.policy = TracePolicy::Fuzz;
+        opts.fuzzIterations = 4;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk", "kw_top");
+        check(sim.fuzz.maxValidCycles == 0 && tr.getValidCycles() == 0 && tr.hadAssumeViolation(),
+              "v3-P1 escaped keyword instance name (\\wire ): Verilator compiles and Fuzz & Trace agree on 0 valid cycles");
     }
 
     // P2-5: End-to-end cycle-0 violation through `smart` binary -> clean

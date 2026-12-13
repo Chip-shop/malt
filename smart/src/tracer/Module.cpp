@@ -23,6 +23,10 @@ void Module::setTopScope(std::string top){
     this->topScope = std::move(top);
 }
 
+void Module::setDeclaredSignals(std::set<std::string> signals){
+    this->declaredSignals = std::move(signals);
+}
+
 void Module::addTrace(TraceType traceType,std::string input_tracePath){
     for(auto tracePath:tracePaths){
         if(tracePath == input_tracePath){
@@ -37,7 +41,8 @@ void Module::addTrace(TraceType traceType,std::string input_tracePath){
                              hierarchical ? moduleName : std::string(),
                              selectedInstance ? moduleName : std::string(),
                              clockName,
-                             topScope);
+                             topScope,
+                             declaredSignals);
     traces.push_back(trace);
     tracePaths.push_back(input_tracePath);
 }

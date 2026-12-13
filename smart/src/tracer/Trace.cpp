@@ -358,16 +358,24 @@ void Trace::readVCDFile(VCDFile* vcdFile){
 
     valueLength = static_cast<int>(sampledTimes.size());
 
-    // Step 3: Populate signals_map (excluding M2 monitor and Verilator __V*
-    // internal signals) over the valid-prefix cycle ticks. Even if sampledTimes
-    // is empty (cycle-0 assume violation), every design signal key is still
-    // registered with an empty vector so getAllSignals() never crashes.
+    const auto shouldExclude = [&](const std::string& ref) {
+        // Never apply Verilator's `__V*` internal-signal filter to SMT
+        // counterexamples (EBMC emits only real design signals).
+        if (traceType == TraceType::SMT) return isAssumeMonitorSignal(ref);
+        return isExcludedInternalSignal(ref, declaredSignals);
+    };
+
+    // Step 3: Populate signals_map (excluding M2 monitor and undeclared
+    // Verilator __V* internal signals on SIM traces) over the valid-prefix
+    // cycle ticks. Even if sampledTimes is empty (cycle-0 assume violation),
+    // every design signal key is still registered with an empty vector so
+    // getAllSignals() never crashes.
     for(VCDScope* scope : *vcdFile -> get_scopes()){
         const auto found = naming.find(scope);
         if(found == naming.end()) continue;
         const auto& named = found->second;
         for(VCDSignal* signal : scope -> signals){
-            if (isExcludedInternalSignal(signal->reference, declaredSignals)) continue;
+            if (shouldExclude(signal->reference)) continue;
 
             Signal s = createSignal(signal,named.first,named.second);
 
@@ -404,7 +412,7 @@ void Trace::readVCDFile(VCDFile* vcdFile){
             if(found == naming.end()) continue;
             const auto& named = found->second;
             for(VCDSignal* signal: scope->signals){
-                if (isExcludedInternalSignal(signal->reference, declaredSignals)) continue;
+                if (shouldExclude(signal->reference)) continue;
                 Signal s = createSignal(signal,named.first,named.second);
                 VCDValue* val = vcdFile->get_signal_value_at(signal->hash,time);
                 if(val == nullptr){
