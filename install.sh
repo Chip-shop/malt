@@ -6,8 +6,8 @@
 #   ./install.sh --check  # just report what is missing
 #
 # What gets installed:
-#   .deps/hw-cbmc         EBMC (verification) + the Verilog frontend we link
-#   .deps/slang           slang CST parser/rewriter for simulation preprocessing
+#   .deps/hw-cbmc         external EBMC binary (formal verification only)
+#   .deps/slang           slang SystemVerilog frontend + CST simulation preprocessor
 #   .deps/include         header-only build dependencies
 #   otherTools/oss-cad-suite  Verilator (default) + optional iverilog/vvp
 #   otherTools/cvc5       libcvc5 (SyGuS + MSA/MUS), headers and static libs
@@ -156,7 +156,7 @@ if [[ "$SMART_EXTERNAL_HWCBMC" == ON ]]; then
     fi
 else
     echo
-    echo "== hw-cbmc (EBMC + Verilog frontend) =="
+    echo "== hw-cbmc (external EBMC binary) =="
     mkdir -p "$SMART_DEPS_ROOT"
     if [ ! -e "$HWCBMC_DIR/.git" ]; then
         git init "$HWCBMC_DIR"
@@ -172,7 +172,7 @@ else
 fi
 
 echo
-echo "== slang (CST simulation preprocessor) =="
+echo "== slang (SystemVerilog frontend + CST simulation preprocessor) =="
 if slang_bundle_ready; then
     echo "already present: $slang_build_dir"
 elif [[ "$SMART_EXTERNAL_HWCBMC" == ON && ( -n "${SLANG_ROOT:-}" || -n "${SLANG_BUILD_DIR:-}" ) ]]; then

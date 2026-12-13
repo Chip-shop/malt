@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "BlockRunner.h"
-#include "HwcbmcFrontend.h"
+#include "SlangFrontend.h"
 #include "Options.h"
 #include "Pipeline.h"
 #include "SVModule.h"
@@ -71,7 +71,7 @@ int dumpFrontend(const smart::pipeline::Options& options) {
     const auto& file = files.front();
     const auto top = options.getString("top");
 
-    smart::frontend::HwcbmcOptions frontendOptions;
+    smart::frontend::FrontendOptions frontendOptions;
     frontendOptions.autoDiscoverSiblings =
         files.size() == 1 && options.getBool("discover_siblings");
     frontendOptions.extraFiles.assign(files.begin() + 1, files.end());

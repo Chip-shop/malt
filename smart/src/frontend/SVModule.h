@@ -22,6 +22,7 @@ struct Port {
     std::string dir;   // "input" | "output" | "inout"
     int width;         // resolved bit width; -1 if unresolvable (Python None)
     std::string name;
+    bool isSigned = false;
 };
 
 struct FreeReg {

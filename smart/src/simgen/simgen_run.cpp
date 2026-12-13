@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "Harness.h"
-#include "HwcbmcFrontend.h"
+#include "SlangFrontend.h"
 
 namespace fs = std::filesystem;
 
@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     if (outDir.empty()) outDir = workDir + "/sim_results";
 
     try {
-        smart::frontend::HwcbmcOptions frontendOptions;
+        smart::frontend::FrontendOptions frontendOptions;
         const auto info = smart::frontend::parseModuleFile(design, top, frontendOptions);
         if (!frontendOptions.elaborated) {
             std::cerr << "simgen_run: warning: widths unresolved ("

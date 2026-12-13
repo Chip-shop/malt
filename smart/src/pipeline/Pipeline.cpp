@@ -29,7 +29,7 @@
 #include "Harness.h"
 #include "../helper/Shell.h"
 #include "Mus.h"
-#include "HwcbmcFrontend.h"
+#include "SlangFrontend.h"
 #include "SVModule.h"
 #include "WorkDir.h"
 
@@ -243,7 +243,7 @@ ExitCode Pipeline::run(RunSummary& summary) {
     // ---- frontend ------------------------------------------------------
     frontend::ModuleInfo info;
     std::vector<frontend::ElaboratedInstance> instances;
-    frontend::HwcbmcOptions frontendOptions;
+    frontend::FrontendOptions frontendOptions;
     frontendOptions.autoDiscoverSiblings = discoverSiblings;
     frontendOptions.defines = defines;
     frontendOptions.includePaths = includeDirs;

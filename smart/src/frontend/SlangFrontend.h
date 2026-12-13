@@ -1,7 +1,8 @@
-// SMART's input metadata from the shared EBMC Verilog frontend.
+// SMART's input metadata from the slang SystemVerilog frontend.
+// Pure C++17 header boundary: slang C++20 headers stay private to SlangFrontend.cpp.
 
-#ifndef SMART_FRONTEND_HWCBMCFRONTEND_H
-#define SMART_FRONTEND_HWCBMCFRONTEND_H
+#ifndef SMART_FRONTEND_SLANGFRONTEND_H
+#define SMART_FRONTEND_SLANGFRONTEND_H
 
 #include <string>
 #include <vector>
@@ -11,7 +12,7 @@
 namespace smart {
 namespace frontend {
 
-struct HwcbmcOptions {
+struct FrontendOptions {
     // Additional design files to elaborate together with the main one (the
     // plan's multi-file case). The directory of the main file is scanned for
     // sibling `.sv`/`.v` files when `autoDiscoverSiblings` is set.
@@ -24,7 +25,7 @@ struct HwcbmcOptions {
     // Extra `-D` defines, "NAME" or "NAME=VALUE".
     std::vector<std::string> defines;
 
-    // The standalone frontend reports when it had to use unresolved widths.
+    // Retained for compatibility with callers that inspect elaboration status.
     bool elaborated = true;
     std::string elaborationError;
 };
@@ -41,15 +42,21 @@ struct ElaboratedInstance {
     std::vector<std::string> inputs;
 };
 
-// Parse and elaborate the design, reporting errors to the caller.
+// Normalize a `-D` define for slang's PreprocessorOptions::predefines.
+// Native EBMC and Verilator expand a bare `-D NAME` (without `=`) to empty,
+// whereas slang defaults bare `NAME` to `1`. Appending `=` keeps slang in
+// lockstep with EBMC and Verilator so MALT never elaborates a different
+// circuit than the formal checker or simulator.
+std::string normalizeDefineForSlang(const std::string& define);
+
+// Parse and elaborate the design with slang, reporting errors via exceptions.
 ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
-                           HwcbmcOptions& options,
+                           FrontendOptions& options,
                            std::vector<ElaboratedInstance>* instances = nullptr,
                            std::vector<std::string>* inputs = nullptr);
 
-inline ModuleInfo parseModuleFile(const std::string& path, const std::string& top)
-{
-    HwcbmcOptions options;
+inline ModuleInfo parseModuleFile(const std::string& path, const std::string& top) {
+    FrontendOptions options;
     return parseModuleFile(path, top, options);
 }
 
@@ -61,4 +68,4 @@ bool declaresModule(const std::string& path, const std::string& name);
 }  // namespace frontend
 }  // namespace smart
 
-#endif  // SMART_FRONTEND_HWCBMCFRONTEND_H
+#endif  // SMART_FRONTEND_SLANGFRONTEND_H

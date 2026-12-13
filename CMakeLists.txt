@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 
 project(smartVerilog VERSION 1.0.0 LANGUAGES CXX)
 
-option(SMART_EXTERNAL_HWCBMC "Use the EBMC frontend and libraries built by Crisp" OFF)
+option(SMART_EXTERNAL_HWCBMC "Use the external EBMC binary and static cvc5 package built by Crisp" OFF)
 add_compile_definitions(SMART_EXTERNAL_HWCBMC=$<BOOL:${SMART_EXTERNAL_HWCBMC}>)
 
 set(CMAKE_CXX_STANDARD 17)

@@ -7,7 +7,7 @@ every design and CLASSIFIES the divergences, because hw-cbmc is expected to
 disagree with the oracle wherever the regex was guessing.
 
 Usage:
-    python3 tools/compare_frontends.py [build/bin/hwcbmc_dump] [build/bin/frontend_dump]
+    python3 tools/compare_frontends.py [build/bin/slang_frontend_dump] [build/bin/frontend_dump]
 
 Divergence classes:
   width-resolved      oracle said null, hw-cbmc resolved a width  -> hw-cbmc right
@@ -130,7 +130,7 @@ def classify(oracle, hwcbmc):
 
 
 def main():
-    hw_exe = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build/bin/hwcbmc_dump")
+    hw_exe = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build/bin/slang_frontend_dump")
     oracle_exe = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "build/bin/frontend_dump")
 
     designs = collect_designs()

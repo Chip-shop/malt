@@ -134,7 +134,7 @@ target_link_libraries(smart_core PUBLIC Threads::Threads cvc5_api smart_ebmc sma
 
 # --- frontend ---------------------------------------------------------------
 # SVModule is the frozen regex ORACLE and the ModuleInfo contract (WP2-regex);
-# HwcbmcFrontend (WP2) fills the same struct from hw-cbmc.
+# SlangFrontend fills the same struct from slang without any CBMC linkage.
 add_library(smart_frontend STATIC ${SMART_SRC}/frontend/SVModule.cpp)
 target_include_directories(smart_frontend PUBLIC ${SMART_SRC}/frontend)
 
@@ -152,21 +152,15 @@ target_link_libraries(frontend_dump PRIVATE smart_frontend)
 add_executable(test_svmodule ${SMART_SRC}/frontend/test_svmodule.cpp)
 target_link_libraries(test_svmodule PRIVATE smart_frontend)
 
-# --- the hw-cbmc-backed frontend (WP2) --------------------------------------
-# hw-cbmc itself is built once by install.sh / tools/build-hw-cbmc.sh;
-# the custom target only re-runs if its libraries are missing, so linking
-# against it costs a plain `all` build nothing.
-if(SMART_EXTERNAL_HWCBMC)
-    set(SMART_HWCBMC_FRONTEND HwcbmcFrontend.cpp)
-else()
-    set(SMART_HWCBMC_FRONTEND HwcbmcFrontendLegacy.cpp)
-endif()
-add_library(smart_hwcbmc_frontend STATIC
-    ${SMART_SRC}/frontend/${SMART_HWCBMC_FRONTEND})
-target_link_libraries(smart_hwcbmc_frontend PUBLIC smart_frontend hwcbmc_frontend PRIVATE smart_ebmc)
+# --- the slang-backed frontend ----------------------------------------------
+# Compiles SlangFrontend.cpp as C++20 behind a pure C++17 header boundary.
+add_library(smart_slang_frontend STATIC
+    ${SMART_SRC}/frontend/SlangFrontend.cpp)
+target_compile_features(smart_slang_frontend PRIVATE cxx_std_20)
+target_link_libraries(smart_slang_frontend PUBLIC smart_frontend PRIVATE slang_lib)
 
-add_executable(hwcbmc_dump ${SMART_SRC}/frontend/hwcbmc_dump.cpp)
-target_link_libraries(hwcbmc_dump PRIVATE smart_hwcbmc_frontend)
+add_executable(slang_frontend_dump ${SMART_SRC}/frontend/slang_frontend_dump.cpp)
+target_link_libraries(slang_frontend_dump PRIVATE smart_slang_frontend)
 
 # --- simprep (M1a): slang CST assertion stripper behind C++17 boundary -------
 add_library(smart_simprep STATIC ${SMART_SRC}/simgen/SimPrep.cpp)
@@ -183,7 +177,7 @@ target_include_directories(smart_simgen PUBLIC ${SMART_SRC}/simgen)
 target_link_libraries(smart_simgen PUBLIC smart_frontend smart_simprep)
 
 add_executable(simgen_run ${SMART_SRC}/simgen/simgen_run.cpp)
-target_link_libraries(simgen_run PRIVATE smart_simgen smart_hwcbmc_frontend)
+target_link_libraries(simgen_run PRIVATE smart_simgen smart_slang_frontend)
 
 add_executable(test_verilator_driver ${SMART_SRC}/simgen/test_verilator_driver.cpp)
 target_link_libraries(test_verilator_driver PRIVATE smart_simgen)
@@ -233,7 +227,7 @@ add_executable(smart
     ${SMART_SRC}/pipeline/WorkDir.cpp)
 target_link_libraries(smart PRIVATE
     smart_blocks smart_core smart_pipeline smart_simgen smart_emit smart_mus
-    smart_hwcbmc_frontend)
+    smart_slang_frontend)
 # The product sits at the top of the build tree, not among the dev tools.
 set_target_properties(smart PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -262,13 +256,6 @@ target_link_libraries(test_bv_predicates PRIVATE smart_core)
 target_compile_definitions(test_bv_predicates PRIVATE
     SMART_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
-# WP2A link spike: proves the hw-cbmc frontend links and exposes what
-# ModuleInfo needs. Kept as the minimal reproducer if linking ever breaks.
-if(NOT SMART_EXTERNAL_HWCBMC)
-    add_executable(hwcbmc_spike EXCLUDE_FROM_ALL ${SMART_SRC}/frontend/hwcbmc_spike.cpp)
-    target_link_libraries(hwcbmc_spike PRIVATE hwcbmc_frontend)
-endif()
-
 enable_testing()
 # These read benchmark sources by relative path, so they must run from the
 # repository root, not from the build tree.
@@ -289,9 +276,9 @@ add_test(NAME preprocessor
                  -DWORK=${CMAKE_CURRENT_BINARY_DIR}/preprocessor-test
                  -P ${SMART_SRC}/pipeline/testdata/preprocessor/check.cmake)
 set_tests_properties(preprocessor PROPERTIES TIMEOUT 300)
-add_executable(test_hwcbmc_frontend ${SMART_SRC}/frontend/test_hwcbmc_frontend.cpp)
-target_link_libraries(test_hwcbmc_frontend PRIVATE smart_hwcbmc_frontend)
-add_test(NAME hwcbmc_frontend COMMAND test_hwcbmc_frontend)
+add_executable(test_slang_frontend ${SMART_SRC}/frontend/test_slang_frontend.cpp)
+target_link_libraries(test_slang_frontend PRIVATE smart_slang_frontend)
+add_test(NAME slang_frontend COMMAND test_slang_frontend)
 
 # The legacy benchmark generator is not in the product pipeline, but it is
 # still shipped and has self-contained regression tests.
