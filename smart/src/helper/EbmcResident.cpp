@@ -34,9 +34,17 @@ namespace {
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
+std::atomic<std::uint64_t> gResidentSessionSeq{1};
+std::atomic<std::uint64_t> gResidentLogSeq{1};
+
 void ignoreSigpipeOnce() {
     static std::once_flag once;
     std::call_once(once, [] { std::signal(SIGPIPE, SIG_IGN); });
+}
+
+std::int64_t steadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 bool setFdFlags(int fd, int addFlags) {
@@ -51,16 +59,48 @@ bool setCloseOnExec(int fd) {
     return ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
 }
 
-bool writeAll(int fd, const char* data, std::size_t size, std::string* errorOut) {
+bool writeAllBounded(int fd, const char* data, std::size_t size,
+                     bool hasDeadline, std::int64_t deadlineSteadyMs,
+                     bool* timedOut, std::string* errorOut) {
+    if (timedOut) *timedOut = false;
     std::size_t written = 0;
     while (written < size) {
-        const ssize_t n = ::write(fd, data + written, size - written);
-        if (n < 0) {
+        int pollTimeout = -1;
+        if (hasDeadline) {
+            const auto rem = deadlineSteadyMs - steadyNowMs();
+            if (rem <= 0) {
+                if (timedOut) *timedOut = true;
+                if (errorOut) *errorOut = "EBMC resident worker timed out during request write";
+                return false;
+            }
+            pollTimeout = static_cast<int>(std::max<std::int64_t>(1, rem));
+        }
+
+        pollfd pfd{fd, POLLOUT, 0};
+        const int pr = ::poll(&pfd, 1, pollTimeout);
+        if (pr == 0) {
+            if (timedOut) *timedOut = true;
+            if (errorOut) *errorOut = "EBMC resident worker timed out during request write";
+            return false;
+        }
+        if (pr < 0) {
             if (errno == EINTR) continue;
+            if (errorOut) *errorOut = std::string("poll(POLLOUT) failed: ") + std::strerror(errno);
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            if (errorOut) *errorOut = "EBMC resident worker closed stdin pipe";
+            return false;
+        }
+
+        const ssize_t n = ::write(fd, data + written, size - written);
+        if (n > 0) {
+            written += static_cast<std::size_t>(n);
+        } else if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             if (errorOut) *errorOut = std::string("write to EBMC resident worker failed: ") + std::strerror(errno);
             return false;
         }
-        written += static_cast<std::size_t>(n);
     }
     return true;
 }
@@ -265,19 +305,21 @@ bool supportsResidentWorker(const std::string& ebmcPath) {
         ::close(outPipe[1]);
         if (pid > 0) {
             ::setpgid(pid, pid);
-            setFdFlags(outPipe[0], O_NONBLOCK);
-            const std::string closeReq = "{\"id\":1,\"op\":\"close\"}\n";
-            (void)writeAll(inPipe[1], closeReq.data(), closeReq.size(), nullptr);
+            const bool nbOk = setFdFlags(inPipe[1], O_NONBLOCK) && setFdFlags(outPipe[0], O_NONBLOCK);
+            const auto probeDeadlineMs = steadyNowMs() + 5000;
+            if (nbOk) {
+                const std::string closeReq = "{\"id\":1,\"op\":\"close\"}\n";
+                (void)writeAllBounded(inPipe[1], closeReq.data(), closeReq.size(),
+                                      true, probeDeadlineMs, nullptr, nullptr);
+            }
             ::close(inPipe[1]);
             inPipe[1] = -1;
 
             std::string response;
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (std::chrono::steady_clock::now() < deadline) {
-                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - std::chrono::steady_clock::now()).count();
+            while (nbOk && steadyNowMs() < probeDeadlineMs) {
+                const auto rem = probeDeadlineMs - steadyNowMs();
                 pollfd pfd{outPipe[0], POLLIN, 0};
-                const int pr = ::poll(&pfd, 1, static_cast<int>(std::max<long long>(1, rem)));
+                const int pr = ::poll(&pfd, 1, static_cast<int>(std::max<std::int64_t>(1, rem)));
                 if (pr <= 0) {
                     if (pr < 0 && errno == EINTR) continue;
                     break;
@@ -345,7 +387,8 @@ bool supportsResidentWorker(const std::string& ebmcPath) {
 }
 
 EbmcResident::EbmcResident(ResidentOpenOptions options)
-    : options_(std::move(options)) {
+    : options_(std::move(options)),
+      sessionId_(gResidentSessionSeq.fetch_add(1, std::memory_order_relaxed)) {
     if (options_.ebmc.empty())
         options_.ebmc = ebmcExecutable();
 }
@@ -358,9 +401,10 @@ std::string EbmcResident::nextScratchLog(const std::string& tag) {
     if (options_.scratchDir.empty()) return {};
     std::error_code ec;
     fs::create_directories(options_.scratchDir, ec);
+    const auto seq = gResidentLogSeq.fetch_add(1, std::memory_order_relaxed);
     return (fs::path(options_.scratchDir) /
-            ("ebmc_resident_" + tag + "_" + std::to_string(::getpid()) + "_" +
-             std::to_string(nextLogId_++) + ".log"))
+            ("ebmc_resident_" + tag + "_" + std::to_string(::getpid()) + "_s" +
+             std::to_string(sessionId_) + "_" + std::to_string(seq) + ".log"))
         .string();
 }
 
@@ -428,31 +472,41 @@ bool EbmcResident::spawnWorker(std::string* errorOut) {
     ::close(inPipe[0]);
     ::close(outPipe[1]);
     ::setpgid(pid, pid);
-    setFdFlags(outPipe[0], O_NONBLOCK);
 
     pid_ = pid;
     inFd_ = inPipe[1];
     outFd_ = outPipe[0];
     alive_ = true;
     poisoned_ = false;
+
+    if (!setFdFlags(inFd_, O_NONBLOCK) || !setFdFlags(outFd_, O_NONBLOCK)) {
+        if (errorOut) *errorOut = std::string("fcntl(O_NONBLOCK) failed: ") + std::strerror(errno);
+        killAndReap();
+        return false;
+    }
     return true;
 }
 
-bool EbmcResident::sendJsonLine(const std::string& line, std::string* errorOut) {
+EbmcResident::IoStatus EbmcResident::writeLineWithDeadline(
+    const std::string& line, bool hasDeadline, std::int64_t deadlineSteadyMs,
+    std::string* errorOut) {
     if (!alive_ || inFd_ < 0) {
         if (errorOut) *errorOut = "EBMC resident worker is not running";
-        return false;
+        return IoStatus::Error;
     }
     const std::string payload = line + "\n";
-    return writeAll(inFd_, payload.data(), payload.size(), errorOut);
+    bool timedOut = false;
+    if (!writeAllBounded(inFd_, payload.data(), payload.size(),
+                         hasDeadline, deadlineSteadyMs, &timedOut, errorOut)) {
+        return timedOut ? IoStatus::TimedOut : IoStatus::Error;
+    }
+    return IoStatus::Ok;
 }
 
-EbmcResident::ReadStatus EbmcResident::readLineWithTimeout(
-    std::string& lineOut, int timeoutMs, std::string* errorOut) {
+EbmcResident::IoStatus EbmcResident::readLineWithDeadline(
+    std::string& lineOut, bool hasDeadline, std::int64_t deadlineSteadyMs,
+    std::string* errorOut) {
     lineOut.clear();
-    const bool hasDeadline = timeoutMs > 0;
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(timeoutMs);
 
     for (;;) {
         const auto nl = readBuffer_.find('\n');
@@ -461,31 +515,29 @@ EbmcResident::ReadStatus EbmcResident::readLineWithTimeout(
             if (!lineOut.empty() && lineOut.back() == '\r')
                 lineOut.pop_back();
             readBuffer_.erase(0, nl + 1);
-            return ReadStatus::Ok;
+            return IoStatus::Ok;
         }
 
         int pollTimeout = -1;
         if (hasDeadline) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) {
+            const auto rem = deadlineSteadyMs - steadyNowMs();
+            if (rem <= 0) {
                 if (errorOut) *errorOut = "EBMC resident worker timed out";
-                return ReadStatus::TimedOut;
+                return IoStatus::TimedOut;
             }
-            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - now).count();
-            pollTimeout = static_cast<int>(std::max<long long>(1, rem));
+            pollTimeout = static_cast<int>(std::max<std::int64_t>(1, rem));
         }
 
         pollfd pfd{outFd_, POLLIN, 0};
         const int pr = ::poll(&pfd, 1, pollTimeout);
         if (pr == 0) {
             if (errorOut) *errorOut = "EBMC resident worker timed out";
-            return ReadStatus::TimedOut;
+            return IoStatus::TimedOut;
         }
         if (pr < 0) {
             if (errno == EINTR) continue;
             if (errorOut) *errorOut = std::string("poll() failed: ") + std::strerror(errno);
-            return ReadStatus::Error;
+            return IoStatus::Error;
         }
 
         char buf[4096];
@@ -496,15 +548,15 @@ EbmcResident::ReadStatus EbmcResident::readLineWithTimeout(
             if (!readBuffer_.empty()) {
                 lineOut = std::move(readBuffer_);
                 readBuffer_.clear();
-                return ReadStatus::Ok;
+                return IoStatus::Ok;
             }
             if (errorOut) *errorOut = "EBMC resident worker closed stdout unexpectedly";
-            return ReadStatus::Eof;
+            return IoStatus::Eof;
         } else {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
             if (errorOut) *errorOut = std::string("read() failed: ") + std::strerror(errno);
-            return ReadStatus::Error;
+            return IoStatus::Error;
         }
     }
 }
@@ -539,13 +591,14 @@ void EbmcResident::close() {
         json req;
         req["id"] = nextRequestId_++;
         req["op"] = "close";
-        (void)sendJsonLine(req.dump(), nullptr);
+        const auto closeDeadlineMs = steadyNowMs() + 200;
+        (void)writeLineWithDeadline(req.dump(), true, closeDeadlineMs, nullptr);
         ::close(inFd_);
         inFd_ = -1;
 
         if (outFd_ >= 0) {
             std::string ignored;
-            (void)readLineWithTimeout(ignored, 300, nullptr);
+            (void)readLineWithDeadline(ignored, true, steadyNowMs() + 300, nullptr);
             ::close(outFd_);
             outFd_ = -1;
         }
@@ -607,16 +660,20 @@ bool EbmcResident::open(std::string* errorOut, int timeoutSeconds) {
     const auto openLog = nextScratchLog("open");
     if (!openLog.empty()) req["log"] = openLog;
 
+    const bool hasDeadline = timeoutSeconds > 0;
+    const auto deadlineMs = hasDeadline ? (steadyNowMs() + static_cast<std::int64_t>(timeoutSeconds) * 1000) : 0;
+
     std::string ioErr;
-    if (!sendJsonLine(req.dump(), &ioErr)) {
-        if (errorOut) *errorOut = ioErr;
+    const auto ws = writeLineWithDeadline(req.dump(), hasDeadline, deadlineMs, &ioErr);
+    if (ws != IoStatus::Ok) {
+        if (errorOut) *errorOut = ioErr + (openLog.empty() ? "" : " (" + openLog + ")");
         killAndReap();
         return false;
     }
 
     std::string line;
-    const auto rs = readLineWithTimeout(line, timeoutSeconds > 0 ? timeoutSeconds * 1000 : 0, &ioErr);
-    if (rs != ReadStatus::Ok) {
+    const auto rs = readLineWithDeadline(line, hasDeadline, deadlineMs, &ioErr);
+    if (rs != IoStatus::Ok) {
         if (errorOut) *errorOut = ioErr + (openLog.empty() ? "" : " (" + openLog + ")");
         killAndReap();
         return false;
@@ -629,8 +686,6 @@ bool EbmcResident::open(std::string* errorOut, int timeoutSeconds) {
             killAndReap();
             return false;
         }
-        if (resp.value("worker_state", "") == "poisoned")
-            poisoned_ = true;
         if (!resp.value("ok", false)) {
             std::string msg = "EBMC open_design failed";
             if (resp.contains("error") && resp["error"].is_object()) {
@@ -640,6 +695,18 @@ bool EbmcResident::open(std::string* errorOut, int timeoutSeconds) {
             }
             if (!openLog.empty()) msg += " (" + openLog + ")";
             if (errorOut) *errorOut = msg;
+            killAndReap();
+            return false;
+        }
+        if (!resp.contains("protocol") || !resp["protocol"].is_number_integer() ||
+            resp["protocol"].get<int>() != 1) {
+            if (errorOut) *errorOut = "unsupported or missing EBMC resident protocol version (expected 1)";
+            killAndReap();
+            return false;
+        }
+        if (!resp.contains("worker_state") || !resp["worker_state"].is_string() ||
+            resp["worker_state"].get<std::string>() != "clean") {
+            if (errorOut) *errorOut = "EBMC open_design did not return clean worker_state";
             killAndReap();
             return false;
         }
@@ -736,23 +803,16 @@ ResidentCheckResponse EbmcResident::checkRaw(
         req["deadline_ms"] = opts.timeoutSeconds * 1000;
     }
 
-    std::string ioErr;
-    if (!sendJsonLine(req.dump(), &ioErr)) {
-        out.errorKind = "io-error";
-        out.errorMessage = ioErr;
-        out.poisoned = true;
-        killAndReap();
-        return out;
-    }
-
-    // Client-side hard wall-clock timeout: for bounded BMC give EBMC a 2s grace
-    // to return its clean JSON `timeout` response without poisoning the worker.
-    const int waitMs = opts.timeoutSeconds > 0
-        ? (opts.timeoutSeconds * 1000 + (useEbmcDeadline ? 2000 : 0))
+    // Shared wall-clock deadline across BOTH nonblocking request write and response read.
+    const bool hasDeadline = opts.timeoutSeconds > 0;
+    const std::int64_t waitMs = hasDeadline
+        ? (static_cast<std::int64_t>(opts.timeoutSeconds) * 1000 + (useEbmcDeadline ? 2000 : 0))
         : 0;
-    std::string line;
-    const auto rs = readLineWithTimeout(line, waitMs, &ioErr);
-    if (rs == ReadStatus::TimedOut) {
+    const std::int64_t deadlineMs = hasDeadline ? (steadyNowMs() + waitMs) : 0;
+
+    std::string ioErr;
+    const auto ws = writeLineWithDeadline(req.dump(), hasDeadline, deadlineMs, &ioErr);
+    if (ws == IoStatus::TimedOut) {
         out.timedOut = true;
         out.poisoned = true;
         out.errorKind = "timeout";
@@ -760,7 +820,25 @@ ResidentCheckResponse EbmcResident::checkRaw(
         killAndReap();
         return out;
     }
-    if (rs != ReadStatus::Ok) {
+    if (ws != IoStatus::Ok) {
+        out.poisoned = true;
+        out.errorKind = "io-error";
+        out.errorMessage = ioErr;
+        killAndReap();
+        return out;
+    }
+
+    std::string line;
+    const auto rs = readLineWithDeadline(line, hasDeadline, deadlineMs, &ioErr);
+    if (rs == IoStatus::TimedOut) {
+        out.timedOut = true;
+        out.poisoned = true;
+        out.errorKind = "timeout";
+        out.errorMessage = opts.logPath.empty() ? ioErr : opts.logPath;
+        killAndReap();
+        return out;
+    }
+    if (rs != IoStatus::Ok) {
         out.poisoned = true;
         out.errorKind = "io-error";
         out.errorMessage = ioErr;
@@ -777,10 +855,11 @@ ResidentCheckResponse EbmcResident::checkRaw(
             killAndReap();
             return out;
         }
-        if (resp.value("worker_state", "") == "poisoned") {
-            poisoned_ = true;
-            out.poisoned = true;
-        }
+
+        const bool hasState = resp.contains("worker_state") && resp["worker_state"].is_string();
+        const std::string workerState = hasState ? resp["worker_state"].get<std::string>() : "";
+        const bool stateClean = hasState && workerState == "clean";
+
         if (!resp.value("ok", false)) {
             if (resp.contains("error") && resp["error"].is_object()) {
                 out.errorKind = resp["error"].value("kind", "error");
@@ -791,8 +870,24 @@ ResidentCheckResponse EbmcResident::checkRaw(
             }
             if (out.errorKind == "timeout")
                 out.timedOut = true;
-            if (out.poisoned)
+            if (!stateClean) {
+                poisoned_ = true;
+                out.poisoned = true;
                 killAndReap();
+            }
+            return out;
+        }
+
+        // Strict fail-closed check: never trust an `ok: true` reply unless
+        // `worker_state` is explicitly `"clean"`.
+        if (!stateClean) {
+            poisoned_ = true;
+            out.poisoned = true;
+            out.errorKind = (workerState == "poisoned") ? "poisoned" : "protocol-error";
+            out.errorMessage = hasState
+                ? ("EBMC resident worker reported non-clean worker_state: " + workerState)
+                : "EBMC resident worker response missing worker_state";
+            killAndReap();
             return out;
         }
 
@@ -852,8 +947,8 @@ EbmcResult EbmcResident::checkAssertion(const std::string& injectModule,
         std::error_code ec;
         fs::create_directories(baseDir, ec);
         reqOpts.vcdPrefix = (baseDir /
-            ("ebmc_trace_" + std::to_string(::getpid()) + "_" +
-             std::to_string(traceSeq.fetch_add(1, std::memory_order_relaxed))))
+            ("ebmc_trace_" + std::to_string(::getpid()) + "_s" + std::to_string(sessionId_) +
+             "_" + std::to_string(traceSeq.fetch_add(1, std::memory_order_relaxed))))
             .string();
     }
 

@@ -301,4 +301,115 @@ EbmcResult checkProperty(const std::string& designFile, const EbmcOptions& optio
     return {EbmcStatus::Verified, {}};
 }
 
+namespace {
+
+std::string normalizePreprocessOutput(const std::string& raw,
+                                      const std::string& filePath) {
+    // Normalize ONLY the exact main-file path inside `` `line ... "<path>" ... ``
+    // markers so comparing originalFile vs relocatedFile preserves every
+    // included header path verbatim.
+    const std::string needle = "\"" + filePath + "\"";
+    std::ostringstream out;
+    std::istringstream in(raw);
+    for (std::string line; std::getline(in, line);) {
+        if (line.rfind("`line ", 0) == 0) {
+            const auto pos = line.find(needle);
+            if (pos != std::string::npos) {
+                line.replace(pos, needle.size(), "\"<TARGET_FILE>\"");
+            }
+        }
+        out << line << '\n';
+    }
+    return out.str();
+}
+
+bool runPreprocess(const std::string& ebmcPath,
+                   const std::string& file,
+                   const std::vector<std::string>& defines,
+                   const std::vector<std::string>& includeDirs,
+                   const std::string& outPath,
+                   int timeoutSeconds,
+                   std::string* outputText,
+                   std::string* errorOut) {
+    std::ostringstream cmd;
+    cmd << "exec " << shellQuote(ebmcPath.empty() ? ebmcExecutable() : ebmcPath)
+        << " --preprocess --systemverilog";
+    const bool userFormal = std::any_of(
+        defines.begin(), defines.end(),
+        [](const std::string& d) { return macroName(d) == "FORMAL"; });
+    if (!userFormal) cmd << " -D FORMAL";
+    cmd << preprocessorFlags(defines, includeDirs)
+        << ' ' << shellQuote(file)
+        << " > " << shellQuote(outPath) << " 2>&1";
+
+    const int rc = run(cmd.str(), timeoutSeconds > 0 ? timeoutSeconds : 60);
+    if (rc == -1) {
+        if (errorOut) *errorOut = "legacy relocation parity check timed out during ebmc --preprocess";
+        return false;
+    }
+    if (rc != 0) {
+        if (errorOut) *errorOut = "legacy relocation parity check failed: ebmc --preprocess exited " +
+                                  std::to_string(rc) + " for " + file;
+        return false;
+    }
+    std::ifstream in(outPath);
+    if (!in) {
+        if (errorOut) *errorOut = "cannot read preprocess output " + outPath;
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    *outputText = ss.str();
+    return true;
+}
+
+}  // namespace
+
+bool verifyLegacyRelocationParity(const std::string& ebmcPath,
+                                  const std::string& originalFile,
+                                  const std::string& relocatedFile,
+                                  const std::vector<std::string>& defines,
+                                  const std::vector<std::string>& origIncludeDirs,
+                                  const std::vector<std::string>& relocatedIncludeDirs,
+                                  bool hasEarlierFiles,
+                                  int timeoutSeconds,
+                                  std::string* errorOut) {
+    if (hasEarlierFiles) {
+        if (errorOut) {
+            *errorOut = "legacy relocation parity check failed: cannot safely relocate " +
+                        originalFile + " after earlier compilation-unit files";
+        }
+        return false;
+    }
+
+    const fs::path scratchParent = fs::path(relocatedFile).parent_path();
+    const std::string origOutPath = (scratchParent / "parity_orig.pp").string();
+    const std::string relocOutPath = (scratchParent / "parity_reloc.pp").string();
+
+    std::string origText, relocText;
+    const bool okOrig = runPreprocess(ebmcPath, originalFile, defines, origIncludeDirs,
+                                      origOutPath, timeoutSeconds, &origText, errorOut);
+    if (!okOrig) {
+        std::error_code ignored;
+        fs::remove(origOutPath, ignored);
+        return false;
+    }
+    const bool okReloc = runPreprocess(ebmcPath, relocatedFile, defines, relocatedIncludeDirs,
+                                       relocOutPath, timeoutSeconds, &relocText, errorOut);
+    std::error_code ignored;
+    fs::remove(origOutPath, ignored);
+    fs::remove(relocOutPath, ignored);
+    if (!okReloc) return false;
+
+    if (normalizePreprocessOutput(origText, originalFile) !=
+        normalizePreprocessOutput(relocText, relocatedFile)) {
+        if (errorOut) {
+            *errorOut = "legacy relocation include parity check failed: relocating " +
+                        originalFile + " changes preprocessed output (include shadowing)";
+        }
+        return false;
+    }
+    return true;
+}
+
 }  // namespace smart::helper

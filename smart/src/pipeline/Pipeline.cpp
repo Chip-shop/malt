@@ -319,8 +319,9 @@ ExitCode Pipeline::run(RunSummary& summary) {
     std::vector<std::string> absDesignFiles;
     absDesignFiles.reserve(designFiles.size());
     for (const auto& file : designFiles)
-        absDesignFiles.push_back(fs::absolute(file).lexically_normal().string());
+        absDesignFiles.push_back(fs::absolute(file).string());
     const auto assumes = options_.getStringList("assume");
+    const emit::CstContext cstCtx{absDesignFiles, defines, includeDirs};
 
     try {
         work.create();
@@ -328,10 +329,11 @@ ExitCode Pipeline::run(RunSummary& summary) {
         // Zero workdir RTL copying: pass original absolute design files directly
         // to simulation and EBMC (resident worker injects properties/assumptions
         // dynamically without copying or renaming user sources).
-        if (!assumes.empty() && emit::fileDeclaringModule(absDesignFiles, top).empty())
+        if (!assumes.empty() && emit::fileDeclaringModule(absDesignFiles, top, cstCtx).empty())
             throw std::runtime_error("cannot locate module for --assume: " + top);
         auto blockOptions = options_;
         blockOptions.set("clock", assertionClock);
+        blockOptions.set("assume_clock", clock);
         blockOptions.set("include_dir", includeDirs);
         writeFile(work.effectiveConfigFile(), blockOptions.toJson());
         // Start fresh: a stale log from a previous run in the same workdir
@@ -887,7 +889,7 @@ ExitCode Pipeline::run(RunSummary& summary) {
         check.assumeModule = top;
         check.assumeClock = clock;
         // Pass original absolute design files directly (zero RTL copying).
-        auto target = emit::fileDeclaringModule(absDesignFiles, injectModule);
+        auto target = emit::fileDeclaringModule(absDesignFiles, injectModule, cstCtx);
         if (target.empty()) throw std::runtime_error("cannot locate module " + injectModule);
         check.extraFiles = absDesignFiles;
         const auto location = std::find(check.extraFiles.begin(), check.extraFiles.end(), target);
@@ -944,8 +946,8 @@ ExitCode Pipeline::run(RunSummary& summary) {
     // Emit the file that declares the module the assertions went into — for a
     // single-file design that is the input, and for a multi-file one it is the
     // submodule's own file, named after it so the two cannot be confused.
-    auto sourceForOutput = emit::fileDeclaringModule(designFiles, injectModule);
-    if (sourceForOutput.empty()) sourceForOutput = mainFile;
+    auto sourceForOutput = emit::fileDeclaringModule(absDesignFiles, injectModule, cstCtx);
+    if (sourceForOutput.empty()) sourceForOutput = fs::absolute(mainFile).string();
 
     std::string output = options_.getString("output");
     if (output.empty()) {
@@ -964,7 +966,7 @@ ExitCode Pipeline::run(RunSummary& summary) {
         emit::writeAssertionFile(sourceForOutput, output, injectModule, verified,
                                  options_.toJson(), verification,
                                  static_cast<int>(options_.getInt("bound")), assertionClock,
-                                 assumes, top, clock);
+                                 assumes, top, clock, cstCtx);
     } catch (const std::exception& e) {
         std::cerr << "smart: cannot write " << output << ": " << e.what() << "\n";
         summary.workDirKept = true;

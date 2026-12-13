@@ -16,7 +16,9 @@
 #define SMART_EMIT_ASSERTIONWRITER_H
 
 #include "../helper/Ebmc.h"
+#include "CstExport.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,8 +35,8 @@ struct CheckOptions : helper::EbmcOptions {
     int jobs = 1;
     // Active CLI assumptions (--assume) to apply during formal verification.
     std::vector<std::string> assumes;
-    std::string assumeModule;  // empty means topModule
-    std::string assumeClock;   // empty means clock
+    std::string assumeModule;              // empty means topModule
+    std::optional<std::string> assumeClock;  // nullopt means `clock`; "" means explicitly unclocked
 };
 
 using CheckStatus = helper::EbmcStatus;
@@ -63,15 +65,18 @@ std::string ebmcCommand(const std::string& designFile, const CheckOptions& optio
 // writes into module i2c_master, which lives in i2c_master.sv. Returns an
 // empty string when no file declares it.
 std::string fileDeclaringModule(const std::vector<std::string>& files,
-                                const std::string& name);
+                                const std::string& name,
+                                const CstContext& ctx = {});
 
 std::string injectAssertions(const std::string& source, const std::string& top,
                              const std::vector<std::string>& assertions,
-                             const std::string& clock, const std::string& label = {});
+                             const std::string& clock, const std::string& label = {},
+                             const CstContext& ctx = {});
 
 std::string injectAssumptions(const std::string& source, const std::string& top,
                               const std::vector<std::string>& assumes,
-                              const std::string& clock);
+                              const std::string& clock,
+                              const CstContext& ctx = {});
 
 std::vector<CheckResult> checkAssertions(const std::string& designFile,
                                          const std::vector<std::string>& assertions,
@@ -87,7 +92,8 @@ void writeAssertionFile(const std::string& designFile, const std::string& output
                         const std::string& clock,
                         const std::vector<std::string>& assumes = {},
                         const std::string& assumeModule = {},
-                        const std::string& assumeClock = {});
+                        std::optional<std::string> assumeClock = std::nullopt,
+                        const CstContext& ctx = {});
 
 }  // namespace emit
 }  // namespace smart

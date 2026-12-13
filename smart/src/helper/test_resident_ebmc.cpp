@@ -323,6 +323,228 @@ void testTimeoutAndCleanReaping(const fs::path& root) {
     check(!resident.isOpen(), "timed-out worker is closed and reaped");
 }
 
+// 6. Legacy include-collision control: legacy fallback must fail closed when
+//    -I alt/cfg.vh would shadow src/cfg.vh after relocation.
+void testLegacyIncludeCollisionFailsClosed(const fs::path& root) {
+    const auto srcDir = root / "legacy_conflict" / "src";
+    const auto altDir = root / "legacy_conflict" / "alt";
+    const auto scratchDir = root / "legacy_conflict" / "scratch";
+
+    writeText(srcDir / "cfg.vh", "`define CFG_VAL 4'd5\n");
+    writeText(altDir / "cfg.vh", "`define CFG_VAL 4'd0\n");
+    const auto topFile = srcDir / "top.sv";
+    writeText(topFile,
+              "`include \"cfg.vh\"\n"
+              "module hdr_top(input clk, output [3:0] y);\n"
+              "  assign y = `CFG_VAL;\n"
+              "endmodule\n");
+
+    CheckOptions opts;
+    opts.topModule = "hdr_top";
+    opts.clock = "clk";
+    opts.unbounded = true;
+    opts.scratchDir = scratchDir.string();
+    opts.includeDirs = {altDir.string()};
+    opts.legacyOutput = true;
+
+    const auto legacyResults = checkAssertions(topFile.string(), {"y == 4'd0"}, opts);
+    check(legacyResults.size() == 1 &&
+              legacyResults[0].status == CheckStatus::Error &&
+              legacyResults[0].detail.find("parity") != std::string::npos,
+          "legacy fallback fails closed when -I alt/cfg.vh would shadow src/cfg.vh");
+}
+
+// 7. Distinct clocks (top clk vs child clk_i) with CLI assumptions, both
+//    same-file and separate-file, plus fail-closed missing assumeModule.
+void testDistinctClockAssumesSameAndSeparateFile(const fs::path& root) {
+    // 7a. Same-file child + top with distinct clocks (clk vs clk_i)
+    {
+        const auto rtlDir = root / "distinct_same" / "rtl";
+        const auto scratchDir = root / "distinct_same" / "scratch";
+        const auto design = rtlDir / "design.sv";
+        writeText(design,
+                  "module child(input clk_i, input [3:0] d, output reg [3:0] q);\n"
+                  "  always @(posedge clk_i) q <= d;\n"
+                  "endmodule\n"
+                  "module top(input clk, input [3:0] a, output [3:0] y);\n"
+                  "  child u(.clk_i(clk), .d(a), .q(y));\n"
+                  "endmodule\n");
+
+        CheckOptions opts;
+        opts.topModule = "top";
+        opts.injectModule = "child";
+        opts.clock = "clk_i";
+        opts.assumes = {"a == 4'd5"};
+        opts.assumeModule = "top";
+        opts.assumeClock = std::string("clk");
+        opts.unbounded = true;
+        opts.scratchDir = scratchDir.string();
+
+        const auto resResident = checkAssertions(design.string(), {"d == 4'd5"}, opts);
+        check(resResident.size() == 1 && resResident[0].status == CheckStatus::Verified,
+              "same-file child(clk_i) + top(clk) assume verifies via resident worker");
+
+        opts.legacyOutput = true;
+        const auto resLegacy = checkAssertions(design.string(), {"d == 4'd5"}, opts);
+        check(resLegacy.size() == 1 && resLegacy[0].status == CheckStatus::Verified,
+              "same-file child(clk_i) + top(clk) assume verifies via legacy fallback");
+
+        // Missing assumeModule must fail closed on both paths!
+        opts.assumeModule = "no_such_module";
+        const auto resLegacyMissing = checkAssertions(design.string(), {"d == 4'd5"}, opts);
+        check(resLegacyMissing.size() == 1 && resLegacyMissing[0].status == CheckStatus::Error,
+              "legacy fallback fails closed when assumeModule is missing");
+        opts.legacyOutput = false;
+        const auto resResidentMissing = checkAssertions(design.string(), {"d == 4'd5"}, opts);
+        check(resResidentMissing.size() == 1 && resResidentMissing[0].status == CheckStatus::Error,
+              "resident worker fails closed when assumeModule is missing");
+    }
+
+    // 7b. Separate-file child.sv + top.sv with distinct clocks (clk vs clk_i)
+    {
+        const auto rtlDir = root / "distinct_sep" / "rtl";
+        const auto scratchDir = root / "distinct_sep" / "scratch";
+        const auto childFile = rtlDir / "child.sv";
+        const auto topFile = rtlDir / "top.sv";
+        writeText(childFile,
+                  "module child(input clk_i, input [3:0] d, output reg [3:0] q);\n"
+                  "  always @(posedge clk_i) q <= d;\n"
+                  "endmodule\n");
+        writeText(topFile,
+                  "module top(input clk, input [3:0] a, output [3:0] y);\n"
+                  "  child u(.clk_i(clk), .d(a), .q(y));\n"
+                  "endmodule\n");
+
+        CheckOptions opts;
+        opts.topModule = "top";
+        opts.injectModule = "child";
+        opts.clock = "clk_i";
+        opts.assumes = {"a == 4'd5"};
+        opts.assumeModule = "top";
+        opts.assumeClock = std::string("clk");
+        opts.unbounded = true;
+        opts.scratchDir = scratchDir.string();
+        opts.extraFiles = {childFile.string(), topFile.string()};
+        opts.designFileIndex = opts.extraFiles.size();
+
+        const auto resResident = checkAssertions("", {"d == 4'd5"}, opts);
+        check(resResident.size() == 1 && resResident[0].status == CheckStatus::Verified,
+              "separate-file child(clk_i) + top(clk) assume verifies via resident worker");
+    }
+}
+
+// 8. Stuck request write (> pipe buffer to non-reading worker -> times out & reaps)
+//    AND strict `worker_state` / `protocol` fail-closed verification.
+void testStuckWriteAndStrictWorkerState(const fs::path& root) {
+    // 8a. Stuck write (>256KB payload to non-reading fake worker)
+    {
+        const auto dir = root / "stuck_write";
+        const auto mockEbmc = dir / "non_reading.sh";
+        writeText(mockEbmc,
+                  "#!/bin/sh\n"
+                  "IFS= read -r line\n"
+                  "echo '{\"id\":1,\"ok\":true,\"protocol\":1,\"top\":\"t\",\"ebmc_version\":\"mock\",\"worker_state\":\"clean\"}'\n"
+                  "sleep 30\n");
+        fs::permissions(mockEbmc, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+
+        const auto dutFile = dir / "dummy.sv";
+        writeText(dutFile, "module t(input clk, input a); endmodule\n");
+
+        ResidentOpenOptions openOpts;
+        openOpts.ebmc = mockEbmc.string();
+        openOpts.files = {dutFile.string()};
+        openOpts.topModule = "t";
+        openOpts.scratchDir = (dir / "scratch").string();
+
+        EbmcResident resident(openOpts);
+        std::string openErr;
+        check(resident.open(&openErr, 5), "non-reading mock worker opens cleanly: " + openErr);
+
+        ResidentCheckOptions checkOpts;
+        checkOpts.unbounded = true;
+        checkOpts.timeoutSeconds = 1;
+
+        const std::string hugeExpr(300 * 1024, 'a');
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto res = resident.checkAssertion("t", hugeExpr, "clk", "p_huge", checkOpts);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        check(res.status == EbmcStatus::TimedOut && elapsedMs < 5000 && !resident.isOpen(),
+              "oversized request write to non-reading worker times out cleanly and reaps child");
+    }
+
+    // 8b. Fake worker returning ok:true with worker_state:"poisoned" or missing worker_state
+    for (const std::string& stateField : {std::string(",\"worker_state\":\"poisoned\""), std::string("")}) {
+        const auto dir = root / (stateField.empty() ? "missing_state" : "poisoned_state");
+        const auto mockEbmc = dir / "bad_state.sh";
+        writeText(mockEbmc,
+                  "#!/bin/sh\n"
+                  "while IFS= read -r line; do\n"
+                  "  case \"$line\" in\n"
+                  "    *open_design*) echo '{\"id\":1,\"ok\":true,\"protocol\":1,\"top\":\"t\",\"ebmc_version\":\"mock\",\"worker_state\":\"clean\"}' ;;\n"
+                  "    *check*) echo '{\"id\":2,\"ok\":true,\"exit_code\":0,\"properties\":[{\"identifier\":\"Verilog::$root.t.p_ok\",\"name\":\"t.p_ok\",\"status\":\"PROVED\"}]'" + stateField + "'}' ;;\n"
+                  "    *close*) echo '{\"id\":3,\"ok\":true}'; exit 0 ;;\n"
+                  "  esac\n"
+                  "done\n");
+        fs::permissions(mockEbmc, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+
+        const auto dutFile = dir / "dummy.sv";
+        writeText(dutFile, "module t(input clk, input a); endmodule\n");
+
+        ResidentOpenOptions openOpts;
+        openOpts.ebmc = mockEbmc.string();
+        openOpts.files = {dutFile.string()};
+        openOpts.topModule = "t";
+        openOpts.scratchDir = (dir / "scratch").string();
+
+        EbmcResident resident(openOpts);
+        std::string openErr;
+        check(resident.open(&openErr, 5), "bad-state mock worker opens cleanly: " + openErr);
+
+        ResidentCheckOptions checkOpts;
+        checkOpts.unbounded = true;
+        const auto res = resident.checkAssertion("t", "a == 1'b1", "clk", "p_ok", checkOpts);
+        check(res.status == EbmcStatus::Error && !resident.isOpen(),
+              std::string("ok:true with ") + (stateField.empty() ? "missing" : "poisoned") +
+                  " worker_state fails closed as Error and tears down session");
+    }
+}
+
+// 9. Concurrent log isolation: parallel workers sharing one scratchDir.
+void testConcurrentLogIsolation(const fs::path& root) {
+    const auto rtlDir = root / "concurrent_logs" / "rtl";
+    const auto scratchDir = root / "concurrent_logs" / "scratch";
+    const auto dutFile = rtlDir / "dut.sv";
+    writeText(dutFile,
+              "module conc_dut(input clk, input [3:0] a, output [3:0] y);\n"
+              "  assign y = a;\n"
+              "endmodule\n");
+
+    CheckOptions opts;
+    opts.topModule = "conc_dut";
+    opts.clock = "clk";
+    opts.unbounded = true;
+    opts.jobs = 4;
+    opts.scratchDir = scratchDir.string();
+
+    const std::vector<std::string> props = {
+        "y == a", "(y & 4'hF) == a", "y == 4'd0", "(y | 4'h0) == a",
+        "y == 4'd1", "(y ^ a) == 4'd0", "y == 4'd2", "a == y"
+    };
+    const auto results = checkAssertions(dutFile.string(), props, opts);
+    bool allMatch = results.size() == props.size() &&
+                    results[0].status == CheckStatus::Verified &&
+                    results[1].status == CheckStatus::Verified &&
+                    results[2].status == CheckStatus::Refuted &&
+                    results[3].status == CheckStatus::Verified &&
+                    results[4].status == CheckStatus::Refuted &&
+                    results[5].status == CheckStatus::Verified &&
+                    results[6].status == CheckStatus::Refuted &&
+                    results[7].status == CheckStatus::Verified;
+    check(allMatch, "4 concurrent resident workers sharing scratchDir produce exact verdicts with isolated logs");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -346,6 +568,10 @@ int main(int argc, char** argv) {
         testParameterizedChildAndCounterexampleVcd(root);
         testInjectErrorFailClosedAndCleanTeardown(root);
         testTimeoutAndCleanReaping(root);
+        testLegacyIncludeCollisionFailsClosed(root);
+        testDistinctClockAssumesSameAndSeparateFile(root);
+        testStuckWriteAndStrictWorkerState(root);
+        testConcurrentLogIsolation(root);
     } catch (const std::exception& e) {
         std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
         return 1;

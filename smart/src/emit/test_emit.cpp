@@ -230,6 +230,120 @@ void testCstExportTrickyEndmodule() {
     fs::remove(output, ec);
 }
 
+void testCstExportIfdefAndSameFileAssumes() {
+    namespace fs = std::filesystem;
+    const auto baseDir = fs::temp_directory_path() /
+                         ("smart-emit-ifdef-test-" +
+                          std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    fs::remove_all(baseDir, ec);
+    fs::create_directories(baseDir);
+
+    // 1. -D-selected `ifdef dual-module export control:
+    const auto dualFile = baseDir / "dual.sv";
+    {
+        std::ofstream f(dualFile);
+        f << "`ifdef USE_V2\n"
+          << "module top(input clk, input a, output b);\n"
+          << "  // V2_MARKER\n"
+          << "  assign b = ~a;\n"
+          << "endmodule\n"
+          << "`else\n"
+          << "module top(input clk, input a, output b);\n"
+          << "  // V1_MARKER\n"
+          << "  assign b = a;\n"
+          << "endmodule\n"
+          << "`endif\n";
+    }
+
+    const auto outV2 = baseDir / "out_v2.sv";
+    CstContext ctxV2;
+    ctxV2.files = {dualFile.string()};
+    ctxV2.defines = {"USE_V2"};
+    writeAssertionFile(dualFile.string(), outV2.string(), "top", {"b == ~a"}, "{}",
+                       VerificationMode::KInduction, 10, "clk",
+                       {}, {}, std::nullopt, ctxV2);
+    std::string v2Text;
+    {
+        std::ifstream f(outV2);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        v2Text = ss.str();
+    }
+    const auto v2Marker = v2Text.find("V2_MARKER");
+    const auto v1Marker = v2Text.find("V1_MARKER");
+    const auto v2Assert = v2Text.find("assert property (@(posedge clk) b == ~a);");
+    check(v2Assert != std::string::npos && v2Assert > v2Marker && v2Assert < v1Marker,
+          "CST export with -DUSE_V2 injects into active V2 `ifdef branch");
+
+    const auto outV1 = baseDir / "out_v1.sv";
+    CstContext ctxV1;
+    ctxV1.files = {dualFile.string()};
+    writeAssertionFile(dualFile.string(), outV1.string(), "top", {"b == a"}, "{}",
+                       VerificationMode::KInduction, 10, "clk",
+                       {}, {}, std::nullopt, ctxV1);
+    std::string v1Text;
+    {
+        std::ifstream f(outV1);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        v1Text = ss.str();
+    }
+    const auto v1Assert = v1Text.find("assert property (@(posedge clk) b == a);");
+    const auto v1MarkerInV1 = v1Text.find("V1_MARKER");
+    check(v1Assert != std::string::npos && v1Assert > v1MarkerInV1,
+          "CST export without -DUSE_V2 injects into active V1 `else branch");
+
+    // 2. Same-file child/top assumption export with distinct clocks (clk vs clk_i):
+    const auto sameFile = baseDir / "same_file.sv";
+    {
+        std::ofstream f(sameFile);
+        f << "module child(input clk_i, input [3:0] d, output [3:0] q);\n"
+          << "  assign q = d;\n"
+          << "endmodule\n"
+          << "module top(input clk, input [3:0] a, output [3:0] y);\n"
+          << "  child u(.clk_i(clk), .d(a), .q(y));\n"
+          << "endmodule\n";
+    }
+    const auto outSame = baseDir / "out_same.sv";
+    CstContext ctxSame;
+    ctxSame.files = {sameFile.string()};
+    writeAssertionFile(sameFile.string(), outSame.string(), "child", {"q == 4'd5"}, "{}",
+                       VerificationMode::KInduction, 10, "clk_i",
+                       {"a == 4'd5"}, "top", std::optional<std::string>("clk"), ctxSame);
+    std::string sameText;
+    {
+        std::ifstream f(outSame);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        sameText = ss.str();
+    }
+    const auto childModPos = sameText.find("module child");
+    const auto topModPos = sameText.find("module top");
+    const auto childAssertPos = sameText.find("assert property (@(posedge clk_i) q == 4'd5);");
+    const auto topAssumePos = sameText.find("assume property (@(posedge clk) a == 4'd5);");
+    check(childAssertPos != std::string::npos && topAssumePos != std::string::npos &&
+              childAssertPos > childModPos && childAssertPos < topModPos &&
+              topAssumePos > topModPos,
+          "same-file child/top export injects assume into top(clk) and assert into child(clk_i)");
+
+    // 3. Macro-expanded `endmodule` must fail closed:
+    const std::string macroEndSrc =
+        "`define END_MOD endmodule\n"
+        "module macro_top(input a, output b);\n"
+        "  assign b = a;\n"
+        "`END_MOD\n";
+    bool macroRejected = false;
+    try {
+        (void)injectAssertions(macroEndSrc, "macro_top", {"b == a"}, "");
+    } catch (const std::exception&) {
+        macroRejected = true;
+    }
+    check(macroRejected, "CST export fails closed when endmodule comes from a macro expansion");
+
+    fs::remove_all(baseDir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -238,6 +352,7 @@ int main() {
     testMultipleModules();
     testOutputGuaranteeLabels();
     testCstExportTrickyEndmodule();
+    testCstExportIfdefAndSameFileAssumes();
 
     if (failures != 0) {
         std::cout << failures << " emit test(s) failed\n";

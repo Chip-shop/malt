@@ -12,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
 
 namespace smart {
 namespace emit {
@@ -19,12 +20,21 @@ namespace {
 
 namespace fs = std::filesystem;
 
+std::atomic<std::uint64_t> gLegacyRelocSeq{1};
+
 std::string readFile(const std::string& path) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot read " + path);
     std::ostringstream text;
     text << in.rdbuf();
     return text.str();
+}
+
+void writeFileText(const std::string& path, const std::string& text) {
+    std::ofstream out(path);
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out << text;
+    out.close();
 }
 
 std::string formatAssertionsBlock(const std::vector<std::string>& assertions,
@@ -62,11 +72,23 @@ std::string formatAssumesBlock(const std::vector<std::string>& assumes,
     return injected.str();
 }
 
-std::string insertBeforeEndmoduleCST(const std::string& source,
-                                     const std::string& moduleName,
-                                     const std::string& block) {
-    const std::size_t endmodule = findModuleEndmoduleOffsetCST(source, moduleName);
-    return source.substr(0, endmodule) + block + source.substr(endmodule);
+std::string insertAtOffset(const std::string& source,
+                           std::size_t offset,
+                           const std::string& block) {
+    return source.substr(0, offset) + block + source.substr(offset);
+}
+
+std::string insertTwoBlocks(const std::string& source,
+                            std::size_t offA, const std::string& blockA,
+                            std::size_t offB, const std::string& blockB) {
+    if (offA == offB)
+        return source.substr(0, offA) + blockA + blockB + source.substr(offA);
+    if (offA > offB) {
+        std::string tmp = insertAtOffset(source, offA, blockA);
+        return insertAtOffset(tmp, offB, blockB);
+    }
+    std::string tmp = insertAtOffset(source, offB, blockB);
+    return insertAtOffset(tmp, offA, blockA);
 }
 
 std::vector<std::string> assembleDesignFiles(const std::string& designFile,
@@ -84,6 +106,28 @@ std::string freshLabelForFiles(const std::vector<std::string>& files) {
     return helper::freshPropertyLabel(std::string{}, files);
 }
 
+std::vector<std::string> appendIncludeDir(std::vector<std::string> dirs,
+                                          const fs::path& parentDir) {
+    if (!parentDir.empty()) {
+        const auto absDir = fs::absolute(parentDir).string();
+        if (std::find(dirs.begin(), dirs.end(), absDir) == dirs.end()) {
+            dirs.push_back(absDir);
+        }
+    }
+    return dirs;
+}
+
+std::vector<CheckResult> makeAllError(const std::vector<std::string>& assertions,
+                                      const std::string& detail) {
+    std::vector<CheckResult> results(assertions.size());
+    for (std::size_t i = 0; i < assertions.size(); ++i) {
+        results[i].assertion = assertions[i];
+        results[i].status = CheckStatus::Error;
+        results[i].detail = detail;
+    }
+    return results;
+}
+
 }  // namespace
 
 std::string ebmcCommand(const std::string& designFile, const CheckOptions& options) {
@@ -91,28 +135,34 @@ std::string ebmcCommand(const std::string& designFile, const CheckOptions& optio
 }
 
 std::string fileDeclaringModule(const std::vector<std::string>& files,
-                                const std::string& name) {
+                                const std::string& name,
+                                const CstContext& ctx) {
+    CstContext effectiveCtx = ctx;
+    if (effectiveCtx.files.empty()) effectiveCtx.files = files;
     for (const auto& file : files) {
         std::error_code error;
         if (!fs::exists(file, error)) continue;
-        const auto source = readFile(file);
-        if (sourceDeclaresModuleCST(source, name)) return file;
+        if (fileDeclaresModuleCST(file, name, effectiveCtx)) return file;
     }
     return {};
 }
 
 std::string injectAssertions(const std::string& source, const std::string& top,
                              const std::vector<std::string>& assertions,
-                             const std::string& clock, const std::string& label) {
+                             const std::string& clock, const std::string& label,
+                             const CstContext& ctx) {
     if (assertions.empty()) return source;
-    return insertBeforeEndmoduleCST(source, top, formatAssertionsBlock(assertions, clock, label));
+    const std::size_t endmodule = findModuleEndmoduleOffsetCST(source, top, ctx);
+    return insertAtOffset(source, endmodule, formatAssertionsBlock(assertions, clock, label));
 }
 
 std::string injectAssumptions(const std::string& source, const std::string& top,
                               const std::vector<std::string>& assumes,
-                              const std::string& clock) {
+                              const std::string& clock,
+                              const CstContext& ctx) {
     if (assumes.empty()) return source;
-    return insertBeforeEndmoduleCST(source, top, formatAssumesBlock(assumes, clock, false));
+    const std::size_t endmodule = findModuleEndmoduleOffsetCST(source, top, ctx);
+    return insertAtOffset(source, endmodule, formatAssumesBlock(assumes, clock, false));
 }
 
 std::vector<CheckResult> checkAssertions(const std::string& designFile,
@@ -129,14 +179,14 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
     const std::string assumeModule =
         options.assumeModule.empty() ? options.topModule : options.assumeModule;
     const std::string assumeClock =
-        options.assumeClock.empty() ? options.clock : options.assumeClock;
+        options.assumeClock.has_value() ? *options.assumeClock : options.clock;
 
+    const auto allFiles = assembleDesignFiles(designFile, options);
     const int workers =
         std::max(1, std::min<int>(options.jobs, static_cast<int>(assertions.size())));
 
     // Preferred path: EBMC 6.3 --resident-worker with JSON `inject` and zero RTL copying.
     if (!options.legacyOutput && helper::supportsResidentWorker(options.ebmc)) {
-        const auto allFiles = assembleDesignFiles(designFile, options);
         const auto label = freshLabelForFiles(allFiles);
 
         std::atomic<std::size_t> next{0};
@@ -212,19 +262,19 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
         return results;
     }
 
-    // Legacy / non-resident fallback: inject into a scratch copy via slang CST.
+    // Legacy / non-resident fallback: relocate into a private empty scratch subdir
+    // after verifying ebmc --preprocess parity, and inject via slang CST.
+    CstContext cstCtx;
+    cstCtx.files = allFiles;
+    cstCtx.defines = options.defines;
+    cstCtx.includeDirs = options.includeDirs;
+
     CheckOptions fallbackOpts = options;
     std::string actualDesignFile = designFile;
     if (actualDesignFile.empty()) {
-        actualDesignFile = fileDeclaringModule(fallbackOpts.extraFiles, targetModule);
-        if (actualDesignFile.empty()) {
-            for (std::size_t i = 0; i < assertions.size(); ++i) {
-                results[i].assertion = assertions[i];
-                results[i].status = CheckStatus::Error;
-                results[i].detail = "cannot locate module " + targetModule;
-            }
-            return results;
-        }
+        actualDesignFile = fileDeclaringModule(fallbackOpts.extraFiles, targetModule, cstCtx);
+        if (actualDesignFile.empty())
+            return makeAllError(assertions, "cannot locate module " + targetModule);
         const auto it = std::find(fallbackOpts.extraFiles.begin(),
                                   fallbackOpts.extraFiles.end(), actualDesignFile);
         fallbackOpts.designFileIndex =
@@ -232,38 +282,101 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
         fallbackOpts.extraFiles.erase(it);
     }
 
-    // Preserve relative includes for the copied target file when possible.
-    const auto origDir = fs::path(actualDesignFile).parent_path();
-    if (!origDir.empty()) {
-        const auto origDirAbs = fs::absolute(origDir).string();
-        if (std::find(fallbackOpts.includeDirs.begin(), fallbackOpts.includeDirs.end(),
-                      origDirAbs) == fallbackOpts.includeDirs.end()) {
-            fallbackOpts.includeDirs.insert(fallbackOpts.includeDirs.begin(), origDirAbs);
-        }
-    }
+    const fs::path privateScratch =
+        fs::path(fallbackOpts.scratchDir) /
+        ("legacy_reloc_" + std::to_string(::getpid()) + "_" +
+         std::to_string(gLegacyRelocSeq.fetch_add(1, std::memory_order_relaxed)));
+    fs::create_directories(privateScratch);
 
-    auto source = readFile(actualDesignFile);
-    if (!fallbackOpts.assumes.empty()) {
-        if (assumeModule == targetModule) {
-            source = insertBeforeEndmoduleCST(
-                source, assumeModule, formatAssumesBlock(fallbackOpts.assumes, assumeClock, false));
-        } else {
-            const auto assumeFile = fileDeclaringModule(fallbackOpts.extraFiles, assumeModule);
-            if (!assumeFile.empty()) {
-                const auto assumeCopy = (fs::path(fallbackOpts.scratchDir) /
-                    (fs::path(assumeFile).stem().string() + "_assumes" +
-                     fs::path(assumeFile).extension().string())).string();
-                std::ofstream out(assumeCopy);
-                out.exceptions(std::ios::failbit | std::ios::badbit);
-                out << insertBeforeEndmoduleCST(
-                    readFile(assumeFile), assumeModule,
-                    formatAssumesBlock(fallbackOpts.assumes, assumeClock, false));
-                out.close();
+    std::string source;
+    std::size_t targetEndOffset = 0;
+    bool injectAssumeInTargetFile = false;
+    std::size_t assumeEndOffset = 0;
+    std::string assumeBlock;
+    std::vector<fs::path> cleanupDirs{privateScratch};
+
+    try {
+        source = readFile(actualDesignFile);
+        targetEndOffset = findModuleEndmoduleOffsetInFileCST(actualDesignFile, targetModule, cstCtx);
+
+        // Append origParent AFTER user -I (never prepend) and verify preprocess parity
+        // inside a private empty scratch subdir so stale headers cannot shadow.
+        const auto origIncludeDirs = options.includeDirs;
+        fallbackOpts.includeDirs =
+            appendIncludeDir(origIncludeDirs, fs::path(actualDesignFile).parent_path());
+
+        const fs::path parityProbeDir = privateScratch / "parity_target";
+        fs::create_directories(parityProbeDir);
+        const fs::path parityCopy = parityProbeDir / fs::path(actualDesignFile).filename();
+        writeFileText(parityCopy.string(), source);
+
+        std::string parityErr;
+        const bool hasEarlierFiles = fallbackOpts.designFileIndex > 0;
+        if (!helper::verifyLegacyRelocationParity(
+                fallbackOpts.ebmc, actualDesignFile, parityCopy.string(),
+                fallbackOpts.defines, origIncludeDirs, fallbackOpts.includeDirs,
+                hasEarlierFiles, fallbackOpts.timeoutSeconds, &parityErr)) {
+            std::error_code ignored;
+            fs::remove_all(privateScratch, ignored);
+            return makeAllError(assertions, parityErr);
+        }
+        std::error_code ignored;
+        fs::remove_all(parityProbeDir, ignored);
+
+        if (!fallbackOpts.assumes.empty()) {
+            assumeBlock = formatAssumesBlock(fallbackOpts.assumes, assumeClock, false);
+            if (assumeModule == targetModule) {
+                injectAssumeInTargetFile = true;
+                assumeEndOffset = targetEndOffset;
+            } else if (fileDeclaresModuleCST(actualDesignFile, assumeModule, cstCtx)) {
+                injectAssumeInTargetFile = true;
+                assumeEndOffset =
+                    findModuleEndmoduleOffsetInFileCST(actualDesignFile, assumeModule, cstCtx);
+            } else {
+                const auto assumeFile =
+                    fileDeclaringModule(fallbackOpts.extraFiles, assumeModule, cstCtx);
+                if (assumeFile.empty()) {
+                    fs::remove_all(privateScratch, ignored);
+                    return makeAllError(
+                        assertions,
+                        "cannot locate module '" + assumeModule + "' for CLI --assume");
+                }
+                const auto assumePosInAll =
+                    std::find(allFiles.begin(), allFiles.end(), assumeFile);
+                const bool assumeHasEarlier =
+                    assumePosInAll != allFiles.end() && assumePosInAll != allFiles.begin();
+
+                const fs::path assumeSubdir = privateScratch / "assume_copy";
+                fs::create_directories(assumeSubdir);
+                const fs::path assumeCopy = assumeSubdir / fs::path(assumeFile).filename();
+                const std::string assumeSrc = readFile(assumeFile);
+                writeFileText(assumeCopy.string(), assumeSrc);
+
+                fallbackOpts.includeDirs =
+                    appendIncludeDir(fallbackOpts.includeDirs, fs::path(assumeFile).parent_path());
+
+                std::string assumeParityErr;
+                if (!helper::verifyLegacyRelocationParity(
+                        fallbackOpts.ebmc, assumeFile, assumeCopy.string(),
+                        fallbackOpts.defines, origIncludeDirs, fallbackOpts.includeDirs,
+                        assumeHasEarlier, fallbackOpts.timeoutSeconds, &assumeParityErr)) {
+                    fs::remove_all(privateScratch, ignored);
+                    return makeAllError(assertions, assumeParityErr);
+                }
+
+                const std::size_t extAssumeOffset =
+                    findModuleEndmoduleOffsetInFileCST(assumeFile, assumeModule, cstCtx);
+                writeFileText(assumeCopy.string(),
+                              insertAtOffset(assumeSrc, extAssumeOffset, assumeBlock));
                 for (auto& f : fallbackOpts.extraFiles) {
-                    if (f == assumeFile) f = assumeCopy;
+                    if (f == assumeFile) f = assumeCopy.string();
                 }
             }
         }
+    } catch (const std::exception& e) {
+        std::error_code ignored;
+        fs::remove_all(privateScratch, ignored);
+        return makeAllError(assertions, e.what());
     }
 
     const auto label = helper::freshPropertyLabel(source, fallbackOpts.extraFiles);
@@ -283,14 +396,18 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
                 result.assertion = assertions[index];
 
                 const auto start = std::chrono::steady_clock::now();
-                const auto candidate = fallbackOpts.scratchDir + "/" + stem + "_check" +
-                                       std::to_string(index) + extension;
+                const fs::path candDir = privateScratch / ("cand_" + std::to_string(index));
+                std::error_code dirEc;
+                fs::create_directories(candDir, dirEc);
+                const auto candidate = (candDir / (stem + "_check" + std::to_string(index) + extension)).string();
                 try {
-                    std::ofstream out(candidate);
-                    out.exceptions(std::ios::failbit | std::ios::badbit);
-                    out << injectAssertions(source, targetModule,
-                                            {assertions[index]}, fallbackOpts.clock, label);
-                    out.close();
+                    const std::string assertBlock =
+                        formatAssertionsBlock({assertions[index]}, fallbackOpts.clock, label);
+                    const std::string emitted = injectAssumeInTargetFile
+                        ? insertTwoBlocks(source, assumeEndOffset, assumeBlock,
+                                          targetEndOffset, assertBlock)
+                        : insertAtOffset(source, targetEndOffset, assertBlock);
+                    writeFileText(candidate, emitted);
 
                     const auto checked = helper::checkProperty(candidate, fallbackOpts, label);
                     result.status = checked.status;
@@ -306,7 +423,7 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
 
                 if (result.status == CheckStatus::Verified) {
                     std::error_code error;
-                    fs::remove(candidate, error);
+                    fs::remove_all(candDir, error);
                 }
             }
         });
@@ -324,8 +441,30 @@ void writeAssertionFile(const std::string& designFile, const std::string& output
                         const std::string& clock,
                         const std::vector<std::string>& assumes,
                         const std::string& assumeModule,
-                        const std::string& assumeClock) {
+                        std::optional<std::string> assumeClock,
+                        const CstContext& ctx) {
     const auto source = readFile(designFile);
+
+    CstContext effectiveCtx = ctx;
+    if (effectiveCtx.files.empty()) {
+        effectiveCtx.files.push_back(designFile);
+    } else if (std::find(effectiveCtx.files.begin(), effectiveCtx.files.end(), designFile) ==
+               effectiveCtx.files.end()) {
+        effectiveCtx.files.push_back(designFile);
+    }
+
+    const bool assumesInTop =
+        !assumes.empty() && (assumeModule.empty() || assumeModule == top);
+    const bool assumesInSameFileOtherModule =
+        !assumes.empty() && !assumesInTop &&
+        fileDeclaresModuleCST(designFile, assumeModule, effectiveCtx);
+    const bool assumesExternal =
+        !assumes.empty() && !assumesInTop && !assumesInSameFileOtherModule;
+
+    std::string externalAssumeFile;
+    if (assumesExternal) {
+        externalAssumeFile = fileDeclaringModule(effectiveCtx.files, assumeModule, effectiveCtx);
+    }
 
     std::ostringstream header;
     header << "// Generated by SMART " << smart::version() << ": "
@@ -349,10 +488,12 @@ void writeAssertionFile(const std::string& designFile, const std::string& output
     if (verification == VerificationMode::Unchecked)
         header << "// Final formal checking was disabled; prove before use.\n";
 
-    const bool assumesInThisModule =
-        !assumes.empty() && (assumeModule.empty() || assumeModule == top);
-    if (!assumes.empty() && !assumesInThisModule) {
-        header << "// Active CLI assumptions on module " << assumeModule << ":\n";
+    if (assumesExternal) {
+        header << "// CONDITIONAL PROOF: Verified under external CLI assumptions on module '"
+               << assumeModule << "'";
+        if (!externalAssumeFile.empty())
+            header << " (declared in " << externalAssumeFile << ")";
+        header << ":\n";
         for (const auto& assume : assumes)
             header << "//   assume: " << assume << "\n";
     }
@@ -364,21 +505,31 @@ void writeAssertionFile(const std::string& designFile, const std::string& output
     while (std::getline(configLines, line)) header << "//   " << line << "\n";
     header << "\n";
 
+    const std::string effectiveAssumeClock =
+        assumeClock.has_value() ? *assumeClock : clock;
+
     std::string body = source;
-    if (assumesInThisModule && !assertions.empty()) {
-        const std::string effectiveAssumeClock =
-            assumeClock.empty() ? clock : assumeClock;
-        const std::string combined =
-            formatAssumesBlock(assumes, effectiveAssumeClock, true) +
-            formatAssertionsBlock(assertions, clock, {});
-        body = insertBeforeEndmoduleCST(source, top, combined);
-    } else if (assumesInThisModule) {
-        const std::string effectiveAssumeClock =
-            assumeClock.empty() ? clock : assumeClock;
-        body = insertBeforeEndmoduleCST(
-            source, top, formatAssumesBlock(assumes, effectiveAssumeClock, true));
-    } else {
-        body = injectAssertions(source, top, assertions, clock);
+    if (assumesInTop) {
+        const std::size_t topEnd = findModuleEndmoduleOffsetInFileCST(designFile, top, effectiveCtx);
+        std::string combined = formatAssumesBlock(assumes, effectiveAssumeClock, true);
+        if (!assertions.empty())
+            combined += formatAssertionsBlock(assertions, clock, {});
+        body = insertAtOffset(source, topEnd, combined);
+    } else if (assumesInSameFileOtherModule) {
+        const std::size_t assumeEnd =
+            findModuleEndmoduleOffsetInFileCST(designFile, assumeModule, effectiveCtx);
+        const std::string assumeBlock = formatAssumesBlock(assumes, effectiveAssumeClock, true);
+        if (!assertions.empty()) {
+            const std::size_t topEnd =
+                findModuleEndmoduleOffsetInFileCST(designFile, top, effectiveCtx);
+            const std::string assertBlock = formatAssertionsBlock(assertions, clock, {});
+            body = insertTwoBlocks(source, assumeEnd, assumeBlock, topEnd, assertBlock);
+        } else {
+            body = insertAtOffset(source, assumeEnd, assumeBlock);
+        }
+    } else if (!assertions.empty()) {
+        const std::size_t topEnd = findModuleEndmoduleOffsetInFileCST(designFile, top, effectiveCtx);
+        body = insertAtOffset(source, topEnd, formatAssertionsBlock(assertions, clock, {}));
     }
 
     std::ofstream out(output);

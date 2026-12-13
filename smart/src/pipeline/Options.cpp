@@ -75,6 +75,8 @@ std::vector<OptionSpec> buildTable() {
          "keep the working directory on success"},
         {"assume", "assume", 0, T::StringList, std::vector<std::string>{}, "",
          "EXPR", "extra assume, repeatable; formal side only"},
+        {"assume_clock", "", 0, T::String, std::string(""), "", "NAME",
+         "top-module clock for --assume (config-only; preserves top clock when mining a child)"},
         {"define", "define", 'D', T::StringList, std::vector<std::string>{}, "",
          "NAME[=VALUE]", "preprocessor define for the frontend, simulation and "
          "EBMC, repeatable"},

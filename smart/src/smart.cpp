@@ -118,9 +118,12 @@ int runSmartBlock(int argc, char* argv[]){
 
   const std::vector<std::string> designFiles =
       argc > 10 ? std::vector<std::string>(argv + 10, argv + argc) : std::vector<std::string>{};
+  const auto resolvedDefines = smart::helper::resolveDefines(options.getStringList("define"));
+  const auto includeDirs = options.getStringList("include_dir");
+  const smart::emit::CstContext cstCtx{designFiles, resolvedDefines, includeDirs};
   bool isLTL = (latency > 0);
   if(!designFiles.empty()){
-    verilogSrcPath = smart::emit::fileDeclaringModule(designFiles, injectModule);
+    verilogSrcPath = smart::emit::fileDeclaringModule(designFiles, injectModule, cstCtx);
     if(verilogSrcPath.empty()){
       std::cerr << "Cannot find the source declaring module " << injectModule << "\n";
       return static_cast<int>(BlockExit::Error);
@@ -135,7 +138,7 @@ int runSmartBlock(int argc, char* argv[]){
           candidates.push_back(entry.path().string());
       }
       std::sort(candidates.begin(), candidates.end());
-      verilogSrcPath = smart::emit::fileDeclaringModule(candidates, injectModule);
+      verilogSrcPath = smart::emit::fileDeclaringModule(candidates, injectModule, cstCtx);
       if(verilogSrcPath.empty()){
         std::cerr << "Cannot find the source declaring module " << injectModule << "\n";
         return static_cast<int>(BlockExit::Error);
@@ -168,16 +171,18 @@ int runSmartBlock(int argc, char* argv[]){
   checker->setInjectModule(injectModule);
   checker->setClock(options.getString("clock"));
   checker->setScratchDir(currentDir + "/runtime/formal");
-  checker->setAssumptions(options.getStringList("assume"), moduleName,
-                          options.getString("clock"));
+  const std::optional<std::string> assumeClock =
+      options.wasSetExplicitly("assume_clock")
+          ? std::optional<std::string>(options.getString("assume_clock"))
+          : std::optional<std::string>(options.getString("clock"));
+  checker->setAssumptions(options.getStringList("assume"), moduleName, assumeClock);
   checker->setTimer(timer);
   checker->setBound(boundedDepth);
   checker->setReachabilityBound(
       static_cast<int>(options.getInt("reachability_bound")));
   checker->setUnboundCheck(unboundCheckSet);
   checker->setLegacyEbmcOutput(options.getString("ebmc_checker") == "legacy");
-  checker->setPreprocessor(smart::helper::resolveDefines(options.getStringList("define")),
-                           options.getStringList("include_dir"));
+  checker->setPreprocessor(resolvedDefines, includeDirs);
   
   //Read from trace & Generate Signals
   module->addTracesfromDir(SIM,sim_path);

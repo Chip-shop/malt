@@ -10,6 +10,7 @@
 #include "Ebmc.h"
 #include "EbmcResident.h"
 #include <memory>
+#include <optional>
 enum PropertyType{
     
     SAFT_PROPERTY,
@@ -64,7 +65,7 @@ class VerilogChecker {
                              const std::vector<std::string>& includeDirs);
         void setAssumptions(const std::vector<std::string>& assumes,
                             const std::string& assumeModule,
-                            const std::string& assumeClock);
+                            std::optional<std::string> assumeClock = std::nullopt);
         void setScratchDir(std::string dir);
         void setTopModule(std::string);
         void setInjectModule(std::string);
@@ -106,8 +107,12 @@ class VerilogChecker {
         std::vector<std::string> allDesignFiles;
         std::vector<std::string> assumes;
         std::string assumeModule;
-        std::string assumeClock;
+        std::optional<std::string> assumeClock;
         std::string scratchDir;
+        std::string legacyScratchSubdir;
+        std::vector<std::string> legacyExtraFiles;
+        std::vector<std::string> legacyIncludeDirs;
+        bool legacyParityChecked = false;
         std::unique_ptr<smart::helper::EbmcResident> resident;
         std::vector<Signal>* signals;
 

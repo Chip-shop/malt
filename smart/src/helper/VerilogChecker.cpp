@@ -92,15 +92,16 @@ void VerilogChecker::setDesignFiles(const std::vector<std::string>& files)
 
 void VerilogChecker::setAssumptions(const std::vector<std::string>& assumes,
                                     const std::string& assumeModule,
-                                    const std::string& assumeClock) {
+                                    std::optional<std::string> assumeClock) {
     this->assumes = assumes;
     this->assumeModule = assumeModule;
-    this->assumeClock = assumeClock;
+    this->assumeClock = std::move(assumeClock);
+    legacyParityChecked = false;
     if(resident && resident->isOpen()) {
         resident->setAssumptions(
             this->assumeModule.empty() ? topModule : this->assumeModule,
             this->assumes,
-            this->assumeClock.empty() ? clock : this->assumeClock);
+            this->assumeClock.has_value() ? *this->assumeClock : clock);
     }
 }
 
@@ -143,7 +144,7 @@ void VerilogChecker::ensureResidentOpen() {
         resident->setAssumptions(
             assumeModule.empty() ? topModule : assumeModule,
             assumes,
-            assumeClock.empty() ? clock : assumeClock);
+            assumeClock.has_value() ? *assumeClock : clock);
     }
 }
 
@@ -177,18 +178,122 @@ void VerilogChecker::writeVerilogFile()
     std::ostringstream text;
     text << input.rdbuf();
     auto source = text.str();
-    const std::string targetMod = injectModule.empty() ? topModule : injectModule;
-    if(!assumes.empty() && (assumeModule.empty() || assumeModule == targetMod)) {
-        const std::string asmClk = assumeClock.empty() ? clock : assumeClock;
-        source = smart::emit::injectAssumptions(source, targetMod, assumes, asmClk);
-    }
-    if(propertyLabel.empty())
-        propertyLabel = smart::helper::freshPropertyLabel(source, relatedFilePaths);
 
+    const std::string targetMod = injectModule.empty() ? topModule : injectModule;
+    const std::string effAssumeMod = assumeModule.empty() ? topModule : assumeModule;
+    const std::string effAssumeClk = assumeClock.has_value() ? *assumeClock : clock;
+
+    smart::emit::CstContext cstCtx;
+    cstCtx.files = allDesignFiles.empty() ? std::vector<std::string>{verilogSrcPath} : allDesignFiles;
+    cstCtx.defines = defines;
+    cstCtx.includeDirs = includeDirs;
+
+    if(!legacyParityChecked) {
+        const fs::path baseScratch =
+            scratchDir.empty() ? fs::path(homePath + "/runtime/formal") : fs::path(scratchDir);
+        legacyScratchSubdir = (baseScratch / ("legacy_vc_" + std::to_string(::getpid()))).string();
+        std::error_code ec;
+        fs::remove_all(legacyScratchSubdir, ec);
+        fs::create_directories(legacyScratchSubdir);
+
+        legacyIncludeDirs = includeDirs;
+        const auto origDir = fs::path(verilogSrcPath).parent_path();
+        if(!origDir.empty()) {
+            const auto origDirAbs = fs::absolute(origDir).string();
+            if(std::find(legacyIncludeDirs.begin(), legacyIncludeDirs.end(), origDirAbs) ==
+               legacyIncludeDirs.end()) {
+                legacyIncludeDirs.push_back(origDirAbs);
+            }
+        }
+
+        const fs::path parityDir = fs::path(legacyScratchSubdir) / "parity_target";
+        fs::create_directories(parityDir);
+        const fs::path parityCopy = parityDir / fs::path(verilogSrcPath).filename();
+        {
+            std::ofstream out(parityCopy);
+            out.exceptions(std::ios::failbit | std::ios::badbit);
+            out << source;
+        }
+        std::string parityErr;
+        if(!smart::helper::verifyLegacyRelocationParity(
+                {}, verilogSrcPath, parityCopy.string(), defines, includeDirs, legacyIncludeDirs,
+                designFileIndex > 0, 60, &parityErr)) {
+            throw std::runtime_error(parityErr);
+        }
+        fs::remove_all(parityDir, ec);
+
+        legacyExtraFiles = relatedFilePaths;
+        if(!assumes.empty() && effAssumeMod != targetMod &&
+           !smart::emit::fileDeclaresModuleCST(verilogSrcPath, effAssumeMod, cstCtx)) {
+            const auto assumeFile =
+                smart::emit::fileDeclaringModule(legacyExtraFiles, effAssumeMod, cstCtx);
+            if(assumeFile.empty()) {
+                throw std::runtime_error("cannot locate module '" + effAssumeMod +
+                                         "' for CLI --assume in legacy worker");
+            }
+            const auto assumeDir = fs::path(legacyScratchSubdir) / "assume_copy";
+            fs::create_directories(assumeDir);
+            const auto assumeCopy = assumeDir / fs::path(assumeFile).filename();
+            std::ifstream ain(assumeFile);
+            if(!ain) throw std::runtime_error("cannot read " + assumeFile);
+            std::ostringstream ass;
+            ass << ain.rdbuf();
+            const std::string assumeSrc = ass.str();
+            {
+                std::ofstream aout(assumeCopy);
+                aout.exceptions(std::ios::failbit | std::ios::badbit);
+                aout << assumeSrc;
+            }
+            const auto assumeOrigDir = fs::path(assumeFile).parent_path();
+            if(!assumeOrigDir.empty()) {
+                const auto assumeOrigAbs = fs::absolute(assumeOrigDir).string();
+                if(std::find(legacyIncludeDirs.begin(), legacyIncludeDirs.end(), assumeOrigAbs) ==
+                   legacyIncludeDirs.end()) {
+                    legacyIncludeDirs.push_back(assumeOrigAbs);
+                }
+            }
+            const auto pos = std::find(allDesignFiles.begin(), allDesignFiles.end(), assumeFile);
+            const bool assumeHasEarlier =
+                pos != allDesignFiles.end() && pos != allDesignFiles.begin();
+            std::string assumeParityErr;
+            if(!smart::helper::verifyLegacyRelocationParity(
+                    {}, assumeFile, assumeCopy.string(), defines, includeDirs, legacyIncludeDirs,
+                    assumeHasEarlier, 60, &assumeParityErr)) {
+                throw std::runtime_error(assumeParityErr);
+            }
+            const std::size_t off =
+                smart::emit::findModuleEndmoduleOffsetInFileCST(assumeFile, effAssumeMod, cstCtx);
+            const std::string injectedAssume =
+                smart::emit::injectAssumptions(assumeSrc, effAssumeMod, assumes, effAssumeClk, cstCtx);
+            (void)off;
+            {
+                std::ofstream aout(assumeCopy);
+                aout.exceptions(std::ios::failbit | std::ios::badbit);
+                aout << injectedAssume;
+            }
+            for(auto& f : legacyExtraFiles) {
+                if(f == assumeFile) f = assumeCopy.string();
+            }
+        }
+        legacyParityChecked = true;
+    }
+
+    if(!assumes.empty() &&
+       (effAssumeMod == targetMod ||
+        smart::emit::fileDeclaresModuleCST(verilogSrcPath, effAssumeMod, cstCtx))) {
+        source = smart::emit::injectAssumptions(source, effAssumeMod, assumes, effAssumeClk, cstCtx);
+    }
+
+    if(propertyLabel.empty())
+        propertyLabel = smart::helper::freshPropertyLabel(source, legacyExtraFiles);
+
+    const fs::path targetDir = fs::path(legacyScratchSubdir) / "target";
+    fs::create_directories(targetDir);
+    formalFilePath = (targetDir / fs::path(formalFilePath).filename()).string();
     std::ofstream output(formalFilePath);
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output << smart::emit::injectAssertions(source, targetMod,
-                                           properties, clock, propertyLabel);
+                                           properties, clock, propertyLabel, cstCtx);
     output.close();
 }
 
@@ -234,22 +339,14 @@ smart::helper::EbmcResult VerilogChecker::runEBMC(const std::string& trace,
 
     smart::helper::EbmcOptions options;
     options.topModule = topModule;
-    options.extraFiles = relatedFilePaths;
+    options.extraFiles = legacyParityChecked ? legacyExtraFiles : relatedFilePaths;
     options.designFileIndex = designFileIndex;
     options.bound = bound;
     options.unbounded = unboundCheck;
     options.legacyOutput = legacyEbmcOutput;
     options.defines = defines;
-    options.includeDirs = includeDirs;
+    options.includeDirs = legacyParityChecked ? legacyIncludeDirs : includeDirs;
     options.scratchDir = scratchDir.empty() ? (homePath + "/runtime/formal") : scratchDir;
-    const auto origDir = fs::path(verilogSrcPath).parent_path();
-    if(!origDir.empty()) {
-        const auto origDirAbs = fs::absolute(origDir).string();
-        if(std::find(options.includeDirs.begin(), options.includeDirs.end(), origDirAbs) ==
-           options.includeDirs.end()) {
-            options.includeDirs.insert(options.includeDirs.begin(), origDirAbs);
-        }
-    }
 
     timer->start(timerType::FM_Timer);
     const auto result = smart::helper::checkProperty(formalFilePath, options, propertyLabel,

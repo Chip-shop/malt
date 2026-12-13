@@ -129,9 +129,15 @@ private:
     };
 
     bool spawnWorker(std::string* errorOut);
-    bool sendJsonLine(const std::string& line, std::string* errorOut);
-    enum class ReadStatus { Ok, TimedOut, Eof, Error };
-    ReadStatus readLineWithTimeout(std::string& lineOut, int timeoutMs, std::string* errorOut);
+    enum class IoStatus { Ok, TimedOut, Eof, Error };
+    IoStatus writeLineWithDeadline(const std::string& line,
+                                   bool hasDeadline,
+                                   std::int64_t deadlineSteadyMs,
+                                   std::string* errorOut);
+    IoStatus readLineWithDeadline(std::string& lineOut,
+                                  bool hasDeadline,
+                                  std::int64_t deadlineSteadyMs,
+                                  std::string* errorOut);
     void killAndReap();
     std::string nextScratchLog(const std::string& tag);
 
@@ -141,9 +147,9 @@ private:
     int outFd_ = -1;
     bool alive_ = false;
     bool poisoned_ = false;
+    std::uint64_t sessionId_ = 0;
     std::uint64_t nextRequestId_ = 1;
     std::uint64_t nextAssumptionId_ = 1;
-    std::uint64_t nextLogId_ = 1;
     std::string readBuffer_;
     std::string ebmcVersion_;
     std::string resolvedTop_;

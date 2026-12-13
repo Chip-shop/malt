@@ -40,6 +40,21 @@ EbmcResult checkProperty(const std::string& designFile, const EbmcOptions& optio
                          const std::string& label, const std::string& trace = {},
                          const std::string& preferredScope = {});
 
+// Verifies that relocating `originalFile` to `relocatedFile` (inside a private
+// empty scratch directory) with `relocatedIncludeDirs` produces identical
+// `ebmc --preprocess` output to `originalFile` with `origIncludeDirs`.
+// Fails closed (returns false, sets `*errorOut`) when `hasEarlierFiles` is true,
+// when either `--preprocess` run fails/times out, or when outputs differ.
+bool verifyLegacyRelocationParity(const std::string& ebmcPath,
+                                  const std::string& originalFile,
+                                  const std::string& relocatedFile,
+                                  const std::vector<std::string>& defines,
+                                  const std::vector<std::string>& origIncludeDirs,
+                                  const std::vector<std::string>& relocatedIncludeDirs,
+                                  bool hasEarlierFiles,
+                                  int timeoutSeconds,
+                                  std::string* errorOut);
+
 }  // namespace smart::helper
 
 #endif
