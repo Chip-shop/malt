@@ -8,6 +8,8 @@
 #include "Module.h"
 #include "Timer.h"
 #include "Ebmc.h"
+#include "EbmcResident.h"
+#include <memory>
 enum PropertyType{
     
     SAFT_PROPERTY,
@@ -60,6 +62,10 @@ class VerilogChecker {
         void setLegacyEbmcOutput(bool legacy);
         void setPreprocessor(const std::vector<std::string>& defines,
                              const std::vector<std::string>& includeDirs);
+        void setAssumptions(const std::vector<std::string>& assumes,
+                            const std::string& assumeModule,
+                            const std::string& assumeClock);
+        void setScratchDir(std::string dir);
         void setTopModule(std::string);
         void setInjectModule(std::string);
         void setClock(std::string);
@@ -97,8 +103,18 @@ class VerilogChecker {
         std::vector<PropertyType> propertyTypes;
         // std::vector<std::string> formalFilePaths;
         std::vector<std::string> relatedFilePaths;
+        std::vector<std::string> allDesignFiles;
+        std::vector<std::string> assumes;
+        std::string assumeModule;
+        std::string assumeClock;
+        std::string scratchDir;
+        std::unique_ptr<smart::helper::EbmcResident> resident;
         std::vector<Signal>* signals;
 
+        bool useResidentWorker() const;
+        void ensureResidentOpen();
+        smart::helper::EbmcResult runEBMCResident(const std::string& trace = {},
+                                                  const std::string& scope = {});
         void writeVerilogFile();
         void deleteVerilogFile();
         std::string propertyLabel;

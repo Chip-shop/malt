@@ -79,13 +79,94 @@ void VerilogChecker::setDesignFiles(const std::vector<std::string>& files)
 {
     if(files.empty())
         return;
+    allDesignFiles = files;
     const auto target = std::find(files.begin(), files.end(), verilogSrcPath);
-    if(target == files.end())
+    if(target != files.end()) {
+        designFileIndex = static_cast<std::size_t>(target - files.begin());
+        relatedFilePaths = files;
+        relatedFilePaths.erase(relatedFilePaths.begin() + designFileIndex);
+    } else if(!useResidentWorker()) {
         throw std::runtime_error("EBMC input list is missing " + verilogSrcPath);
+    }
+}
 
-    designFileIndex = static_cast<std::size_t>(target - files.begin());
-    relatedFilePaths = files;
-    relatedFilePaths.erase(relatedFilePaths.begin() + designFileIndex);
+void VerilogChecker::setAssumptions(const std::vector<std::string>& assumes,
+                                    const std::string& assumeModule,
+                                    const std::string& assumeClock) {
+    this->assumes = assumes;
+    this->assumeModule = assumeModule;
+    this->assumeClock = assumeClock;
+    if(resident && resident->isOpen()) {
+        resident->setAssumptions(
+            this->assumeModule.empty() ? topModule : this->assumeModule,
+            this->assumes,
+            this->assumeClock.empty() ? clock : this->assumeClock);
+    }
+}
+
+void VerilogChecker::setScratchDir(std::string dir) {
+    scratchDir = std::move(dir);
+}
+
+bool VerilogChecker::useResidentWorker() const {
+    return !legacyEbmcOutput && smart::helper::supportsResidentWorker();
+}
+
+void VerilogChecker::ensureResidentOpen() {
+    if(resident && resident->isOpen())
+        return;
+
+    smart::helper::ResidentOpenOptions openOpts;
+    if(!allDesignFiles.empty()) {
+        openOpts.files = allDesignFiles;
+    } else {
+        openOpts.files = relatedFilePaths;
+        if(!verilogSrcPath.empty()) {
+            const auto idx = std::min(designFileIndex, openOpts.files.size());
+            openOpts.files.insert(openOpts.files.begin() + static_cast<std::ptrdiff_t>(idx),
+                                  verilogSrcPath);
+        }
+    }
+    openOpts.topModule = topModule;
+    openOpts.defines = defines;
+    openOpts.includeDirs = includeDirs;
+    openOpts.scratchDir = scratchDir.empty() ? (homePath + "/runtime/formal") : scratchDir;
+    openOpts.allowConstantOobRead = smart::helper::allowConstantOobRead();
+
+    resident = std::make_unique<smart::helper::EbmcResident>(std::move(openOpts));
+    std::string openError;
+    if(!resident->open(&openError)) {
+        resident.reset();
+        throw std::runtime_error("EBMC resident worker failed to open design: " + openError);
+    }
+    if(!assumes.empty()) {
+        resident->setAssumptions(
+            assumeModule.empty() ? topModule : assumeModule,
+            assumes,
+            assumeClock.empty() ? clock : assumeClock);
+    }
+}
+
+smart::helper::EbmcResult VerilogChecker::runEBMCResident(const std::string& trace,
+                                                          const std::string& scope) {
+    ensureResidentOpen();
+    if(propertyLabel.empty()) {
+        propertyLabel = smart::helper::freshPropertyLabel(
+            std::string{}, resident->openOptions().files);
+    }
+
+    smart::helper::ResidentCheckOptions checkOpts;
+    checkOpts.unbounded = unboundCheck;
+    checkOpts.bound = bound;
+
+    const std::string targetMod = injectModule.empty() ? topModule : injectModule;
+    timer->start(timerType::FM_Timer);
+    const auto result = resident->checkAssertion(
+        targetMod, properties.front(), clock, propertyLabel, checkOpts, trace, scope);
+    timer->stop(timerType::FM_Timer);
+    if(result.status == smart::helper::EbmcStatus::Error)
+        throw std::runtime_error("EBMC resident check failed: " + result.detail);
+    return result;
 }
 
 void VerilogChecker::writeVerilogFile()
@@ -95,13 +176,18 @@ void VerilogChecker::writeVerilogFile()
         throw std::runtime_error("cannot read " + verilogSrcPath);
     std::ostringstream text;
     text << input.rdbuf();
-    const auto source = text.str();
+    auto source = text.str();
+    const std::string targetMod = injectModule.empty() ? topModule : injectModule;
+    if(!assumes.empty() && (assumeModule.empty() || assumeModule == targetMod)) {
+        const std::string asmClk = assumeClock.empty() ? clock : assumeClock;
+        source = smart::emit::injectAssumptions(source, targetMod, assumes, asmClk);
+    }
     if(propertyLabel.empty())
         propertyLabel = smart::helper::freshPropertyLabel(source, relatedFilePaths);
 
     std::ofstream output(formalFilePath);
     output.exceptions(std::ios::failbit | std::ios::badbit);
-    output << smart::emit::injectAssertions(source, injectModule.empty() ? topModule : injectModule,
+    output << smart::emit::injectAssertions(source, targetMod,
                                            properties, clock, propertyLabel);
     output.close();
 }
@@ -143,6 +229,9 @@ void VerilogChecker::cleanProperties() {
 smart::helper::EbmcResult VerilogChecker::runEBMC(const std::string& trace,
                                                   const std::string& scope)
 {
+    if(useResidentWorker())
+        return runEBMCResident(trace, scope);
+
     smart::helper::EbmcOptions options;
     options.topModule = topModule;
     options.extraFiles = relatedFilePaths;
@@ -152,6 +241,15 @@ smart::helper::EbmcResult VerilogChecker::runEBMC(const std::string& trace,
     options.legacyOutput = legacyEbmcOutput;
     options.defines = defines;
     options.includeDirs = includeDirs;
+    options.scratchDir = scratchDir.empty() ? (homePath + "/runtime/formal") : scratchDir;
+    const auto origDir = fs::path(verilogSrcPath).parent_path();
+    if(!origDir.empty()) {
+        const auto origDirAbs = fs::absolute(origDir).string();
+        if(std::find(options.includeDirs.begin(), options.includeDirs.end(), origDirAbs) ==
+           options.includeDirs.end()) {
+            options.includeDirs.insert(options.includeDirs.begin(), origDirAbs);
+        }
+    }
 
     timer->start(timerType::FM_Timer);
     const auto result = smart::helper::checkProperty(formalFilePath, options, propertyLabel,
@@ -165,9 +263,12 @@ smart::helper::EbmcResult VerilogChecker::runEBMC(const std::string& trace,
 //The check function will return true if the state is reachable
 bool VerilogChecker::checkStateReachability(State* state) {
     cleanProperties();
-    generateFormalFilePath(PropertyType::REACHABILITY_PROPERTY);
     addProperty(state,PropertyType::REACHABILITY_PROPERTY);
-    writeVerilogFile();
+    const bool useResident = useResidentWorker();
+    if(!useResident) {
+        generateFormalFilePath(PropertyType::REACHABILITY_PROPERTY);
+        writeVerilogFile();
+    }
     bool result = false;
     if(solver==BackEndSolver::EBMC) {
         // Reachability gets its own depth, because it asks a different
@@ -195,7 +296,7 @@ bool VerilogChecker::checkStateReachability(State* state) {
         unboundCheck = savedUnboundCheck;
         bound = savedBound;
     }
-    if(deleteTempFile)
+    if(!useResident && deleteTempFile)
         deleteVerilogFile();
     return !result;
 }
@@ -207,14 +308,17 @@ smart::helper::EbmcResult VerilogChecker::checkExprSafety(SygusFunction* func,
 {
     using smart::helper::EbmcStatus;
     cleanProperties();
-    generateFormalFilePath(PropertyType::SAFT_PROPERTY);
     addProperty(func, PropertyType::SAFT_PROPERTY);
-    writeVerilogFile();
+    const bool useResident = useResidentWorker();
+    if(!useResident) {
+        generateFormalFilePath(PropertyType::SAFT_PROPERTY);
+        writeVerilogFile();
+    }
 
     smart::helper::EbmcResult result{EbmcStatus::Error, {}};
     if(solver == BackEndSolver::EBMC)
         result = runEBMC(tracePath, scope);
-    if(deleteTempFile)
+    if(!useResident && deleteTempFile)
         deleteVerilogFile();
     return result;
 }

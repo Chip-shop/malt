@@ -106,14 +106,23 @@ set(SMART_CORE_SOURCES
     ${SMART_SRC}/sygus/StateMaker.cpp
     ${SMART_SRC}/sygus/SyGuSGenerater.cpp)
 
-add_library(smart_ebmc STATIC ${SMART_SRC}/helper/Ebmc.cpp)
+add_library(smart_ebmc STATIC
+    ${SMART_SRC}/helper/Ebmc.cpp
+    ${SMART_SRC}/helper/EbmcResident.cpp)
+target_include_directories(smart_ebmc PRIVATE ${NLOHMANN_INCLUDE_DIR})
 target_compile_definitions(smart_ebmc PRIVATE SMART_EBMC_PATH="${HWCBMC_EBMC}")
 target_link_libraries(smart_ebmc PUBLIC Threads::Threads)
+
+# --- cst_export: slang CST module/endmodule lookup behind C++17 boundary ----
+add_library(smart_cst_export STATIC ${SMART_SRC}/emit/CstExport.cpp)
+target_compile_features(smart_cst_export PRIVATE cxx_std_20)
+target_include_directories(smart_cst_export PUBLIC ${SMART_SRC}/emit)
+target_link_libraries(smart_cst_export PRIVATE slang_lib)
 
 # --- emit (WP7): final EBMC gate + the file the user gets -------------------
 add_library(smart_emit STATIC ${SMART_SRC}/emit/AssertionWriter.cpp)
 target_include_directories(smart_emit PUBLIC ${SMART_SRC}/emit)
-target_link_libraries(smart_emit PUBLIC smart_ebmc)
+target_link_libraries(smart_emit PUBLIC smart_ebmc PRIVATE smart_cst_export)
 
 add_library(smart_core STATIC
     ${SMART_CORE_SOURCES}
@@ -279,6 +288,14 @@ set_tests_properties(preprocessor PROPERTIES TIMEOUT 300)
 add_executable(test_slang_frontend ${SMART_SRC}/frontend/test_slang_frontend.cpp)
 target_link_libraries(test_slang_frontend PRIVATE smart_slang_frontend)
 add_test(NAME slang_frontend COMMAND test_slang_frontend)
+
+add_executable(test_resident_ebmc ${SMART_SRC}/helper/test_resident_ebmc.cpp)
+target_link_libraries(test_resident_ebmc PRIVATE smart_ebmc smart_emit)
+if(SMART_EXTERNAL_HWCBMC)
+    add_test(NAME resident_ebmc
+             COMMAND test_resident_ebmc ${CMAKE_CURRENT_BINARY_DIR}/resident-ebmc-test)
+    set_tests_properties(resident_ebmc PROPERTIES TIMEOUT 180)
+endif()
 
 # The legacy benchmark generator is not in the product pipeline, but it is
 # still shipped and has self-contained regression tests.

@@ -316,30 +316,20 @@ ExitCode Pipeline::run(RunSummary& summary) {
     }
 
     summary.workDir = work.root();
-    std::vector<std::string> workdirDesign;
+    std::vector<std::string> absDesignFiles;
+    absDesignFiles.reserve(designFiles.size());
+    for (const auto& file : designFiles)
+        absDesignFiles.push_back(fs::absolute(file).lexically_normal().string());
+    const auto assumes = options_.getStringList("assume");
 
     try {
         work.create();
 
-        // runtime/verilog and runtime/formal hold the design as the checker
-        // sees it: originals, plus any --assume the user asked for.
-        const auto assumes = options_.getStringList("assume");
-        const auto assumeTarget = assumes.empty() ? std::string{} :
-                                  emit::fileDeclaringModule(designFiles, top);
-        if (!assumes.empty() && assumeTarget.empty())
+        // Zero workdir RTL copying: pass original absolute design files directly
+        // to simulation and EBMC (resident worker injects properties/assumptions
+        // dynamically without copying or renaming user sources).
+        if (!assumes.empty() && emit::fileDeclaringModule(absDesignFiles, top).empty())
             throw std::runtime_error("cannot locate module for --assume: " + top);
-        for (const auto& file : designFiles) {
-            auto source = readFile(file);
-            if (file == assumeTarget)
-                source = frontend::injectAssumes(source, top, assumes, clock);
-            const auto name = fs::path(file).filename().string();
-            const auto copy = work.verilogDir() + "/" + name;
-            if (std::find(workdirDesign.begin(), workdirDesign.end(), copy) != workdirDesign.end())
-                throw std::runtime_error("design filenames collide in the work directory: " + name);
-            writeFile(copy, source);
-            workdirDesign.push_back(copy);
-            writeFile(work.formalDir() + "/" + name, source);
-        }
         auto blockOptions = options_;
         blockOptions.set("clock", assertionClock);
         blockOptions.set("include_dir", includeDirs);
@@ -529,7 +519,7 @@ ExitCode Pipeline::run(RunSummary& summary) {
     runner.injectModule = injectModule;
     runner.configPath = work.effectiveConfigFile();
     runner.logsDir = work.logsDir();
-    runner.designFiles = workdirDesign;
+    runner.designFiles = absDesignFiles;
     runner.jobs = jobs;
     runner.coreTimeoutSeconds = static_cast<int>(options_.getInt("core_timeout"));
 
@@ -893,11 +883,13 @@ ExitCode Pipeline::run(RunSummary& summary) {
         check.scratchDir = work.formalDir();
         check.defines = defines;
         check.includeDirs = includeDirs;
-        // The property goes into whichever file declares the target module,
-        // and every other file is handed to EBMC untouched.
-        auto target = emit::fileDeclaringModule(workdirDesign, injectModule);
+        check.assumes = assumes;
+        check.assumeModule = top;
+        check.assumeClock = clock;
+        // Pass original absolute design files directly (zero RTL copying).
+        auto target = emit::fileDeclaringModule(absDesignFiles, injectModule);
         if (target.empty()) throw std::runtime_error("cannot locate module " + injectModule);
-        check.extraFiles = workdirDesign;
+        check.extraFiles = absDesignFiles;
         const auto location = std::find(check.extraFiles.begin(), check.extraFiles.end(), target);
         check.designFileIndex = static_cast<std::size_t>(location - check.extraFiles.begin());
         check.extraFiles.erase(location);
@@ -971,7 +963,8 @@ ExitCode Pipeline::run(RunSummary& summary) {
                                   : emit::VerificationMode::Bounded);
         emit::writeAssertionFile(sourceForOutput, output, injectModule, verified,
                                  options_.toJson(), verification,
-                                 static_cast<int>(options_.getInt("bound")), assertionClock);
+                                 static_cast<int>(options_.getInt("bound")), assertionClock,
+                                 assumes, top, clock);
     } catch (const std::exception& e) {
         std::cerr << "smart: cannot write " << output << ": " << e.what() << "\n";
         summary.workDirKept = true;

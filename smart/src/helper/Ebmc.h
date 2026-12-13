@@ -17,6 +17,7 @@ struct EbmcOptions {
     std::size_t designFileIndex = 0;
     std::vector<std::string> defines;      // --define
     std::vector<std::string> includeDirs;  // --include-dir
+    std::string scratchDir;                // optional scratch dir for logs/VCDs (never user RTL dir)
 };
 
 enum class EbmcStatus { Verified, Refuted, Unknown, TimedOut, Error };

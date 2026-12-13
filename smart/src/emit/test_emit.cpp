@@ -164,6 +164,72 @@ void testOutputGuaranteeLabels() {
     fs::remove(output, error);
 }
 
+void testCstExportTrickyEndmodule() {
+    // Comments, block comments, string literals, earlier helper module, and
+    // fake `// module top` comment must all be ignored by the slang CST finder.
+    const std::string source =
+        "// module top (fake comment before real helper)\n"
+        "module helper_mod(input x, output y);\n"
+        "  assign y = x;\n"
+        "endmodule\n"
+        "\n"
+        "module top(input clk, input a, output b);\n"
+        "  // endmodule inside line comment\n"
+        "  /* endmodule inside\n"
+        "     block comment */\n"
+        "  localparam string S = \"endmodule\";\n"
+        "  assign b = a;\n"
+        "endmodule\n"
+        "\n"
+        "module trailing_mod(input z);\n"
+        "endmodule\n";
+
+    const auto injected = injectAssertions(source, "top", {"b == a"}, "clk");
+    const auto assertPos = injected.find("assert property (@(posedge clk) b == a);");
+    const auto strPos = injected.find("\"endmodule\"");
+    const auto assignPos = injected.find("assign b = a;");
+    const auto trailingPos = injected.find("module trailing_mod");
+
+    check(assertPos != std::string::npos, "CST export inserts clocked assertion");
+    check(assertPos > strPos && assertPos > assignPos,
+          "CST export skips comments and string literals containing 'endmodule'");
+    check(assertPos < trailingPos,
+          "CST export lands before top's real endmodule and before trailing_mod");
+
+    // Test writeAssertionFile preserving active CLI assumptions before assertions.
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path() /
+                      ("smart-emit-cst-test-" +
+                       std::to_string(static_cast<long>(::getpid())));
+    const auto input = base.string() + ".sv";
+    const auto output = base.string() + "-out.sv";
+    {
+        std::ofstream f(input);
+        f << source;
+    }
+    writeAssertionFile(input, output, "top", {"b == a"}, "{}",
+                       VerificationMode::KInduction, 10, "clk",
+                       {"a == 1'b1"}, "top", "clk");
+    std::string outText;
+    {
+        std::ifstream f(output);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        outText = ss.str();
+    }
+    const auto asmPos = outText.find("assume property (@(posedge clk) a == 1'b1);");
+    const auto outAssertPos = outText.find("assert property (@(posedge clk) b == a);");
+    const auto outStrPos = outText.find("\"endmodule\"");
+    const auto outTrailingPos = outText.find("module trailing_mod");
+    check(asmPos != std::string::npos && outAssertPos != std::string::npos &&
+              asmPos > outStrPos && asmPos < outAssertPos && outAssertPos < outTrailingPos,
+          "writeAssertionFile preserves CLI assumptions before assertions at exact CST endmodule");
+
+    std::error_code ec;
+    fs::remove(input, ec);
+    fs::remove(output, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -171,6 +237,7 @@ int main() {
     testInjection();
     testMultipleModules();
     testOutputGuaranteeLabels();
+    testCstExportTrickyEndmodule();
 
     if (failures != 0) {
         std::cout << failures << " emit test(s) failed\n";

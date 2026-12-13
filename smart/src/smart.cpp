@@ -119,22 +119,27 @@ int runSmartBlock(int argc, char* argv[]){
   const std::vector<std::string> designFiles =
       argc > 10 ? std::vector<std::string>(argv + 10, argv + argc) : std::vector<std::string>{};
   bool isLTL = (latency > 0);
-  verilogSrcPath = currentDir + "/runtime/verilog/"+moduleName+".sv";
-  // A prepared compilation unit can have a different name from its module.
-  if(injectModule != moduleName || !fs::is_regular_file(verilogSrcPath)){
-    auto candidates = designFiles;
-    if(candidates.empty()){
+  if(!designFiles.empty()){
+    verilogSrcPath = smart::emit::fileDeclaringModule(designFiles, injectModule);
+    if(verilogSrcPath.empty()){
+      std::cerr << "Cannot find the source declaring module " << injectModule << "\n";
+      return static_cast<int>(BlockExit::Error);
+    }
+  } else {
+    verilogSrcPath = currentDir + "/runtime/verilog/"+moduleName+".sv";
+    if(injectModule != moduleName || !fs::is_regular_file(verilogSrcPath)){
+      std::vector<std::string> candidates;
       for(const auto& entry : fs::directory_iterator(currentDir + "/runtime/verilog")){
         const auto ext = entry.path().extension();
         if(entry.is_regular_file() && (ext == ".sv" || ext == ".v"))
           candidates.push_back(entry.path().string());
       }
       std::sort(candidates.begin(), candidates.end());
-    }
-    verilogSrcPath = smart::emit::fileDeclaringModule(candidates, injectModule);
-    if(verilogSrcPath.empty()){
-      std::cerr << "Cannot find the source declaring module " << injectModule << "\n";
-      return static_cast<int>(BlockExit::Error);
+      verilogSrcPath = smart::emit::fileDeclaringModule(candidates, injectModule);
+      if(verilogSrcPath.empty()){
+        std::cerr << "Cannot find the source declaring module " << injectModule << "\n";
+        return static_cast<int>(BlockExit::Error);
+      }
     }
   }
   smt_path = currentDir + "/runtime/smt_results/"+core_id;
@@ -162,6 +167,9 @@ int runSmartBlock(int argc, char* argv[]){
   checker->setTopModule(moduleName);
   checker->setInjectModule(injectModule);
   checker->setClock(options.getString("clock"));
+  checker->setScratchDir(currentDir + "/runtime/formal");
+  checker->setAssumptions(options.getStringList("assume"), moduleName,
+                          options.getString("clock"));
   checker->setTimer(timer);
   checker->setBound(boundedDepth);
   checker->setReachabilityBound(

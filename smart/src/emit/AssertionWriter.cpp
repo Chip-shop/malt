@@ -1,18 +1,17 @@
 #include "AssertionWriter.h"
 
+#include "CstExport.h"
 #include "../Version.h"
+#include "../helper/EbmcResident.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cctype>
 #include <filesystem>
 #include <fstream>
-#include <regex>
-#include <set>
-#include <string_view>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
-
 
 namespace smart {
 namespace emit {
@@ -28,104 +27,61 @@ std::string readFile(const std::string& path) {
     return text.str();
 }
 
-// An overlapped implication of two Boolean expressions can be used as an
-// immediate assertion after replacing its single, outermost |-> operator.
-std::string immediateExpression(const std::string& assertion) {
-    const std::string_view text(assertion);
-    const auto reject = [&](std::string_view reason) {
-        throw std::runtime_error("cannot emit unclocked assertion '" + assertion +
-                                 "': " + std::string(reason));
-    };
-    const auto word = [](char c) {
-        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
-    };
-    const auto space = [](char c) {
-        return std::isspace(static_cast<unsigned char>(c));
-    };
-    static const std::set<std::string_view> temporal{
-        "accept_on", "and", "always", "disable", "eventually", "first_match",
-        "iff", "implies", "intersect", "nexttime", "not", "or", "reject_on",
-        "s_always", "s_eventually", "s_nexttime", "s_until", "s_until_with",
-        "strong", "sync_accept_on", "sync_reject_on", "throughout", "until",
-        "until_with", "weak", "within", "$changed", "$fell", "$past", "$rose",
-        "$sampled", "$stable", "$future_gclk", "$past_gclk", "$rose_gclk",
-        "$fell_gclk", "$stable_gclk", "$changed_gclk",
-    };
-    struct Token {
-        std::string_view spelling;
-        std::size_t position, depth;
-        std::size_t close = std::string_view::npos;
-    };
-    std::vector<Token> tokens;
-    std::vector<std::size_t> opens;
-    for (std::size_t at = 0; at < text.size();) {
-        const auto begin = at;
-        const auto c = text[at++];
-        if (space(c)) continue;
-        if (c == '\\') {
-            while (at < text.size() && !space(text[at])) ++at;
-        } else if (c == '"') {
-            while (at < text.size()) {
-                if (text[at++] == '"') break;
-                if (text[at - 1] == '\\' && at < text.size()) ++at;
-            }
-        } else if (word(c)) {
-            while (at < text.size() && word(text[at])) ++at;
-            if (temporal.count(text.substr(begin, at - begin)))
-                reject("temporal operators require a clock");
-        } else if (text.substr(begin, 3) == "|->") {
-            at = begin + 3;
-        } else if (c == '#' || c == '@' ||
-                   text.substr(begin, 3) == "|=>" || text.substr(begin, 2) == "->") {
-            reject("temporal operators require a clock");
-        }
-        if (c == '[') {
-            auto next = at;
-            while (next < text.size() && space(text[next])) ++next;
-            auto afterPlus = next;
-            if (afterPlus < text.size() && text[afterPlus] == '+') {
-                ++afterPlus;
-                while (afterPlus < text.size() && space(text[afterPlus])) ++afterPlus;
-            }
-            if (next < text.size() &&
-                (text[next] == '*' || text[next] == '=' || text.substr(next, 2) == "->" ||
-                 (afterPlus != next && afterPlus < text.size() && text[afterPlus] == ']')))
-                reject("sequence repetition requires a clock");
-        }
-        if (c == ')' || c == ']' || c == '}') {
-            if (opens.empty() ||
-                std::string_view("([{").find(tokens[opens.back()].spelling) !=
-                std::string_view(")]}").find(c))
-                reject("unbalanced expression delimiters");
-            tokens[opens.back()].close = tokens.size();
-            opens.pop_back();
-        }
-        tokens.push_back({text.substr(begin, at - begin), begin, opens.size()});
-        if (c == '(' || c == '[' || c == '{') opens.push_back(tokens.size() - 1);
+std::string formatAssertionsBlock(const std::vector<std::string>& assertions,
+                                  const std::string& clock,
+                                  const std::string& label) {
+    std::ostringstream injected;
+    injected << "\n";
+    for (const auto& assertion : assertions) {
+        injected << "    ";
+        if (clock.empty()) injected << "always_comb ";
+        if (!label.empty()) injected << label << ": ";
+        if (clock.empty())
+            injected << "assert (" << helper::normalizeUnclockedExpression(assertion) << ");\n";
+        else
+            injected << "assert property (@(posedge " << clock << ") " << assertion << ");\n";
     }
-    if (!opens.empty()) reject("unbalanced expression delimiters");
+    return injected.str();
+}
 
-    std::size_t begin = 0, end = tokens.size();
-    while (begin < end && tokens[begin].spelling == "(" && tokens[begin].close == end - 1) {
-        ++begin;
-        --end;
+std::string formatAssumesBlock(const std::vector<std::string>& assumes,
+                               const std::string& clock,
+                               bool withComment) {
+    std::ostringstream injected;
+    injected << "\n";
+    if (withComment) {
+        injected << "    // Active CLI assumptions under which the assertions below were verified:\n";
     }
-    std::size_t implication = end;
-    for (auto i = begin; i < end; ++i) {
-        if (tokens[i].spelling != "|->") continue;
-        if (i == begin || i + 1 == end || tokens[i].depth != tokens[begin].depth ||
-            implication != end)
-            reject("only one outermost Boolean |-> is supported without a clock");
-        implication = i;
+    for (const auto& assume : assumes) {
+        injected << "    ";
+        if (clock.empty())
+            injected << "always_comb assume (" << helper::normalizeUnclockedExpression(assume) << ");\n";
+        else
+            injected << "assume property (@(posedge " << clock << ") " << assume << ");\n";
     }
-    if (implication == end) return assertion;
+    return injected.str();
+}
 
-    const auto leftAt = tokens[begin].position;
-    const auto leftEnd = tokens[implication - 1].position + tokens[implication - 1].spelling.size();
-    const auto rightAt = tokens[implication + 1].position;
-    const auto rightEnd = tokens[end - 1].position + tokens[end - 1].spelling.size();
-    return "(!(" + std::string(text.substr(leftAt, leftEnd - leftAt)) +
-           ") || (" + std::string(text.substr(rightAt, rightEnd - rightAt)) + "))";
+std::string insertBeforeEndmoduleCST(const std::string& source,
+                                     const std::string& moduleName,
+                                     const std::string& block) {
+    const std::size_t endmodule = findModuleEndmoduleOffsetCST(source, moduleName);
+    return source.substr(0, endmodule) + block + source.substr(endmodule);
+}
+
+std::vector<std::string> assembleDesignFiles(const std::string& designFile,
+                                             const CheckOptions& options) {
+    if (designFile.empty()) return options.extraFiles;
+    if (options.designFileIndex > options.extraFiles.size())
+        throw std::runtime_error("invalid EBMC design file index");
+    auto files = options.extraFiles;
+    files.insert(files.begin() + static_cast<std::ptrdiff_t>(options.designFileIndex), designFile);
+    return files;
+}
+
+std::string freshLabelForFiles(const std::vector<std::string>& files) {
+    if (files.empty()) return "__crisp_smart_property";
+    return helper::freshPropertyLabel(std::string{}, files);
 }
 
 }  // namespace
@@ -136,12 +92,11 @@ std::string ebmcCommand(const std::string& designFile, const CheckOptions& optio
 
 std::string fileDeclaringModule(const std::vector<std::string>& files,
                                 const std::string& name) {
-    const std::regex declaration("\\bmodule\\s+" + name + "\\b");
     for (const auto& file : files) {
         std::error_code error;
         if (!fs::exists(file, error)) continue;
         const auto source = readFile(file);
-        if (std::regex_search(source, declaration)) return file;
+        if (sourceDeclaresModuleCST(source, name)) return file;
     }
     return {};
 }
@@ -150,33 +105,14 @@ std::string injectAssertions(const std::string& source, const std::string& top,
                              const std::vector<std::string>& assertions,
                              const std::string& clock, const std::string& label) {
     if (assertions.empty()) return source;
+    return insertBeforeEndmoduleCST(source, top, formatAssertionsBlock(assertions, clock, label));
+}
 
-    // Find `module <top>` and then the first `endmodule` after it. Textual on
-    // purpose: the user's file is re-emitted as written, so it has to be
-    // edited as written (plan WP2).
-    const std::regex moduleStart("\\bmodule\\s+" + top + "\\b");
-    std::smatch match;
-    if (!std::regex_search(source, match, moduleStart))
-        throw std::runtime_error("module '" + top + "' not found in the design");
-
-    const auto searchFrom = static_cast<std::size_t>(match.position(0));
-    const auto endmodule = source.find("endmodule", searchFrom);
-    if (endmodule == std::string::npos)
-        throw std::runtime_error("no endmodule for module '" + top + "'");
-
-    std::ostringstream injected;
-    injected << "\n";
-    for (const auto& assertion : assertions) {
-        injected << "    ";
-        if (clock.empty()) injected << "always_comb ";
-        if (!label.empty()) injected << label << ": ";
-        if (clock.empty())
-            injected << "assert (" << immediateExpression(assertion) << ");\n";
-        else
-            injected << "assert property (@(posedge " << clock << ") " << assertion << ");\n";
-    }
-
-    return source.substr(0, endmodule) + injected.str() + source.substr(endmodule);
+std::string injectAssumptions(const std::string& source, const std::string& top,
+                              const std::vector<std::string>& assumes,
+                              const std::string& clock) {
+    if (assumes.empty()) return source;
+    return insertBeforeEndmoduleCST(source, top, formatAssumesBlock(assumes, clock, false));
 }
 
 std::vector<CheckResult> checkAssertions(const std::string& designFile,
@@ -185,16 +121,156 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
     std::vector<CheckResult> results(assertions.size());
     if (assertions.empty()) return results;
 
-    fs::create_directories(options.scratchDir);
-    const auto source = readFile(designFile);
-    const auto label = helper::freshPropertyLabel(source, options.extraFiles);
-    const auto stem = fs::path(designFile).stem().string();
-    const auto extension = fs::path(designFile).extension().string();
+    if (!options.scratchDir.empty())
+        fs::create_directories(options.scratchDir);
 
-    std::atomic<std::size_t> next{0};
+    const std::string targetModule =
+        options.injectModule.empty() ? options.topModule : options.injectModule;
+    const std::string assumeModule =
+        options.assumeModule.empty() ? options.topModule : options.assumeModule;
+    const std::string assumeClock =
+        options.assumeClock.empty() ? options.clock : options.assumeClock;
+
     const int workers =
         std::max(1, std::min<int>(options.jobs, static_cast<int>(assertions.size())));
 
+    // Preferred path: EBMC 6.3 --resident-worker with JSON `inject` and zero RTL copying.
+    if (!options.legacyOutput && helper::supportsResidentWorker(options.ebmc)) {
+        const auto allFiles = assembleDesignFiles(designFile, options);
+        const auto label = freshLabelForFiles(allFiles);
+
+        std::atomic<std::size_t> next{0};
+        std::vector<std::thread> pool;
+        pool.reserve(workers);
+
+        for (int worker = 0; worker < workers; ++worker) {
+            pool.emplace_back([&] {
+                helper::ResidentOpenOptions openOpts;
+                openOpts.ebmc = options.ebmc;
+                openOpts.files = allFiles;
+                openOpts.topModule = options.topModule;
+                openOpts.defines = options.defines;
+                openOpts.includeDirs = options.includeDirs;
+                openOpts.scratchDir = options.scratchDir;
+                openOpts.allowConstantOobRead = helper::allowConstantOobRead();
+
+                helper::EbmcResident resident(openOpts);
+                std::string openError;
+                bool opened = resident.open(&openError);
+                if (opened && !options.assumes.empty()) {
+                    try {
+                        resident.setAssumptions(assumeModule, options.assumes, assumeClock);
+                    } catch (const std::exception& e) {
+                        opened = false;
+                        openError = e.what();
+                    }
+                }
+
+                for (;;) {
+                    const std::size_t index = next.fetch_add(1);
+                    if (index >= assertions.size()) return;
+
+                    CheckResult& result = results[index];
+                    result.assertion = assertions[index];
+
+                    const auto start = std::chrono::steady_clock::now();
+                    if (!opened) {
+                        result.status = CheckStatus::Error;
+                        result.detail = openError;
+                    } else {
+                        if (!resident.isOpen()) {
+                            std::string reopenErr;
+                            opened = resident.open(&reopenErr);
+                            if (!opened) {
+                                result.status = CheckStatus::Error;
+                                result.detail = reopenErr;
+                                result.seconds = std::chrono::duration<double>(
+                                                     std::chrono::steady_clock::now() - start)
+                                                     .count();
+                                continue;
+                            }
+                        }
+
+                        helper::ResidentCheckOptions checkOpts;
+                        checkOpts.unbounded = options.unbounded;
+                        checkOpts.bound = options.bound;
+                        checkOpts.timeoutSeconds = options.timeoutSeconds;
+
+                        const auto checked = resident.checkAssertion(
+                            targetModule, assertions[index], options.clock, label, checkOpts);
+                        result.status = checked.status;
+                        result.detail = checked.detail;
+                    }
+
+                    result.seconds = std::chrono::duration<double>(
+                                         std::chrono::steady_clock::now() - start)
+                                         .count();
+                }
+            });
+        }
+        for (auto& thread : pool) thread.join();
+        return results;
+    }
+
+    // Legacy / non-resident fallback: inject into a scratch copy via slang CST.
+    CheckOptions fallbackOpts = options;
+    std::string actualDesignFile = designFile;
+    if (actualDesignFile.empty()) {
+        actualDesignFile = fileDeclaringModule(fallbackOpts.extraFiles, targetModule);
+        if (actualDesignFile.empty()) {
+            for (std::size_t i = 0; i < assertions.size(); ++i) {
+                results[i].assertion = assertions[i];
+                results[i].status = CheckStatus::Error;
+                results[i].detail = "cannot locate module " + targetModule;
+            }
+            return results;
+        }
+        const auto it = std::find(fallbackOpts.extraFiles.begin(),
+                                  fallbackOpts.extraFiles.end(), actualDesignFile);
+        fallbackOpts.designFileIndex =
+            static_cast<std::size_t>(it - fallbackOpts.extraFiles.begin());
+        fallbackOpts.extraFiles.erase(it);
+    }
+
+    // Preserve relative includes for the copied target file when possible.
+    const auto origDir = fs::path(actualDesignFile).parent_path();
+    if (!origDir.empty()) {
+        const auto origDirAbs = fs::absolute(origDir).string();
+        if (std::find(fallbackOpts.includeDirs.begin(), fallbackOpts.includeDirs.end(),
+                      origDirAbs) == fallbackOpts.includeDirs.end()) {
+            fallbackOpts.includeDirs.insert(fallbackOpts.includeDirs.begin(), origDirAbs);
+        }
+    }
+
+    auto source = readFile(actualDesignFile);
+    if (!fallbackOpts.assumes.empty()) {
+        if (assumeModule == targetModule) {
+            source = insertBeforeEndmoduleCST(
+                source, assumeModule, formatAssumesBlock(fallbackOpts.assumes, assumeClock, false));
+        } else {
+            const auto assumeFile = fileDeclaringModule(fallbackOpts.extraFiles, assumeModule);
+            if (!assumeFile.empty()) {
+                const auto assumeCopy = (fs::path(fallbackOpts.scratchDir) /
+                    (fs::path(assumeFile).stem().string() + "_assumes" +
+                     fs::path(assumeFile).extension().string())).string();
+                std::ofstream out(assumeCopy);
+                out.exceptions(std::ios::failbit | std::ios::badbit);
+                out << insertBeforeEndmoduleCST(
+                    readFile(assumeFile), assumeModule,
+                    formatAssumesBlock(fallbackOpts.assumes, assumeClock, false));
+                out.close();
+                for (auto& f : fallbackOpts.extraFiles) {
+                    if (f == assumeFile) f = assumeCopy;
+                }
+            }
+        }
+    }
+
+    const auto label = helper::freshPropertyLabel(source, fallbackOpts.extraFiles);
+    const auto stem = fs::path(actualDesignFile).stem().string();
+    const auto extension = fs::path(actualDesignFile).extension().string();
+
+    std::atomic<std::size_t> next{0};
     std::vector<std::thread> pool;
     pool.reserve(workers);
     for (int worker = 0; worker < workers; ++worker) {
@@ -207,17 +283,16 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
                 result.assertion = assertions[index];
 
                 const auto start = std::chrono::steady_clock::now();
-                const auto candidate = options.scratchDir + "/" + stem + "_check" +
+                const auto candidate = fallbackOpts.scratchDir + "/" + stem + "_check" +
                                        std::to_string(index) + extension;
                 try {
                     std::ofstream out(candidate);
                     out.exceptions(std::ios::failbit | std::ios::badbit);
-                    out << injectAssertions(source,
-                                  options.injectModule.empty() ? options.topModule : options.injectModule,
-                                  {assertions[index]}, options.clock, label);
+                    out << injectAssertions(source, targetModule,
+                                            {assertions[index]}, fallbackOpts.clock, label);
                     out.close();
 
-                    const auto checked = helper::checkProperty(candidate, options, label);
+                    const auto checked = helper::checkProperty(candidate, fallbackOpts, label);
                     result.status = checked.status;
                     result.detail = checked.detail;
                 } catch (const std::exception& e) {
@@ -246,7 +321,10 @@ void writeAssertionFile(const std::string& designFile, const std::string& output
                         const std::vector<std::string>& assertions,
                         const std::string& configJson,
                         VerificationMode verification, int bound,
-                        const std::string& clock) {
+                        const std::string& clock,
+                        const std::vector<std::string>& assumes,
+                        const std::string& assumeModule,
+                        const std::string& assumeClock) {
     const auto source = readFile(designFile);
 
     std::ostringstream header;
@@ -270,6 +348,15 @@ void writeAssertionFile(const std::string& designFile, const std::string& output
                << "; this output is not an invariant.\n";
     if (verification == VerificationMode::Unchecked)
         header << "// Final formal checking was disabled; prove before use.\n";
+
+    const bool assumesInThisModule =
+        !assumes.empty() && (assumeModule.empty() || assumeModule == top);
+    if (!assumes.empty() && !assumesInThisModule) {
+        header << "// Active CLI assumptions on module " << assumeModule << ":\n";
+        for (const auto& assume : assumes)
+            header << "//   assume: " << assume << "\n";
+    }
+
     header << "//\n"
            << "// Settings that produced this file:\n";
     std::istringstream configLines(configJson);
@@ -277,10 +364,26 @@ void writeAssertionFile(const std::string& designFile, const std::string& output
     while (std::getline(configLines, line)) header << "//   " << line << "\n";
     header << "\n";
 
-    const auto withAssertions = injectAssertions(source, top, assertions, clock);
+    std::string body = source;
+    if (assumesInThisModule && !assertions.empty()) {
+        const std::string effectiveAssumeClock =
+            assumeClock.empty() ? clock : assumeClock;
+        const std::string combined =
+            formatAssumesBlock(assumes, effectiveAssumeClock, true) +
+            formatAssertionsBlock(assertions, clock, {});
+        body = insertBeforeEndmoduleCST(source, top, combined);
+    } else if (assumesInThisModule) {
+        const std::string effectiveAssumeClock =
+            assumeClock.empty() ? clock : assumeClock;
+        body = insertBeforeEndmoduleCST(
+            source, top, formatAssumesBlock(assumes, effectiveAssumeClock, true));
+    } else {
+        body = injectAssertions(source, top, assertions, clock);
+    }
+
     std::ofstream out(output);
     if (!out) throw std::runtime_error("cannot write " + output);
-    out << header.str() << withAssertions;
+    out << header.str() << body;
 }
 
 }  // namespace emit

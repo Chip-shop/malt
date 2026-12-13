@@ -190,10 +190,24 @@ EbmcResult checkProperty(const std::string& designFile, const EbmcOptions& optio
                          const std::string& label, const std::string& trace,
                          const std::string& preferredScope)
 {
-    const auto log = designFile + ".ebmc.log";
     static std::atomic<unsigned> traceNumber{0};
-    const auto prefix = designFile + ".trace." + std::to_string(getpid()) + "." +
-                        std::to_string(traceNumber.fetch_add(1, std::memory_order_relaxed));
+    const auto seq = std::to_string(traceNumber.fetch_add(1, std::memory_order_relaxed));
+    const auto pidStr = std::to_string(getpid());
+    std::string log;
+    std::string prefix;
+    if(!options.scratchDir.empty())
+    {
+        std::error_code ec;
+        fs::create_directories(options.scratchDir, ec);
+        const auto stem = fs::path(designFile).filename().string();
+        log = (fs::path(options.scratchDir) / (stem + "." + pidStr + "." + seq + ".ebmc.log")).string();
+        prefix = (fs::path(options.scratchDir) / (stem + ".trace." + pidStr + "." + seq)).string();
+    }
+    else
+    {
+        log = designFile + ".ebmc.log";
+        prefix = designFile + ".trace." + pidStr + "." + seq;
+    }
     const auto backend = "exec " + ebmcCommand(designFile, options) +
                          (options.legacyOutput ? "" : " --xml-ui");
     auto command = backend;

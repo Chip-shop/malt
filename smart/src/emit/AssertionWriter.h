@@ -31,7 +31,10 @@ struct CheckOptions : helper::EbmcOptions {
     std::string injectModule;
     std::string clock;
     int jobs = 1;
-    std::string scratchDir;   // where the per-assertion copies are written
+    // Active CLI assumptions (--assume) to apply during formal verification.
+    std::vector<std::string> assumes;
+    std::string assumeModule;  // empty means topModule
+    std::string assumeClock;   // empty means clock
 };
 
 using CheckStatus = helper::EbmcStatus;
@@ -66,6 +69,10 @@ std::string injectAssertions(const std::string& source, const std::string& top,
                              const std::vector<std::string>& assertions,
                              const std::string& clock, const std::string& label = {});
 
+std::string injectAssumptions(const std::string& source, const std::string& top,
+                              const std::vector<std::string>& assumes,
+                              const std::string& clock);
+
 std::vector<CheckResult> checkAssertions(const std::string& designFile,
                                          const std::vector<std::string>& assertions,
                                          const CheckOptions& options);
@@ -77,7 +84,10 @@ void writeAssertionFile(const std::string& designFile, const std::string& output
                         const std::vector<std::string>& assertions,
                         const std::string& configJson,
                         VerificationMode verification, int bound,
-                        const std::string& clock);
+                        const std::string& clock,
+                        const std::vector<std::string>& assumes = {},
+                        const std::string& assumeModule = {},
+                        const std::string& assumeClock = {});
 
 }  // namespace emit
 }  // namespace smart
