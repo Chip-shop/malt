@@ -20,6 +20,10 @@ class SyGuSGenerater
         void addConstraints(State*,bool);
         void addConstraintComments(std::string,bool);
 
+        // True iff at least one trace segment has enough positive cycles
+        // (`length > latency`) to form a positive constraint at `latency`.
+        bool hasUsablePositiveExamples(int latency) const;
+
         // Write the problem to `path`. Returns why its grammar cannot solve
         // it, or "" if it may: see solve().
         std::string printSysgusPath(std::string);

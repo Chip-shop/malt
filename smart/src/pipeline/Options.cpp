@@ -77,6 +77,8 @@ std::vector<OptionSpec> buildTable() {
          "EXPR", "extra assume, repeatable; formal side only"},
         {"assume_clock", "", 0, T::String, std::string(""), "", "NAME",
          "top-module clock for --assume (config-only; preserves top clock when mining a child)"},
+        {"sim_clock", "", 0, T::String, std::string(""), "", "NAME",
+         "top-module harness sampling clock (config-only; empty for combinational top)"},
         {"define", "define", 'D', T::StringList, std::vector<std::string>{}, "",
          "NAME[=VALUE]", "preprocessor define for the frontend, simulation and "
          "EBMC, repeatable"},

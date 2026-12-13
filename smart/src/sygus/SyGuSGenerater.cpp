@@ -167,6 +167,15 @@ void SyGuSGenerater::addConstraintComments(std::string comment,bool isTrueConstr
     }
 }
 
+bool SyGuSGenerater::hasUsablePositiveExamples(int latency) const
+{
+    if (latency < 0) return false;
+    for (const auto& seg : positiveSegments) {
+        if (seg.length > latency) return true;
+    }
+    return false;
+}
+
 std::string SyGuSGenerater::printSysgusPath(std::string path)
 {
     std::string infeasibility;

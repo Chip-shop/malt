@@ -30,6 +30,7 @@
 #include "../helper/Shell.h"
 #include "Mus.h"
 #include "SlangFrontend.h"
+#include "Module.h"
 #include "SVModule.h"
 #include "WorkDir.h"
 
@@ -334,6 +335,7 @@ ExitCode Pipeline::run(RunSummary& summary) {
         auto blockOptions = options_;
         blockOptions.set("clock", assertionClock);
         blockOptions.set("assume_clock", clock);
+        blockOptions.set("sim_clock", clock);
         blockOptions.set("include_dir", includeDirs);
         writeFile(work.effectiveConfigFile(), blockOptions.toJson());
         // Start fresh: a stale log from a previous run in the same workdir
@@ -426,10 +428,26 @@ ExitCode Pipeline::run(RunSummary& summary) {
                                                 work.simResultsDir(), harness);
         for (const auto& gap : sim.unmonitoredAssumes)
             say("note: " + gap);
+
+        int simValidCycles = 0;
+        {
+            Module checkMod(mineModule, options_.getBool("hierarchical") && mineModule == top);
+            checkMod.setClock(clock);
+            checkMod.setTopScope(top);
+            checkMod.addTracesfromDir(SIM, work.simResultsDir());
+            simValidCycles = checkMod.totalValidCycles();
+            if (simValidCycles == 0) {
+                say("warning: all simulated traces have 0 assume-valid cycles; "
+                    "synthesis blocks will skip empty-positive problems");
+            }
+        }
+
         runLog.record("\"stage\":\"simulate\",\"simulator\":\"" +
                       jsonEscape(simulatorName) + "\",\"traces\":" +
                       std::to_string(harness.traces) + ",\"cycles\":" +
                       std::to_string(harness.cycles) +
+                      ",\"valid_cycles\":" +
+                      std::to_string(simValidCycles) +
                       ",\"monitored_assumes\":" +
                       std::to_string(sim.monitoredImmediateAssumes) +
                       ",\"unmonitored_assumes\":" +

@@ -26,40 +26,88 @@ bool isStrictlyOne(VCDValue* val) {
     return false;
 }
 
-bool isScopeUnderAny(const VCDScope* scope, const std::set<const VCDScope*>& roots) {
+bool isScopeUnder(const VCDScope* scope, const VCDScope* root) {
+    if (root == nullptr) return false;
     for (const VCDScope* cur = scope; cur != nullptr && cur->type != VCD_SCOPE_ROOT;
          cur = cur->parent) {
-        if (roots.count(cur) > 0) return true;
+        if (cur == root) return true;
     }
     return false;
 }
 
-const VCDSignal* findClockSignal(
-    VCDFile* vcdFile,
-    const std::map<const VCDScope*, std::pair<std::string, std::string>>& naming,
-    const std::string& explicitClock) {
-    static const std::vector<std::string> kClockNames = {
-        "clk", "clock", "CLK", "CLOCK", "ap_clk", "clk_i", "i_clk",
-        "CK", "aclk", "HCLK", "PCLK", "s_axi_aclk", "m_axi_aclk"
-    };
+int scopeDepth(const VCDScope* scope) {
+    int depth = 0;
+    for (const VCDScope* cur = scope; cur != nullptr && cur->type != VCD_SCOPE_ROOT;
+         cur = cur->parent) {
+        ++depth;
+    }
+    return depth;
+}
 
-    auto searchScopes = [&](const std::string& targetName) -> const VCDSignal* {
-        for (VCDScope* scope : *vcdFile->get_scopes()) {
-            if (naming.find(scope) == naming.end()) continue;
-            for (VCDSignal* sig : scope->signals) {
-                if (sig != nullptr && sig->size == 1 && sig->reference == targetName) {
-                    return sig;
-                }
+bool isSimulatorWrapperScope(const VCDScope* scope) {
+    if (scope == nullptr || scope->type == VCD_SCOPE_ROOT) return false;
+    const bool atRoot = (scope->parent == nullptr || scope->parent->type == VCD_SCOPE_ROOT);
+    return atRoot && (scope->name == "TOP" || scope->name == "tb");
+}
+
+// Locate the top-level DUT scope in the VCD (e.g. `TOP.top` or `tb.top` or
+// `top`), independent of which child `--module` (`exactScope`) is being mined.
+// Both the harness sampling clock and unified M2 assume monitors are rooted at
+// this top-level DUT scope so Trace and Fuzz always agree.
+const VCDScope* findTopDutScope(
+    VCDFile* vcdFile,
+    const std::string& topScope,
+    const std::string& exactScope,
+    const std::string& hierarchyRoot,
+    const std::map<const VCDScope*, std::pair<std::string, std::string>>& naming) {
+    std::string targetTop = topScope;
+    if (targetTop.empty() && !exactScope.empty()) {
+        const auto dot = exactScope.find('.');
+        targetTop = (dot == std::string::npos) ? exactScope : exactScope.substr(0, dot);
+    }
+    if (targetTop.empty() && !hierarchyRoot.empty()) {
+        targetTop = hierarchyRoot;
+    }
+
+    if (!targetTop.empty()) {
+        const VCDScope* best = nullptr;
+        int bestDepth = 1000000;
+        for (const VCDScope* scope : *vcdFile->get_scopes()) {
+            if (scope == nullptr || scope->type == VCD_SCOPE_ROOT) continue;
+            if (scope->name != targetTop) continue;
+            const int d = scopeDepth(scope);
+            if (d < bestDepth) {
+                bestDepth = d;
+                best = scope;
             }
         }
-        return nullptr;
-    };
-
-    if (!explicitClock.empty()) {
-        if (const VCDSignal* found = searchScopes(explicitClock)) return found;
+        if (best != nullptr) return best;
     }
-    for (const auto& candidate : kClockNames) {
-        if (const VCDSignal* found = searchScopes(candidate)) return found;
+
+    // Fallback when no topScope/exactScope/hierarchyRoot was provided:
+    // pick the shallowest non-wrapper scope (e.g. `top` under `TOP` or `tb`).
+    const VCDScope* best = nullptr;
+    int bestDepth = 1000000;
+    for (const VCDScope* scope : *vcdFile->get_scopes()) {
+        if (scope == nullptr || scope->type == VCD_SCOPE_ROOT) continue;
+        if (isSimulatorWrapperScope(scope)) continue;
+        const int d = scopeDepth(scope);
+        if (d < bestDepth) {
+            bestDepth = d;
+            best = scope;
+        }
+    }
+    if (best != nullptr) return best;
+    if (!naming.empty()) return naming.begin()->first;
+    return nullptr;
+}
+
+const VCDSignal* findExactClockInScope(const VCDScope* scope, const std::string& clockName) {
+    if (scope == nullptr || clockName.empty()) return nullptr;
+    for (VCDSignal* sig : scope->signals) {
+        if (sig != nullptr && sig->size == 1 && sig->reference == clockName) {
+            return sig;
+        }
     }
     return nullptr;
 }
@@ -79,6 +127,14 @@ bool Trace::isAssumeMonitorSignal(const std::string& name) {
     return false;
 }
 
+bool Trace::isExcludedInternalSignal(const std::string& name) {
+    if (isAssumeMonitorSignal(name)) return true;
+    // Exclude Verilator internal `__V*` signals that may appear when
+    // `--trace-underscore` is enabled for M2 monitor tracing.
+    if (name.rfind("__V", 0) == 0) return true;
+    return false;
+}
+
 Trace::Trace() 
 {
     traceType = TraceType::UNKNOWN;
@@ -87,11 +143,12 @@ Trace::Trace()
 }
 
 Trace::Trace(TraceType type, std::string path, std::string root, std::string scope,
-             std::string clock)
+             std::string clock, std::string top)
     : traceType(type),
       hierarchyRoot(std::move(root)),
       exactScope(std::move(scope)),
-      clockName(std::move(clock))
+      clockName(std::move(clock)),
+      topScope(std::move(top))
 {
     if (type == TraceType::SIM) vcdPath = path;
     else if (type == TraceType::SMT) smtPath = path;
@@ -201,18 +258,20 @@ void Trace::readVCDFile(VCDFile* vcdFile){
 
     std::vector<VCDTime>* allTimestamps = vcdFile->get_timestamps();
     const auto naming = scopeNaming(vcdFile);
+    const VCDScope* topDutScope =
+        findTopDutScope(vcdFile, topScope, exactScope, hierarchyRoot, naming);
 
     // Step 1: Establish the cycle-tick sampling contract for SIM traces.
-    // Dual-edge VCDs (containing both clk=0 and clk=1 timestamps, such as
-    // Icarus or legacy harnesses) are filtered down to settled rising-edge
-    // cycle ticks (clk == 1 on a rising transition, or #0 if clk starts high).
-    // Single-edge VCDs (where clk is 1 at every dumped tick, as emitted by the
-    // Verilator harness), combinational designs (no clock), and SMT traces
-    // keep every timestamp.
+    // Rising-edge filtering is applied ONLY when an explicit top-level harness
+    // sampling clock (`clockName`) is configured, and ONLY using that exact
+    // signal on the top-level DUT scope (never guessing an internal wire named
+    // `clk` on a combinational top and never sampling an inverted child clock).
+    // Combinational tops (`clockName.empty()`), single-edge VCDs, and SMT
+    // counterexample traces keep every timestamp.
     std::vector<VCDTime> sampledTimes;
     if (allTimestamps != nullptr) {
-        if (traceType == TraceType::SIM) {
-            const VCDSignal* clkSig = findClockSignal(vcdFile, naming, clockName);
+        if (traceType == TraceType::SIM && !clockName.empty()) {
+            const VCDSignal* clkSig = findExactClockInScope(topDutScope, clockName);
             if (clkSig != nullptr) {
                 bool hasLow = false;
                 bool hasHigh = false;
@@ -236,7 +295,7 @@ void Trace::readVCDFile(VCDFile* vcdFile){
                 } else if (hasHigh) {
                     sampledTimes = *allTimestamps;
                 } else {
-                    // Clock never reached 1 in this trace -> 0 settled rising edges.
+                    // Top clock never reached 1 in this trace -> 0 settled rising edges.
                     sampledTimes.clear();
                 }
             } else {
@@ -252,16 +311,13 @@ void Trace::readVCDFile(VCDFile* vcdFile){
     assumeViolated = false;
 
     // Step 2: Apply the unified M2 valid-prefix cutoff on SIM traces.
-    // Sample __smart_assume_ok ONLY at the settled cycle ticks above, never on
-    // half-cycle clk=0 glitches. Any value other than strict 1'b1 (including
-    // 0, X, Z, or missing) truncates the trace strictly before that cycle.
-    if (traceType == TraceType::SIM && !sampledTimes.empty()) {
-        std::set<const VCDScope*> namedScopes;
-        for (const auto& kv : naming) namedScopes.insert(kv.first);
-
+    // Always collect ALL `__smart_assume_ok` monitors starting from the
+    // top-level DUT scope and its full subtree (matching Harness/Verilator),
+    // regardless of which child `--module` is being mined.
+    if (traceType == TraceType::SIM && !sampledTimes.empty() && topDutScope != nullptr) {
         std::vector<const VCDSignal*> monitorSigs;
         for (VCDScope* scope : *vcdFile->get_scopes()) {
-            if (!isScopeUnderAny(scope, namedScopes)) continue;
+            if (!isScopeUnder(scope, topDutScope)) continue;
             for (VCDSignal* sig : scope->signals) {
                 if (sig != nullptr && sig->reference == "__smart_assume_ok") {
                     monitorSigs.push_back(sig);
@@ -291,16 +347,16 @@ void Trace::readVCDFile(VCDFile* vcdFile){
 
     valueLength = static_cast<int>(sampledTimes.size());
 
-    // Step 3: Populate signals_map (excluding M2 monitor signals) over the
-    // valid-prefix cycle ticks. Even if sampledTimes is empty (cycle-0 assume
-    // violation), every design signal key is still registered with an empty
-    // vector so getAllSignals() never crashes.
+    // Step 3: Populate signals_map (excluding M2 monitor and Verilator __V*
+    // internal signals) over the valid-prefix cycle ticks. Even if sampledTimes
+    // is empty (cycle-0 assume violation), every design signal key is still
+    // registered with an empty vector so getAllSignals() never crashes.
     for(VCDScope* scope : *vcdFile -> get_scopes()){
         const auto found = naming.find(scope);
         if(found == naming.end()) continue;
         const auto& named = found->second;
         for(VCDSignal* signal : scope -> signals){
-            if (isAssumeMonitorSignal(signal->reference)) continue;
+            if (isExcludedInternalSignal(signal->reference)) continue;
 
             Signal s = createSignal(signal,named.first,named.second);
 
@@ -337,7 +393,7 @@ void Trace::readVCDFile(VCDFile* vcdFile){
             if(found == naming.end()) continue;
             const auto& named = found->second;
             for(VCDSignal* signal: scope->signals){
-                if (isAssumeMonitorSignal(signal->reference)) continue;
+                if (isExcludedInternalSignal(signal->reference)) continue;
                 Signal s = createSignal(signal,named.first,named.second);
                 VCDValue* val = vcdFile->get_signal_value_at(signal->hash,time);
                 if(val == nullptr){

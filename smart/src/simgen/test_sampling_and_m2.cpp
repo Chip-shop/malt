@@ -250,7 +250,7 @@ endmodule
     check(contains(res.text, "lbl_seq: begin if"),
           "M2 preserves statement labels on instrumented assumes");
 
-    // Collision fail-closed check
+    // Collision fail-closed check (with assume)
     const std::string colliding = R"sv(
 module bad(input logic a);
   wire __smart_assume_ok = 1'b1;
@@ -265,6 +265,81 @@ endmodule
         threw = contains(e.what(), "__smart_assume_");
     }
     check(threw, "M2 fails closed if design already defines reserved __smart_assume_* name");
+
+    // P2-4: Unconditional reserved-name collision check even with ZERO assumes
+    const std::string collidingNoAssume = R"sv(
+module bad_no_assume(input logic a, output logic y);
+  wire __smart_assume_ok = 1'b0;
+  assign y = a & __smart_assume_ok;
+endmodule
+)sv";
+    bool threwNoAssume = false;
+    try {
+        (void)smart::simgen::stripAssertionsCST(collidingNoAssume, "collide_zero.sv",
+                                                SideEffectPolicy::Error, true);
+    } catch (const std::exception& e) {
+        threwNoAssume = contains(e.what(), "__smart_assume_ok");
+    }
+    check(threwNoAssume,
+          "P2-4 M2 fails closed unconditionally on reserved __smart_assume_ok even with 0 assumes");
+
+    // P1-3: Assumes inside generate blocks (if-generate and for-generate) are
+    // stripped and reported as unmonitoredAssumes rather than allocated a
+    // module-scope flag.
+    const std::string genSrc = R"sv(
+module gen_mod(input logic [1:0] a, output logic y);
+  if (0) begin : g_off
+    always_comb assume (1'b0);
+  end
+  for (genvar i = 0; i < 2; i = i + 1) begin : g_loop
+    always_comb assume (a[i]);
+  end
+  assign y = &a;
+endmodule
+)sv";
+    const auto genRes = smart::simgen::stripAssertionsCST(genSrc, "gen.sv",
+                                                          SideEffectPolicy::Error, true);
+    check(genRes.monitoredImmediateAssumes == 0 && genRes.monitoredModules.empty() &&
+              genRes.unmonitoredAssumes.size() == 2 &&
+              !contains(genRes.text, "__smart_assume_ok"),
+          "P1-3 generates: if(0) and generate-for assumes reported as unmonitoredAssumes");
+}
+
+// ---------------------------------------------------------------------------
+// P2-4: Verilator internal __V* exclusion in Trace
+// ---------------------------------------------------------------------------
+void testVerilatorInternalSignalExclusion(const fs::path& root) {
+    const char* kVcdWithInternals = R"(
+$timescale 1ps $end
+$scope module TOP $end
+ $scope module top $end
+  $var wire 1 ! clk $end
+  $var wire 1 " a $end
+  $var wire 1 # __Vcellinp__top__a $end
+  $var wire 1 $ __Vtrigprevexpr_h1234 $end
+  $var wire 1 % __smart_assume_ok $end
+ $upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+1!
+1"
+1#
+0$
+1%
+#5
+0!
+)";
+    const auto vcdPath = root / "verilator_internals.vcd";
+    writeFile(vcdPath, kVcdWithInternals);
+    Trace tr(TraceType::SIM, vcdPath.string(), "", "", "clk", "top");
+    auto* sigs = tr.getAllSignals("top");
+    std::vector<std::string> names;
+    for (const auto& s : *sigs) names.push_back(s.name);
+    std::sort(names.begin(), names.end());
+    check(names == std::vector<std::string>({"a", "clk"}),
+          "P2-4 Trace excludes Verilator __V* internals and __smart_assume_ok");
+    delete sigs;
 }
 
 // ---------------------------------------------------------------------------
@@ -460,6 +535,224 @@ endmodule
         check(tr.getTotalCycles() == 4 && tr.getValidCycles() == 4 && !tr.hadAssumeViolation(),
               "B6 Verilator half-cycle clk=0 combinational glitch does NOT falsely truncate");
     }
+
+    // P1-1a: Child mining with inverted clock `.clk_i(~clk)` — Trace must
+    // sample top's rising edges (`sim_clock = "clk"`), NOT child's `clk_i`
+    // rising edges (which are top's falling edges!).
+    {
+        const auto dir = root / "p1_inverted_child_clk";
+        const auto srcPath = dir / "inv_clk.sv";
+        writeFile(srcPath, R"sv(
+module child_inv(input logic clk_i, input logic d, output logic q);
+  assign q = d ^ clk_i;
+endmodule
+module inv_top(input logic clk, input logic d, output logic y);
+  child_inv u0(.clk_i(~clk), .d(d), .q(y));
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "inv_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "d"}, {"output", 1, "y"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["d"].constant = 1;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "inv_top.u0", "clk", "inv_top");
+        check(tr.getTotalCycles() == 4 && tr.getValidCycles() == 4,
+              "P1-1a inverted child clock: Trace samples all 4 top rising edges");
+        auto* sigs = tr.getAllSignals("inv_top.u0");
+        auto clkIIt = std::find_if(sigs->begin(), sigs->end(),
+                                   [](const Signal& s) { return s.name == "clk_i"; });
+        check(clkIIt != sigs->end(), "P1-1a child signal clk_i present");
+        if (clkIIt != sigs->end()) {
+            auto* vals = tr.getSignalValue(*clkIIt);
+            bool allLow = (vals->size() == 4);
+            for (auto* v : *vals) {
+                if (v->toSyGusString() != "false") allLow = false;
+            }
+            check(allLow,
+                  "P1-1a inverted child clock: u0.clk_i is 0 on every sampled top rising edge");
+        }
+        delete sigs;
+    }
+
+    // P1-1b: Combinational top with unrelated internal `wire clk = 1'b0;`
+    // With sim_clock = "" (combinational top), zero samples may be lost!
+    {
+        const auto dir = root / "p1_comb_internal_clk";
+        const auto srcPath = dir / "comb_top.sv";
+        writeFile(srcPath, R"sv(
+module comb_top(input logic [2:0] a, output logic [2:0] y);
+  wire clk = 1'b0;
+  assign y = a ^ {3{clk}};
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "comb_top";
+        info.ports = {{"input", 3, "a"}, {"output", 3, "y"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.cycles = 5;
+        opts.traces = 1;
+        opts.clock = "";
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "", "comb_top");
+        check(tr.getTotalCycles() >= 1 && tr.getValidCycles() == tr.getTotalCycles() &&
+                  tr.getValidCycles() > 0,
+              "P1-1b combinational top with internal wire clk=0 loses zero samples");
+    }
+
+    // P1-3 live: Inactive conditional generate + generate-for compile & run cleanly
+    {
+        const auto dir = root / "p1_gen_live";
+        const auto srcPath = dir / "gen_live.sv";
+        writeFile(srcPath, R"sv(
+module gen_live(input logic clk, input logic [1:0] a, output logic [2:0] cnt);
+  initial cnt = 3'd0;
+  always @(posedge clk) cnt <= cnt + 3'd1;
+  if (0) begin : g_inactive
+    always_comb assume (1'b0);
+  end
+  for (genvar i = 0; i < 2; i = i + 1) begin : g_for
+    always_comb assume (a[i]);
+  end
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "gen_live";
+        info.ports = {{"input", 1, "clk"}, {"input", 2, "a"}, {"output", 3, "cnt"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["a"].constant = 0;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        check(sim.monitoredImmediateAssumes == 0 && sim.unmonitoredAssumes.size() == 2,
+              "P1-3 live: generate assumes reported in unmonitoredAssumes");
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk", "gen_live");
+        check(tr.getTotalCycles() == 4 && tr.getValidCycles() == 4 && !tr.hadAssumeViolation(),
+              "P1-3 live: inactive if(0) generate does NOT kill cycle 0; full 4-cycle trace preserved");
+    }
+
+    // P1-2 (Verilator): Top failing immediate assume + unmonitored selected child
+    // AND sibling mid-trace failing assume -> Fuzz and Trace agree on exact cutoff!
+    {
+        const auto dir = root / "p1_top_child_verilator";
+        const auto srcPath = dir / "hier_top.sv";
+        writeFile(srcPath, R"sv(
+module unmon_child(input logic clk, input logic d, output logic [2:0] q);
+  initial q = 3'd0;
+  always @(posedge clk) q <= q + {2'b0, d};
+endmodule
+module hier_top(input logic clk, input logic d, output logic [2:0] y);
+  initial assume (1'b0);
+  unmon_child u0(.clk(clk), .d(d), .q(y));
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "hier_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "d"}, {"output", 3, "y"}};
+        info.variables = {{"y", 3, true}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.policy = TracePolicy::Fuzz;
+        opts.fuzzIterations = 4;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.hierInstances = {{"unmon_child", "u0"}};
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "hier_top.u0", "clk", "hier_top");
+        check(sim.fuzz.maxValidCycles == 0 && tr.getValidCycles() == 0 && tr.hadAssumeViolation(),
+              "P1-2 Verilator: failing top assume + unmonitored selected child -> Fuzz & Trace agree on 0 valid cycles");
+    }
+
+    {
+        const auto dir = root / "p1_sibling_verilator";
+        const auto srcPath = dir / "sib_top.sv";
+        writeFile(srcPath, R"sv(
+module unmon_child(input logic clk, input logic d, output logic [2:0] q);
+  initial q = 3'd0;
+  always @(posedge clk) q <= q + 3'd1;
+endmodule
+module failing_sib(input logic clk);
+  reg [2:0] c;
+  initial c = 3'd0;
+  always @(posedge clk) begin
+    assume (c < 3'd2);
+    c <= c + 3'd1;
+  end
+endmodule
+module sib_top(input logic clk, input logic d, output logic [2:0] y);
+  unmon_child u0(.clk(clk), .d(d), .q(y));
+  failing_sib u1(.clk(clk));
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "sib_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "d"}, {"output", 3, "y"}};
+        info.variables = {{"y", 3, true}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.policy = TracePolicy::Fuzz;
+        opts.fuzzIterations = 4;
+        opts.cycles = 5;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.hierInstances = {{"unmon_child", "u0"}, {"failing_sib", "u1"}};
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "sib_top.u0", "clk", "sib_top");
+        check(sim.fuzz.maxValidCycles == 2 && tr.getValidCycles() == 2 && tr.hadAssumeViolation(),
+              "P1-2 Verilator: failing sibling assume + selected child u0 -> Fuzz & Trace agree on 2 valid cycles");
+    }
+
+    // P2-5: End-to-end cycle-0 violation through `smart` binary -> clean
+    // no-candidate handling (no crash, warning logged, zero bogus assertions).
+#ifdef SMART_BIN_PATH
+    if (fs::exists(SMART_BIN_PATH)) {
+        const auto dir = root / "p2_e2e_cycle0";
+        const auto srcPath = dir / "e2e_zero.sv";
+        const auto workDir = dir / "work";
+        const auto logPath = dir / "smart_e2e.log";
+        writeFile(srcPath, R"sv(
+module e2e_zero(input logic clk, input logic a, output logic y);
+  initial assume (1'b0);
+  always @(posedge clk) y <= a;
+endmodule
+)sv");
+        std::ostringstream cmd;
+        cmd << "\"" << SMART_BIN_PATH << "\" \"" << srcPath.string()
+            << "\" --workdir \"" << workDir.string()
+            << "\" --traces 1 --cycles 4 --jobs 1 --core-timeout 30 --keep-work > \""
+            << logPath.string() << "\" 2>&1";
+        const int rc = std::system(cmd.str().c_str());
+        const std::string out = readFile(logPath);
+        check(rc != -1 && contains(out, "0 assume-valid cycles"),
+              "P2-5 end-to-end smart logs clear 0 assume-valid cycles warning on cycle-0 violation");
+        const auto outSv = workDir / "output" / "e2e_zero.sv";
+        check(!fs::exists(outSv) || !contains(readFile(outSv), "assert property"),
+              "P2-5 end-to-end smart emits zero bogus assertions on cycle-0 violation");
+    }
+#endif
 }
 
 void testLiveIcarusM2Suite(const fs::path& root) {
@@ -568,6 +861,150 @@ endmodule
         check(tr.getTotalCycles() == 4 && tr.getValidCycles() == 4 && !tr.hadAssumeViolation(),
               "B6 Icarus half-cycle clk=0 combinational glitch does NOT falsely truncate");
     }
+
+    // P2-5: Multi-bit partial-X (`2'b1x`) and partial-Z (`2'b1z`) under Icarus
+    // must fail the strict known-and-nonzero policy!
+    {
+        const auto dir = root / "p2_icarus_2b1x";
+        const auto srcPath = dir / "partial_x.sv";
+        writeFile(srcPath, R"sv(
+module partial_x(input wire clk, input wire a, output reg [2:0] cnt);
+  reg [1:0] cond;
+  initial begin
+    cnt = 3'd0;
+    cond = 2'b10;
+  end
+  always @(posedge clk) begin
+    assume (cond);
+    cnt <= cnt + 3'd1;
+    if (cnt == 3'd1) cond <= 2'b1x;
+  end
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "partial_x";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "a"}, {"output", 3, "cnt"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Icarus;
+        opts.cycles = 5;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["a"].constant = 1;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk", "partial_x");
+        check(tr.getTotalCycles() == 5 && tr.getValidCycles() == 2 && tr.hadAssumeViolation(),
+              "P2-5 Icarus multi-bit 2'b1x fails strict known-and-nonzero policy at cycle 2");
+    }
+
+    {
+        const auto dir = root / "p2_icarus_2b1z";
+        const auto srcPath = dir / "partial_z.sv";
+        writeFile(srcPath, R"sv(
+module partial_z(input wire clk, input wire a, output reg [2:0] cnt);
+  reg [1:0] cond;
+  initial begin
+    cnt = 3'd0;
+    cond = 2'b10;
+  end
+  always @(posedge clk) begin
+    assume (cond);
+    cnt <= cnt + 3'd1;
+    if (cnt == 3'd0) cond <= 2'b1z;
+  end
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "partial_z";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "a"}, {"output", 3, "cnt"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Icarus;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["a"].constant = 1;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk", "partial_z");
+        check(tr.getTotalCycles() == 4 && tr.getValidCycles() == 1 && tr.hadAssumeViolation(),
+              "P2-5 Icarus multi-bit 2'b1z fails strict known-and-nonzero policy at cycle 1");
+    }
+
+    // P1-2 (Icarus): Top failing assume + unmonitored selected child `u0`
+    // AND sibling failing assume -> Trace rooted at top DUT truncates `u0`!
+    {
+        const auto dir = root / "p1_top_child_icarus";
+        const auto srcPath = dir / "hier_ic.sv";
+        writeFile(srcPath, R"sv(
+module unmon_child_ic(input wire clk, input wire d, output reg [2:0] q);
+  initial q = 3'd0;
+  always @(posedge clk) q <= q + {2'b0, d};
+endmodule
+module hier_ic(input wire clk, input wire d, output wire [2:0] y);
+  initial assume (1'b0);
+  unmon_child_ic u0(.clk(clk), .d(d), .q(y));
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "hier_ic";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "d"}, {"output", 3, "y"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Icarus;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["d"].constant = 1;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "hier_ic.u0", "clk", "hier_ic");
+        check(tr.getValidCycles() == 0 && tr.hadAssumeViolation(),
+              "P1-2 Icarus: failing top assume + unmonitored selected child -> Trace reports 0 valid cycles");
+    }
+
+    {
+        const auto dir = root / "p1_sibling_icarus";
+        const auto srcPath = dir / "sib_ic.sv";
+        writeFile(srcPath, R"sv(
+module unmon_child_ic2(input wire clk, input wire d, output reg [2:0] q);
+  initial q = 3'd0;
+  always @(posedge clk) q <= q + 3'd1;
+endmodule
+module failing_sib_ic(input wire clk);
+  reg [2:0] c;
+  initial c = 3'd0;
+  always @(posedge clk) begin
+    assume (c < 3'd2);
+    c <= c + 3'd1;
+  end
+endmodule
+module sib_ic(input wire clk, input wire d, output wire [2:0] y);
+  unmon_child_ic2 u0(.clk(clk), .d(d), .q(y));
+  failing_sib_ic u1(.clk(clk));
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "sib_ic";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "d"}, {"output", 3, "y"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Icarus;
+        opts.cycles = 5;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["d"].constant = 1;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "sib_ic.u0", "clk", "sib_ic");
+        check(tr.getValidCycles() == 2 && tr.hadAssumeViolation(),
+              "P1-2 Icarus: failing sibling assume + selected child u0 -> Trace reports 2 valid cycles");
+    }
 }
 
 }  // namespace
@@ -584,6 +1021,7 @@ int main(int argc, char** argv) {
     testCrossTraceBoundary(root);
     testDualEdgeVcdAndGlitchImmunity(root);
     testSimPrepM2CST();
+    testVerilatorInternalSignalExclusion(root);
 
     if (onPath("verilator")) {
         testLiveVerilatorM2Suite(root);

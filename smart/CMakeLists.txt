@@ -196,6 +196,8 @@ target_link_libraries(test_simprep PRIVATE smart_simgen)
 
 add_executable(test_sampling_and_m2 ${SMART_SRC}/simgen/test_sampling_and_m2.cpp)
 target_link_libraries(test_sampling_and_m2 PRIVATE smart_simgen smart_blocks smart_core)
+target_compile_definitions(test_sampling_and_m2 PRIVATE
+    SMART_BIN_PATH="$<TARGET_FILE:smart>")
 
 # --- pipeline (WP4): options/config, workdir, orchestration ----------------
 # Options is separate from the rest of the pipeline because smart_core needs it

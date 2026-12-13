@@ -19,6 +19,10 @@ void Module::setClock(std::string clock){
     this->clockName = std::move(clock);
 }
 
+void Module::setTopScope(std::string top){
+    this->topScope = std::move(top);
+}
+
 void Module::addTrace(TraceType traceType,std::string input_tracePath){
     for(auto tracePath:tracePaths){
         if(tracePath == input_tracePath){
@@ -32,7 +36,8 @@ void Module::addTrace(TraceType traceType,std::string input_tracePath){
     Trace* trace = new Trace(traceType,input_tracePath,
                              hierarchical ? moduleName : std::string(),
                              selectedInstance ? moduleName : std::string(),
-                             clockName);
+                             clockName,
+                             topScope);
     traces.push_back(trace);
     tracePaths.push_back(input_tracePath);
 }

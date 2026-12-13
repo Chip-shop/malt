@@ -45,10 +45,11 @@ struct SimPrepResult {
 // Strip side-effect-free assertions/assumptions/covers from SystemVerilog text
 // using slang's CST (SyntaxTree + SyntaxRewriter + SyntaxPrinter).
 // When `monitorImmediateAssumes` is true, pure non-deferred immediate `assume`
-// statements in supported procedural blocks are instrumented into a 4-state
-// `__smart_assume_ok` monitor wire (`1'b1` iff `expr` is known and non-zero),
-// while unsupported/deferred/concurrent assumes are stripped and reported in
-// `unmonitoredAssumes`.
+// statements in supported non-generate procedural blocks are instrumented into
+// a 4-state `__smart_assume_ok` monitor wire (`1'b1` iff every bit of `expr` is
+// known and non-zero; 4-state X/Z detection applies on 4-state simulators such
+// as Icarus, while Verilator is 2-state), while unsupported/deferred/generate/
+// concurrent assumes are stripped and reported in `unmonitoredAssumes`.
 // Rejects syntax errors / parse recovery cleanly (fail-closed with file:line),
 // reparses emitted SV to verify validity, and enforces `sideEffectPolicy`.
 // Throws std::runtime_error on parse error, reparse error, or rejected side effect.

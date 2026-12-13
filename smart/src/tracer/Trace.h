@@ -25,7 +25,8 @@ class   Trace{
         // behaviour: a signal belongs to the scope that declares it and
         // nothing below the mined scope is visible.
         Trace(TraceType type, std::string path, std::string hierarchyRoot = "",
-              std::string exactScope = "", std::string clockName = "");
+              std::string exactScope = "", std::string clockName = "",
+              std::string topScope = "");
 
         ~Trace();
         
@@ -49,8 +50,10 @@ class   Trace{
         bool hadAssumeViolation() const { return assumeViolated; }
 
         // Returns true for SimPrep M2 monitor signals (__smart_assume_ok and
-        // __smart_assume_site_<N>) that must never enter synthesis candidates.
+        // __smart_assume_site_<N>) or Verilator internal __V* signals that
+        // must never enter synthesis candidates.
         static bool isAssumeMonitorSignal(const std::string& name);
+        static bool isExcludedInternalSignal(const std::string& name);
 
     private:
         //variables:
@@ -65,7 +68,8 @@ class   Trace{
         // "" disables hierarchical naming; see the constructor.
         std::string hierarchyRoot;
         std::string exactScope;  // Select one fully qualified instance, excluding simulator wrappers.
-        std::string clockName;   // Optional clock signal name for dual-edge VCD cycle-tick filtering.
+        std::string clockName;   // Explicit top-level harness sampling clock (empty = combinational).
+        std::string topScope;    // Top-level DUT scope name for clock & unified monitor discovery.
 
         int valueLength = 0;
         int validCycles = 0;

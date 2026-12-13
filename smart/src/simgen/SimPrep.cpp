@@ -397,14 +397,45 @@ ModuleDeclarationSyntax& extractParsedModule(SyntaxNode& root) {
     throw std::runtime_error("simprep: failed to parse synthetic helper module");
 }
 
+class ReservedAssumeNameChecker : public SyntaxVisitor<ReservedAssumeNameChecker> {
+public:
+    explicit ReservedAssumeNameChecker(const SourceManager& sm) : sm_(sm) {}
+
+    std::string firstCollision;
+
+    void visitToken(Token tok) {
+        if (!firstCollision.empty()) return;
+        if (tok.kind == TokenKind::Identifier) {
+            const std::string_view text = tok.valueText();
+            if (text == "__smart_assume_ok" || text.rfind("__smart_assume_site_", 0) == 0) {
+                firstCollision = formatLocation(sm_, tok.location()) +
+                                 ": design defines or references reserved identifier '" +
+                                 std::string(text) + "'";
+            }
+        }
+    }
+
+private:
+    const SourceManager& sm_;
+};
+
 // Wraps single-statement combinational block bodies that contain a non-deferred
 // immediate `assume` in `begin ... end` so the main instrumentation pass can
 // cleanly insert per-site default `= 1'b1;` assignments at the top of the block.
+// Skips generate blocks because assumes inside generate blocks are reported as
+// unmonitored coverage gaps rather than instrumented.
 class CombBlockNormalizer : public SyntaxRewriter<CombBlockNormalizer> {
 public:
     explicit CombBlockNormalizer(const SourceManager& sm) : sm_(sm) {}
 
+    void handle(const GenerateRegionSyntax& node) { ++generateDepth_; visitDefault(node); --generateDepth_; }
+    void handle(const IfGenerateSyntax& node) { ++generateDepth_; visitDefault(node); --generateDepth_; }
+    void handle(const LoopGenerateSyntax& node) { ++generateDepth_; visitDefault(node); --generateDepth_; }
+    void handle(const CaseGenerateSyntax& node) { ++generateDepth_; visitDefault(node); --generateDepth_; }
+    void handle(const GenerateBlockSyntax& node) { ++generateDepth_; visitDefault(node); --generateDepth_; }
+
     void handle(const ProceduralBlockSyntax& blk) {
+        if (generateDepth_ > 0) return;
         const StatementSyntax* body = nullptr;
         const auto kind = classifyProceduralBlock(blk, &body);
         if (kind == ProcBlockKind::Comb && body != nullptr &&
@@ -430,6 +461,7 @@ public:
 
 private:
     const SourceManager& sm_;
+    int generateDepth_ = 0;
     std::deque<std::string> parsedStrings_;
 };
 
@@ -503,6 +535,12 @@ public:
             monitoredModules.push_back(finished.name);
         }
     }
+
+    void handle(const GenerateRegionSyntax& node) { ++generateDepth_; visitDefault(node); --generateDepth_; }
+    void handle(const IfGenerateSyntax& node) { ++generateDepth_; visitDefault(node); --generateDepth_; }
+    void handle(const LoopGenerateSyntax& node) { ++generateDepth_; visitDefault(node); --generateDepth_; }
+    void handle(const CaseGenerateSyntax& node) { ++generateDepth_; visitDefault(node); --generateDepth_; }
+    void handle(const GenerateBlockSyntax& node) { ++generateDepth_; visitDefault(node); --generateDepth_; }
 
     void handle(const FunctionDeclarationSyntax& fn) {
         procStack_.push_back({ProcBlockKind::None, nullptr, {}});
@@ -597,6 +635,8 @@ public:
             const std::string loc = formatLocation(sm_, stmt.getFirstToken().location());
             if (stmt.delay != nullptr) {
                 unmonitoredAssumes.push_back(loc + ": unmonitored deferred immediate assume");
+            } else if (generateDepth_ > 0) {
+                unmonitoredAssumes.push_back(loc + ": unmonitored immediate assume inside generate block");
             } else {
                 FormalOnlyFinder formalFinder;
                 stmt.expr->visit(formalFinder);
@@ -646,7 +686,7 @@ public:
         }
 
         ++strippedImmediate;
-        replace(stmt, makeStatementPlaceholder(stmt.label), /*preserveTrivia=*/true);
+        replace(stmt, makeStatementPlaceholder(stmt), /*preserveTrivia=*/true);
     }
 
     void handle(const ConcurrentAssertionStatementSyntax& stmt) {
@@ -661,7 +701,7 @@ public:
                 ": unmonitored concurrent assume property");
         }
         ++strippedConcurrent;
-        replace(stmt, makeStatementPlaceholder(stmt.label), /*preserveTrivia=*/true);
+        replace(stmt, makeStatementPlaceholder(stmt), /*preserveTrivia=*/true);
     }
 
 private:
@@ -724,10 +764,15 @@ private:
                                    makeToken(TokenKind::Colon, ":"));
     }
 
-    StatementSyntax& makeStatementPlaceholder(const NamedLabelSyntax* label) {
-        if (label) {
-            auto* labelCopy = cloneLabel(label);
-            auto beginTok = makeToken(TokenKind::BeginKeyword, "begin", {&SingleSpace, 1});
+    StatementSyntax& makeStatementPlaceholder(const StatementSyntax& stmt) {
+        const bool needsBlock =
+            stmt.label != nullptr ||
+            (stmt.parent != nullptr && ProceduralBlockSyntax::isKind(stmt.parent->kind));
+        if (needsBlock) {
+            auto* labelCopy = cloneLabel(stmt.label);
+            auto beginTok = labelCopy
+                                ? makeToken(TokenKind::BeginKeyword, "begin", {&SingleSpace, 1})
+                                : makeToken(TokenKind::BeginKeyword, "begin");
             auto endTok = makeToken(TokenKind::EndKeyword, "end", {&SingleSpace, 1});
             return factory.blockStatement(SyntaxKind::SequentialBlockStatement, labelCopy, {},
                                           beginTok, nullptr, {}, endTok, nullptr);
@@ -752,6 +797,7 @@ private:
     const SourceManager& sm_;
     SideEffectPolicy policy_;
     bool monitorImmediateAssumes_ = false;
+    int generateDepth_ = 0;
     std::vector<ModuleCtx> moduleStack_;
     std::vector<ProcCtx> procStack_;
     std::deque<std::string> parsedStrings_;
@@ -822,6 +868,15 @@ SimPrepResult stripAssertionsCST(const std::string& svText,
     ensureParsedCleanly(*tree, sm, "parse");
 
     if (monitorImmediateAssumes) {
+        // Fail closed unconditionally if the design uses reserved
+        // __smart_assume_ok / __smart_assume_site_* identifiers, even when
+        // zero instrumentable assumes are present.
+        ReservedAssumeNameChecker reservedChecker(sm);
+        tree->root().visit(reservedChecker);
+        if (!reservedChecker.firstCollision.empty()) {
+            throw std::runtime_error("simprep: " + reservedChecker.firstCollision);
+        }
+
         CombBlockNormalizer normalizer(sm);
         auto normalized = normalizer.transform(tree);
         if (normalized != tree) {
@@ -847,13 +902,6 @@ SimPrepResult stripAssertionsCST(const std::string& svText,
         os << "simprep refused to strip assertion(s) with side effects:";
         for (const auto& err : stripper.errors) os << "\n  " << err;
         throw std::runtime_error(os.str());
-    }
-
-    if (stripper.monitoredImmediateAssumes > 0 &&
-        (svText.find("__smart_assume_ok") != std::string::npos ||
-         svText.find("__smart_assume_site_") != std::string::npos)) {
-        throw std::runtime_error(
-            "simprep: design already defines reserved __smart_assume_* identifier");
     }
 
     SyntaxPrinter printer(sm);

@@ -157,7 +157,12 @@ int runSmartBlock(int argc, char* argv[]){
   const bool hierarchical =
       options.getBool("hierarchical") && mineModule == moduleName;
   module = new Module(mineModule, hierarchical);
-  module->setClock(options.getString("clock"));
+  const std::string simClock =
+      options.wasSetExplicitly("sim_clock")
+          ? options.getString("sim_clock")
+          : options.getString("clock");
+  module->setClock(simClock);
+  module->setTopScope(moduleName);
   sygus = new SyGuSGenerater();
   sygus->setSygusTimeoutMs(static_cast<int>(options.getInt("sygus_timeout_ms")));
   sygus->setUseSubprocess(options.getBool("sygus_subprocess"));
@@ -203,6 +208,18 @@ int runSmartBlock(int argc, char* argv[]){
   for(auto &constrain : constraints){
     sygus->addConstraints(constrain.constraints,constrain.isTrue);
     sygus->addConstraintComments("Getting constraints from the trace :\t"+constrain.tracePath,constrain.isTrue);
+  }
+
+  if (!sygus->hasUsablePositiveExamples(latency)) {
+    print("Warning: no usable positive trace cycles/windows available (valid_cycles=" +
+          std::to_string(module->totalValidCycles()) + ", latency=" +
+          std::to_string(latency) + "); skipping synthesis for block " + core_id + "\n");
+    if (!append_with_lock_posix("log.txt", "Block " + core_id + ": Unknown\n" +
+                                timer->printTime() + "\n")) {
+      printError("Warning: failed to append block summary to log.txt");
+    }
+    fs::remove_all(smt_path);
+    return static_cast<int>(BlockExit::Unknown);
   }
 
   //Add random negative states
