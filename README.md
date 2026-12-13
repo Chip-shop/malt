@@ -39,11 +39,13 @@ cd smartVerilog
 ```
 
 `install.sh` downloads the pinned hw-cbmc and slang sources under `.deps/`,
-builds EBMC, the Verilog frontend, and `slang` (for simulation CST
-preprocessing), fetches Verilator (the default simulator) and Icarus Verilog
-via oss-cad-suite, builds libcvc5, and then builds `build/smart`. Expect the
-better part of an hour the first time, almost all of it in CBMC and cvc5;
-afterwards, rebuilding SMART takes seconds.
+builds the external `ebmc` binary (invoked for formal verification) and `slang`
+(for SystemVerilog frontend elaboration and simulation CST preprocessing),
+fetches Verilator (the default simulator) and Icarus Verilog via oss-cad-suite,
+builds libcvc5, and then builds `build/smart`. SMART does not link against any
+CBMC or hw-cbmc C++ libraries. Expect the better part of an hour the first
+time, almost all of it in EBMC and cvc5; afterwards, rebuilding SMART takes
+seconds.
 
 Host requirements: a C++20 compiler, `make`, `flex`, `bison`, `git`, `curl`
 and CMake ≥ 3.20 (`python3 -m pip install --user cmake` is enough).
@@ -55,10 +57,11 @@ and CMake ≥ 3.20 (`python3 -m pip install --user cmake` is enough).
 
 ### Use prebuilt Crisp dependencies
 
-The default build keeps MALT's bundled EBMC frontend and cvc5 build. To use
-Crisp's prebuilt EBMC and pinned cvc5 1.4.2 package, run `make ebmc` and
-`make smart-deps` in the Crisp checkout, then configure MALT in a separate
-build directory. Set `crisp` to the absolute path of that checkout.
+The default build uses MALT's bundled external `ebmc` binary and cvc5 build. To
+use Crisp's prebuilt `ebmc` binary, `slang` build, and pinned cvc5 1.4.2
+package, run `make ebmc` and `make smart-deps` in the Crisp checkout, then
+configure MALT in a separate build directory. Set `crisp` to the absolute path
+of that checkout.
 
 ```bash
 cmake -S . -B build-crisp \

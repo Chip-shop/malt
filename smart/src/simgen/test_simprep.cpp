@@ -508,6 +508,33 @@ endmodule
         check(threw && contains(msg, "sim_preprocessed.sv") && !contains(msg, "top_diag.sv"),
               "Icarus -E diagnostics report sim_preprocessed.sv when `line markers are absent");
     }
+
+    // Case 5: Bare -D parity across Verilator and Icarus (empty expansion, not 1).
+    {
+        const auto dir = root / "bare_define";
+        const auto topPath = dir / "bare.sv";
+        writeFile(topPath, R"sv(
+module bare(output wire y);
+`ifdef BARE_FLAG
+  assign y = 1'b0 + `BARE_FLAG + 1'b0;
+`else
+  assign y = 1'b1;
+`endif
+endmodule
+)sv");
+        auto checkBare = [&](SimPrepBackend backend, const std::string& label) {
+            SimPrepOptions opts;
+            opts.backend = backend;
+            opts.defines = {"BARE_FLAG"};
+            const auto res = smart::simgen::prepareSimulationDesign(
+                {topPath.string()}, (dir / ("prep_" + label)).string(), opts);
+            check(!contains(res.text, "+ 1 +") && contains(res.text, "1'b0 +") &&
+                      !contains(res.text, "assign y = 1'b1;"),
+                  label + " -E expands bare -D BARE_FLAG to empty while satisfying `ifdef");
+        };
+        if (hasVerilator) checkBare(SimPrepBackend::Verilator, "verilator");
+        if (hasIcarus) checkBare(SimPrepBackend::Icarus, "iverilog");
+    }
 }
 
 }  // namespace

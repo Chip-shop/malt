@@ -517,11 +517,23 @@ SimPrepResult prepareSimulationDesign(const std::vector<std::string>& designFile
     const fs::path preOutPath = fs::path(scratchDir) / "sim_preprocessed.sv";
     const fs::path preErrPath = fs::path(scratchDir) / "sim_preprocess.err";
 
+    // Normalize bare `-D NAME` (without `=`) to `NAME=` so Icarus Verilog
+    // expands it to empty (matching EBMC, Verilator, and SlangFrontend) rather
+    // than Icarus's default `1`.
+    std::vector<std::string> normalizedDefines;
+    normalizedDefines.reserve(options.defines.size());
+    for (const auto& def : options.defines) {
+        if (def.find('=') == std::string::npos)
+            normalizedDefines.push_back(def + "=");
+        else
+            normalizedDefines.push_back(def);
+    }
+
     std::ostringstream cmd;
     if (options.backend == SimPrepBackend::Verilator) {
         const std::string tool = options.toolPath.empty() ? "verilator" : options.toolPath;
         cmd << helper::shellQuote(tool) << " -E -Wno-fatal --relative-includes"
-            << helper::preprocessorFlags(options.defines, options.includeDirs);
+            << helper::preprocessorFlags(normalizedDefines, options.includeDirs);
         for (const auto& file : designFiles) cmd << " " << helper::shellQuote(file);
         cmd << " > " << helper::shellQuote(preOutPath.string())
             << " 2> " << helper::shellQuote(preErrPath.string());
@@ -529,7 +541,7 @@ SimPrepResult prepareSimulationDesign(const std::vector<std::string>& designFile
         const std::string tool = options.toolPath.empty() ? "iverilog" : options.toolPath;
         cmd << helper::shellQuote(tool) << " -E -g2012 -grelative-include -o "
             << helper::shellQuote(preOutPath.string())
-            << helper::preprocessorFlags(options.defines, options.includeDirs);
+            << helper::preprocessorFlags(normalizedDefines, options.includeDirs);
         for (const auto& file : designFiles) cmd << " " << helper::shellQuote(file);
         cmd << " > /dev/null 2> " << helper::shellQuote(preErrPath.string());
     }

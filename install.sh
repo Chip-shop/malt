@@ -221,7 +221,8 @@ fi
 echo
 echo "== build smart =="
 cmake -B build -S . -DSMART_EXTERNAL_HWCBMC="$SMART_EXTERNAL_HWCBMC" \
-    -DSMART_HWCBMC_DIR="${SMART_HWCBMC_DIR:-}" -DSMART_DEPS_ROOT="$SMART_DEPS_ROOT" \
+    -DSMART_HWCBMC_DIR="${SMART_HWCBMC_DIR:-}" -DSMART_EBMC_BIN="${SMART_EBMC_BIN:-}" \
+    -DSMART_DEPS_ROOT="$SMART_DEPS_ROOT" \
     -DCVC5_ROOT="$cvc5_dir" -DSLANG_ROOT="$slang_dir" -DSLANG_BUILD_DIR="$slang_build_dir"
 cmake --build build --target smart -j"$jobs"
 

@@ -455,6 +455,44 @@ endmodule
         check(info.params.count("BARE_VAL") && info.params.at("BARE_VAL") == 2,
               "explicit -D BARE_FLAG=1 expands to 1 (BARE_VAL == 2)");
     }
+
+    // Cross-file `define and `undef across ordered inputs share a single
+    // compilation unit (matching EBMC and SimPrep).
+    {
+        const auto cuDir = scratch / "shared_cu";
+        fs::create_directories(cuDir);
+        const auto defsFile = cuDir / "defs.sv";
+        const auto undefsFile = cuDir / "undefs.sv";
+        const auto cuTopFile = cuDir / "cu_top.sv";
+        std::ofstream(defsFile) << "`define WIDE\n`define DROP_ME\n";
+        std::ofstream(undefsFile) << "`undef DROP_ME\n";
+        std::ofstream(cuTopFile) << R"sv(
+module cu_top(
+`ifdef WIDE
+  input [7:0] a,
+  output [7:0] y
+`else
+  input [3:0] a,
+  output [3:0] y
+`endif
+);
+`ifdef DROP_ME
+  localparam int DROPPED = 1;
+`else
+  localparam int DROPPED = 0;
+`endif
+  assign y = a;
+endmodule
+)sv";
+        FrontendOptions options;
+        options.autoDiscoverSiblings = false;
+        options.extraFiles = {undefsFile.string(), cuTopFile.string()};
+        const auto info = parseModuleFile(defsFile.string(), "cu_top", options);
+        check(info.ports.size() == 2 && info.ports[0].width == 8 && info.ports[1].width == 8,
+              "cross-file `define in shared CU selects 8-bit ports");
+        check(info.params.count("DROPPED") && info.params.at("DROPPED") == 0,
+              "cross-file `undef in shared CU clears macro for subsequent files");
+    }
 }
 
 void checkErrorHandling(const fs::path& scratch) {
@@ -466,6 +504,36 @@ void checkErrorHandling(const fs::path& scratch) {
             check(true, what);
         }
     };
+
+    // Ambiguous flattened .path collision: escaped `\x.y ` vs nested `x.y`.
+    {
+        const auto collideFile = scratch / "collide.sv";
+        std::ofstream(collideFile) << R"sv(
+module leaf(input a, output y);
+  assign y = a;
+endmodule
+module mid(input a, output y);
+  leaf y(.a(a), .y(y));
+endmodule
+module collide(input a, output y1, output y2);
+  leaf \x.y (.a(a), .y(y1));
+  mid x(.a(a), .y(y2));
+endmodule
+)sv";
+        bool threw = false;
+        std::string msg;
+        try {
+            FrontendOptions opts;
+            opts.autoDiscoverSiblings = false;
+            std::vector<ElaboratedInstance> instances;
+            (void)parseModuleFile(collideFile.string(), "collide", opts, &instances);
+        } catch (const std::exception& e) {
+            threw = true;
+            msg = e.what();
+        }
+        check(threw && msg.find("ambiguous elaborated instance path 'x.y'") != std::string::npos,
+              "escaped \\x.y colliding with nested x.y fails closed (" + msg + ")");
+    }
 
     expectThrow(
         [&]() {

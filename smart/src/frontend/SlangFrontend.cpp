@@ -465,14 +465,18 @@ ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
     bag.set(compOpts);
 
     Compilation compilation(bag);
-    for (const auto& file : files) {
-        auto treeOrErr = SyntaxTree::fromFile(file, sm, bag);
-        if (!treeOrErr) {
-            throw std::runtime_error("cannot read " + file + ": " +
-                                     treeOrErr.error().first.message());
-        }
-        compilation.addSyntaxTree(*treeOrErr);
+    std::vector<std::string_view> fileViews;
+    fileViews.reserve(files.size());
+    for (const auto& file : files) fileViews.emplace_back(file);
+
+    // Use SyntaxTree::fromFiles so ordered inputs share a single compilation
+    // unit and macro table, matching EBMC and SimPrep.
+    auto treeOrErr = SyntaxTree::fromFiles(fileViews, sm, bag);
+    if (!treeOrErr) {
+        throw std::runtime_error("cannot read " + std::string(treeOrErr.error().second) + ": " +
+                                 treeOrErr.error().first.message());
     }
+    compilation.addSyntaxTree(*treeOrErr);
 
     const auto& root = compilation.getRoot();
     const auto& allDiags = compilation.getAllDiagnostics();
@@ -517,8 +521,17 @@ ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
         collectInstances(compilation, topInst.body, "", "", *instances);
         std::sort(instances->begin(), instances->end(),
                   [](const ElaboratedInstance& a, const ElaboratedInstance& b) {
-                      return a.path < b.path;
+                      if (a.path != b.path) return a.path < b.path;
+                      return a.reference < b.reference;
                   });
+        for (std::size_t i = 1; i < instances->size(); ++i) {
+            if ((*instances)[i].path == (*instances)[i - 1].path) {
+                throw std::runtime_error(
+                    "ambiguous elaborated instance path '" + (*instances)[i].path +
+                    "' (references '" + (*instances)[i - 1].reference + "' and '" +
+                    (*instances)[i].reference + "')");
+            }
+        }
     }
 
     if (inputs != nullptr) *inputs = std::move(files);
