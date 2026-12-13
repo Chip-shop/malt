@@ -42,6 +42,11 @@ bool moduleNameMatches(std::string_view tokenValue, std::string_view target) {
     return false;
 }
 
+std::string macroNameOf(const std::string& define) {
+    const auto eq = define.find('=');
+    return eq == std::string::npos ? define : define.substr(0, eq);
+}
+
 Bag makeParseBag(const CstContext& ctx) {
     Bag bag;
     LexerOptions lexOpts;
@@ -53,6 +58,14 @@ Bag makeParseBag(const CstContext& ctx) {
     bag.set(parseOpts);
 
     PreprocessorOptions ppOpts;
+    bool userDefinesFormal = false;
+    for (const auto& define : ctx.defines) {
+        if (macroNameOf(define) == "FORMAL") userDefinesFormal = true;
+    }
+    // Match EBMC's implicit `-D FORMAL` (bare macro -> empty body) unless the
+    // user supplied their own FORMAL definition.
+    if (!userDefinesFormal)
+        ppOpts.predefines.push_back("FORMAL=");
     for (const auto& define : ctx.defines)
         ppOpts.predefines.push_back(normalizeDefineForSlang(define));
     bag.set(ppOpts);

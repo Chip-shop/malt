@@ -290,7 +290,7 @@ target_link_libraries(test_slang_frontend PRIVATE smart_slang_frontend)
 add_test(NAME slang_frontend COMMAND test_slang_frontend)
 
 add_executable(test_resident_ebmc ${SMART_SRC}/helper/test_resident_ebmc.cpp)
-target_link_libraries(test_resident_ebmc PRIVATE smart_ebmc smart_emit)
+target_link_libraries(test_resident_ebmc PRIVATE smart_core smart_emit)
 if(SMART_EXTERNAL_HWCBMC)
     add_test(NAME resident_ebmc
              COMMAND test_resident_ebmc ${CMAKE_CURRENT_BINARY_DIR}/resident-ebmc-test)

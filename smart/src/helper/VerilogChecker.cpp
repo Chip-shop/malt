@@ -177,11 +177,52 @@ void VerilogChecker::writeVerilogFile()
         throw std::runtime_error("cannot read " + verilogSrcPath);
     std::ostringstream text;
     text << input.rdbuf();
-    auto source = text.str();
+    const std::string source = text.str();
 
     const std::string targetMod = injectModule.empty() ? topModule : injectModule;
     const std::string effAssumeMod = assumeModule.empty() ? topModule : assumeModule;
     const std::string effAssumeClk = assumeClock.has_value() ? *assumeClock : clock;
+
+    const auto formatAssumes = [&](const std::vector<std::string>& items, const std::string& clk) {
+        std::ostringstream os;
+        os << "\n";
+        for(const auto& item : items) {
+            os << "    ";
+            if(clk.empty())
+                os << "always_comb assume (" << smart::helper::normalizeUnclockedExpression(item) << ");\n";
+            else
+                os << "assume property (@(posedge " << clk << ") " << item << ");\n";
+        }
+        return os.str();
+    };
+    const auto formatAsserts = [&](const std::vector<std::string>& items,
+                                   const std::string& clk,
+                                   const std::string& lbl) {
+        std::ostringstream os;
+        os << "\n";
+        for(const auto& item : items) {
+            os << "    ";
+            if(clk.empty()) os << "always_comb ";
+            if(!lbl.empty()) os << lbl << ": ";
+            if(clk.empty())
+                os << "assert (" << smart::helper::normalizeUnclockedExpression(item) << ");\n";
+            else
+                os << "assert property (@(posedge " << clk << ") " << item << ");\n";
+        }
+        return os.str();
+    };
+    const auto spliceTwo = [](const std::string& base,
+                              std::size_t offA, const std::string& blkA,
+                              std::size_t offB, const std::string& blkB) {
+        if(offA == offB)
+            return base.substr(0, offA) + blkA + blkB + base.substr(offA);
+        if(offA > offB) {
+            std::string tmp = base.substr(0, offA) + blkA + base.substr(offA);
+            return tmp.substr(0, offB) + blkB + tmp.substr(offB);
+        }
+        std::string tmp = base.substr(0, offB) + blkB + base.substr(offB);
+        return tmp.substr(0, offA) + blkA + tmp.substr(offA);
+    };
 
     smart::emit::CstContext cstCtx;
     cstCtx.files = allDesignFiles.empty() ? std::vector<std::string>{verilogSrcPath} : allDesignFiles;
@@ -196,6 +237,13 @@ void VerilogChecker::writeVerilogFile()
         fs::remove_all(legacyScratchSubdir, ec);
         fs::create_directories(legacyScratchSubdir);
 
+        // Resolve exact byte offsets directly on the original file(s) with full CstContext
+        // (including ordered files, sibling relative includes, and effective FORMAL define).
+        legacyTargetEndOffset =
+            smart::emit::findModuleEndmoduleOffsetInFileCST(verilogSrcPath, targetMod, cstCtx);
+        legacyInjectAssumeInTarget = false;
+        legacyAssumeEndOffset = 0;
+
         legacyIncludeDirs = includeDirs;
         const auto origDir = fs::path(verilogSrcPath).parent_path();
         if(!origDir.empty()) {
@@ -206,82 +254,83 @@ void VerilogChecker::writeVerilogFile()
             }
         }
 
-        const fs::path parityDir = fs::path(legacyScratchSubdir) / "parity_target";
-        fs::create_directories(parityDir);
-        const fs::path parityCopy = parityDir / fs::path(verilogSrcPath).filename();
+        const fs::path targetDir = fs::path(legacyScratchSubdir) / "target";
+        fs::create_directories(targetDir);
+        const fs::path exactTargetCopy = targetDir / fs::path(verilogSrcPath).filename();
         {
-            std::ofstream out(parityCopy);
+            std::ofstream out(exactTargetCopy);
             out.exceptions(std::ios::failbit | std::ios::badbit);
             out << source;
         }
         std::string parityErr;
         if(!smart::helper::verifyLegacyRelocationParity(
-                {}, verilogSrcPath, parityCopy.string(), defines, includeDirs, legacyIncludeDirs,
+                {}, verilogSrcPath, exactTargetCopy.string(), defines, includeDirs, legacyIncludeDirs,
                 designFileIndex > 0, 60, &parityErr)) {
             throw std::runtime_error(parityErr);
         }
-        fs::remove_all(parityDir, ec);
 
         legacyExtraFiles = relatedFilePaths;
-        if(!assumes.empty() && effAssumeMod != targetMod &&
-           !smart::emit::fileDeclaresModuleCST(verilogSrcPath, effAssumeMod, cstCtx)) {
-            const auto assumeFile =
-                smart::emit::fileDeclaringModule(legacyExtraFiles, effAssumeMod, cstCtx);
-            if(assumeFile.empty()) {
-                throw std::runtime_error("cannot locate module '" + effAssumeMod +
-                                         "' for CLI --assume in legacy worker");
-            }
-            const auto assumeDir = fs::path(legacyScratchSubdir) / "assume_copy";
-            fs::create_directories(assumeDir);
-            const auto assumeCopy = assumeDir / fs::path(assumeFile).filename();
-            std::ifstream ain(assumeFile);
-            if(!ain) throw std::runtime_error("cannot read " + assumeFile);
-            std::ostringstream ass;
-            ass << ain.rdbuf();
-            const std::string assumeSrc = ass.str();
-            {
-                std::ofstream aout(assumeCopy);
-                aout.exceptions(std::ios::failbit | std::ios::badbit);
-                aout << assumeSrc;
-            }
-            const auto assumeOrigDir = fs::path(assumeFile).parent_path();
-            if(!assumeOrigDir.empty()) {
-                const auto assumeOrigAbs = fs::absolute(assumeOrigDir).string();
-                if(std::find(legacyIncludeDirs.begin(), legacyIncludeDirs.end(), assumeOrigAbs) ==
-                   legacyIncludeDirs.end()) {
-                    legacyIncludeDirs.push_back(assumeOrigAbs);
+        if(!assumes.empty()) {
+            if(effAssumeMod == targetMod) {
+                legacyInjectAssumeInTarget = true;
+                legacyAssumeEndOffset = legacyTargetEndOffset;
+            } else if(smart::emit::fileDeclaresModuleCST(verilogSrcPath, effAssumeMod, cstCtx)) {
+                legacyInjectAssumeInTarget = true;
+                legacyAssumeEndOffset =
+                    smart::emit::findModuleEndmoduleOffsetInFileCST(verilogSrcPath, effAssumeMod, cstCtx);
+            } else {
+                const auto assumeFile =
+                    smart::emit::fileDeclaringModule(legacyExtraFiles, effAssumeMod, cstCtx);
+                if(assumeFile.empty()) {
+                    throw std::runtime_error("cannot locate module '" + effAssumeMod +
+                                             "' for CLI --assume in legacy worker");
                 }
-            }
-            const auto pos = std::find(allDesignFiles.begin(), allDesignFiles.end(), assumeFile);
-            const bool assumeHasEarlier =
-                pos != allDesignFiles.end() && pos != allDesignFiles.begin();
-            std::string assumeParityErr;
-            if(!smart::helper::verifyLegacyRelocationParity(
-                    {}, assumeFile, assumeCopy.string(), defines, includeDirs, legacyIncludeDirs,
-                    assumeHasEarlier, 60, &assumeParityErr)) {
-                throw std::runtime_error(assumeParityErr);
-            }
-            const std::size_t off =
-                smart::emit::findModuleEndmoduleOffsetInFileCST(assumeFile, effAssumeMod, cstCtx);
-            const std::string injectedAssume =
-                smart::emit::injectAssumptions(assumeSrc, effAssumeMod, assumes, effAssumeClk, cstCtx);
-            (void)off;
-            {
-                std::ofstream aout(assumeCopy);
-                aout.exceptions(std::ios::failbit | std::ios::badbit);
-                aout << injectedAssume;
-            }
-            for(auto& f : legacyExtraFiles) {
-                if(f == assumeFile) f = assumeCopy.string();
+                const auto assumeDir = fs::path(legacyScratchSubdir) / "assume_copy";
+                fs::create_directories(assumeDir);
+                const auto assumeCopy = assumeDir / fs::path(assumeFile).filename();
+                std::ifstream ain(assumeFile);
+                if(!ain) throw std::runtime_error("cannot read " + assumeFile);
+                std::ostringstream ass;
+                ass << ain.rdbuf();
+                const std::string assumeSrc = ass.str();
+                {
+                    std::ofstream aout(assumeCopy);
+                    aout.exceptions(std::ios::failbit | std::ios::badbit);
+                    aout << assumeSrc;
+                }
+                const auto assumeOrigDir = fs::path(assumeFile).parent_path();
+                if(!assumeOrigDir.empty()) {
+                    const auto assumeOrigAbs = fs::absolute(assumeOrigDir).string();
+                    if(std::find(legacyIncludeDirs.begin(), legacyIncludeDirs.end(), assumeOrigAbs) ==
+                       legacyIncludeDirs.end()) {
+                        legacyIncludeDirs.push_back(assumeOrigAbs);
+                    }
+                }
+                const auto pos = std::find(allDesignFiles.begin(), allDesignFiles.end(), assumeFile);
+                const bool assumeHasEarlier =
+                    pos != allDesignFiles.end() && pos != allDesignFiles.begin();
+                std::string assumeParityErr;
+                if(!smart::helper::verifyLegacyRelocationParity(
+                        {}, assumeFile, assumeCopy.string(), defines, includeDirs, legacyIncludeDirs,
+                        assumeHasEarlier, 60, &assumeParityErr)) {
+                    throw std::runtime_error(assumeParityErr);
+                }
+                const std::size_t off =
+                    smart::emit::findModuleEndmoduleOffsetInFileCST(assumeFile, effAssumeMod, cstCtx);
+                const std::string assumeBlk = formatAssumes(assumes, effAssumeClk);
+                const std::string injectedAssume =
+                    assumeSrc.substr(0, off) + assumeBlk + assumeSrc.substr(off);
+                {
+                    std::ofstream aout(assumeCopy);
+                    aout.exceptions(std::ios::failbit | std::ios::badbit);
+                    aout << injectedAssume;
+                }
+                for(auto& f : legacyExtraFiles) {
+                    if(f == assumeFile) f = assumeCopy.string();
+                }
             }
         }
         legacyParityChecked = true;
-    }
-
-    if(!assumes.empty() &&
-       (effAssumeMod == targetMod ||
-        smart::emit::fileDeclaresModuleCST(verilogSrcPath, effAssumeMod, cstCtx))) {
-        source = smart::emit::injectAssumptions(source, effAssumeMod, assumes, effAssumeClk, cstCtx);
     }
 
     if(propertyLabel.empty())
@@ -289,11 +338,18 @@ void VerilogChecker::writeVerilogFile()
 
     const fs::path targetDir = fs::path(legacyScratchSubdir) / "target";
     fs::create_directories(targetDir);
-    formalFilePath = (targetDir / fs::path(formalFilePath).filename()).string();
+    formalFilePath = (targetDir / fs::path(verilogSrcPath).filename()).string();
+
+    const std::string assertBlk = formatAsserts(properties, clock, propertyLabel);
+    const std::string emitted = legacyInjectAssumeInTarget
+        ? spliceTwo(source, legacyAssumeEndOffset, formatAssumes(assumes, effAssumeClk),
+                    legacyTargetEndOffset, assertBlk)
+        : (source.substr(0, legacyTargetEndOffset) + assertBlk +
+           source.substr(legacyTargetEndOffset));
+
     std::ofstream output(formalFilePath);
     output.exceptions(std::ios::failbit | std::ios::badbit);
-    output << smart::emit::injectAssertions(source, targetMod,
-                                           properties, clock, propertyLabel, cstCtx);
+    output << emitted;
     output.close();
 }
 

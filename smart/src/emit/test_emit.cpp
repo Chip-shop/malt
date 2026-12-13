@@ -327,7 +327,43 @@ void testCstExportIfdefAndSameFileAssumes() {
               topAssumePos > topModPos,
           "same-file child/top export injects assume into top(clk) and assert into child(clk_i)");
 
-    // 3. Macro-expanded `endmodule` must fail closed:
+    // 3. Implicit `ifdef FORMAL dual-module export (no explicit -D FORMAL passed):
+    const auto formalDual = baseDir / "formal_dual.sv";
+    {
+        std::ofstream f(formalDual);
+        f << "`ifdef FORMAL\n"
+          << "module top(input clk, input a, output b);\n"
+          << "  // FORMAL_BRANCH_MARKER\n"
+          << "  assign b = a;\n"
+          << "endmodule\n"
+          << "`else\n"
+          << "module top(input clk, input a, output b);\n"
+          << "  // NON_FORMAL_MARKER\n"
+          << "  assign b = ~a;\n"
+          << "endmodule\n"
+          << "`endif\n";
+    }
+    const auto outFormal = baseDir / "out_formal.sv";
+    CstContext ctxImplicitFormal;
+    ctxImplicitFormal.files = {formalDual.string()};
+    writeAssertionFile(formalDual.string(), outFormal.string(), "top", {"b == a"}, "{}",
+                       VerificationMode::KInduction, 10, "clk",
+                       {}, {}, std::nullopt, ctxImplicitFormal);
+    std::string formalText;
+    {
+        std::ifstream f(outFormal);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        formalText = ss.str();
+    }
+    const auto formalMarker = formalText.find("FORMAL_BRANCH_MARKER");
+    const auto nonFormalMarker = formalText.find("NON_FORMAL_MARKER");
+    const auto formalAssert = formalText.find("assert property (@(posedge clk) b == a);");
+    check(formalAssert != std::string::npos && formalAssert > formalMarker &&
+              formalAssert < nonFormalMarker,
+          "CST export implicitly defines FORMAL to match EBMC and selects `ifdef FORMAL branch");
+
+    // 4. Macro-expanded `endmodule` must fail closed:
     const std::string macroEndSrc =
         "`define END_MOD endmodule\n"
         "module macro_top(input a, output b);\n"

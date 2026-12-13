@@ -5,6 +5,9 @@
 // & timeout handling.
 
 #include "EbmcResident.h"
+#include "VerilogChecker.h"
+#include "SmtFunctionParser.h"
+#include "Timer.h"
 #include "../emit/AssertionWriter.h"
 
 #include <chrono>
@@ -545,6 +548,70 @@ void testConcurrentLogIsolation(const fs::path& root) {
     check(allMatch, "4 concurrent resident workers sharing scratchDir produce exact verdicts with isolated logs");
 }
 
+// 10. Legacy candidate basename collision (`foo.sv` includes `foo_check0.sv`) AND
+//     direct legacy `VerilogChecker` with sibling `cfg.vh` and no `-I`.
+void testLegacyBasenameCollisionAndDirectVerilogChecker(const fs::path& root) {
+    // 10a. foo.sv containing `include "foo_check0.sv" in legacy mode
+    {
+        const auto rtlDir = root / "legacy_check0" / "rtl";
+        const auto scratchDir = root / "legacy_check0" / "scratch";
+        writeText(rtlDir / "foo_check0.sv", "`define MAGIC_VAL 4'd9\n");
+        const auto fooFile = rtlDir / "foo.sv";
+        writeText(fooFile,
+                  "`include \"foo_check0.sv\"\n"
+                  "module foo_top(input clk, output [3:0] y);\n"
+                  "  assign y = `MAGIC_VAL;\n"
+                  "endmodule\n");
+
+        CheckOptions opts;
+        opts.topModule = "foo_top";
+        opts.clock = "clk";
+        opts.unbounded = true;
+        opts.scratchDir = scratchDir.string();
+        opts.legacyOutput = true;
+
+        const auto results = checkAssertions(fooFile.string(), {"y == 4'd9", "y == 4'd0"}, opts);
+        check(results.size() == 2 &&
+                  results[0].status == CheckStatus::Verified &&
+                  results[1].status == CheckStatus::Refuted,
+              "legacy mode on foo.sv with `include \"foo_check0.sv\" avoids candidate-name collision");
+    }
+
+    // 10b. Direct legacy VerilogChecker with sibling cfg.vh and NO -I
+    {
+        const auto rtlDir = root / "legacy_vc_sibling" / "rtl";
+        const auto scratchDir = root / "legacy_vc_sibling" / "scratch";
+        writeText(rtlDir / "cfg.vh", "`define VC_VAL 4'd7\n");
+        const auto topFile = rtlDir / "vc_top.sv";
+        writeText(topFile,
+                  "`include \"cfg.vh\"\n"
+                  "module vc_top(input clk, output [3:0] y);\n"
+                  "  assign y = `VC_VAL;\n"
+                  "endmodule\n");
+
+        Timer timer;
+        VerilogChecker vc(topFile.string(), BackEndSolver::EBMC);
+        vc.setTopModule("vc_top");
+        vc.setClock("clk");
+        vc.setScratchDir(scratchDir.string());
+        vc.setDesignFiles({topFile.string()});
+        vc.setTimer(&timer);
+        vc.setUnboundCheck(true);
+        vc.setLegacyEbmcOutput(true);
+        vc.setPreprocessor({}, {});
+
+        SmtFunctionParser parser;
+        std::unique_ptr<SygusFunction> fn(dynamic_cast<SygusFunction*>(
+            parser.parseSmtFunction("(define-fun inv ((y Int)) Bool (= y 7))", false)));
+        check(fn != nullptr, "parsed SygusFunction for direct legacy VerilogChecker test");
+        if (fn) {
+            const auto res = vc.checkExprSafety(fn.get(), "", "vc_top");
+            check(res.status == EbmcStatus::Verified,
+                  "direct legacy VerilogChecker resolves sibling cfg.vh via file-based CST offsets without -I");
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -572,6 +639,7 @@ int main(int argc, char** argv) {
         testDistinctClockAssumesSameAndSeparateFile(root);
         testStuckWriteAndStrictWorkerState(root);
         testConcurrentLogIsolation(root);
+        testLegacyBasenameCollisionAndDirectVerilogChecker(root);
     } catch (const std::exception& e) {
         std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
         return 1;

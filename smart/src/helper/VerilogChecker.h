@@ -112,6 +112,9 @@ class VerilogChecker {
         std::string legacyScratchSubdir;
         std::vector<std::string> legacyExtraFiles;
         std::vector<std::string> legacyIncludeDirs;
+        std::size_t legacyTargetEndOffset = 0;
+        bool legacyInjectAssumeInTarget = false;
+        std::size_t legacyAssumeEndOffset = 0;
         bool legacyParityChecked = false;
         std::unique_ptr<smart::helper::EbmcResident> resident;
         std::vector<Signal>* signals;

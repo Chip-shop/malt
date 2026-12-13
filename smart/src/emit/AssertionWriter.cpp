@@ -300,28 +300,13 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
         targetEndOffset = findModuleEndmoduleOffsetInFileCST(actualDesignFile, targetModule, cstCtx);
 
         // Append origParent AFTER user -I (never prepend) and verify preprocess parity
-        // inside a private empty scratch subdir so stale headers cannot shadow.
+        // at the exact candidate directory/filename before splicing.
         const auto origIncludeDirs = options.includeDirs;
         fallbackOpts.includeDirs =
             appendIncludeDir(origIncludeDirs, fs::path(actualDesignFile).parent_path());
 
-        const fs::path parityProbeDir = privateScratch / "parity_target";
-        fs::create_directories(parityProbeDir);
-        const fs::path parityCopy = parityProbeDir / fs::path(actualDesignFile).filename();
-        writeFileText(parityCopy.string(), source);
-
-        std::string parityErr;
         const bool hasEarlierFiles = fallbackOpts.designFileIndex > 0;
-        if (!helper::verifyLegacyRelocationParity(
-                fallbackOpts.ebmc, actualDesignFile, parityCopy.string(),
-                fallbackOpts.defines, origIncludeDirs, fallbackOpts.includeDirs,
-                hasEarlierFiles, fallbackOpts.timeoutSeconds, &parityErr)) {
-            std::error_code ignored;
-            fs::remove_all(privateScratch, ignored);
-            return makeAllError(assertions, parityErr);
-        }
-        std::error_code ignored;
-        fs::remove_all(parityProbeDir, ignored);
+        const fs::path origFilename = fs::path(actualDesignFile).filename();
 
         if (!fallbackOpts.assumes.empty()) {
             assumeBlock = formatAssumesBlock(fallbackOpts.assumes, assumeClock, false);
@@ -336,6 +321,7 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
                 const auto assumeFile =
                     fileDeclaringModule(fallbackOpts.extraFiles, assumeModule, cstCtx);
                 if (assumeFile.empty()) {
+                    std::error_code ignored;
                     fs::remove_all(privateScratch, ignored);
                     return makeAllError(
                         assertions,
@@ -360,6 +346,7 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
                         fallbackOpts.ebmc, assumeFile, assumeCopy.string(),
                         fallbackOpts.defines, origIncludeDirs, fallbackOpts.includeDirs,
                         assumeHasEarlier, fallbackOpts.timeoutSeconds, &assumeParityErr)) {
+                    std::error_code ignored;
                     fs::remove_all(privateScratch, ignored);
                     return makeAllError(assertions, assumeParityErr);
                 }
@@ -373,6 +360,23 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
                 }
             }
         }
+
+        // Verify parity at the exact candidate directory/filename layout (cand_0/<origFilename>).
+        // Each worker uses cand_<i>/<origFilename>, an empty private subdir holding only
+        // <origFilename>, so candidate filenames never collide with relative includes.
+        const fs::path firstCandDir = privateScratch / "cand_0";
+        fs::create_directories(firstCandDir);
+        const fs::path firstCandidate = firstCandDir / origFilename;
+        writeFileText(firstCandidate.string(), source);
+        std::string parityErr;
+        if (!helper::verifyLegacyRelocationParity(
+                fallbackOpts.ebmc, actualDesignFile, firstCandidate.string(),
+                fallbackOpts.defines, origIncludeDirs, fallbackOpts.includeDirs,
+                hasEarlierFiles, fallbackOpts.timeoutSeconds, &parityErr)) {
+            std::error_code ignored;
+            fs::remove_all(privateScratch, ignored);
+            return makeAllError(assertions, parityErr);
+        }
     } catch (const std::exception& e) {
         std::error_code ignored;
         fs::remove_all(privateScratch, ignored);
@@ -380,8 +384,7 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
     }
 
     const auto label = helper::freshPropertyLabel(source, fallbackOpts.extraFiles);
-    const auto stem = fs::path(actualDesignFile).stem().string();
-    const auto extension = fs::path(actualDesignFile).extension().string();
+    const fs::path origFilename = fs::path(actualDesignFile).filename();
 
     std::atomic<std::size_t> next{0};
     std::vector<std::thread> pool;
@@ -399,7 +402,7 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
                 const fs::path candDir = privateScratch / ("cand_" + std::to_string(index));
                 std::error_code dirEc;
                 fs::create_directories(candDir, dirEc);
-                const auto candidate = (candDir / (stem + "_check" + std::to_string(index) + extension)).string();
+                const auto candidate = (candDir / origFilename).string();
                 try {
                     const std::string assertBlock =
                         formatAssertionsBlock({assertions[index]}, fallbackOpts.clock, label);
