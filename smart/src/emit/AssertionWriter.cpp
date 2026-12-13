@@ -371,72 +371,59 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
     const auto label = helper::freshPropertyLabel(source, fallbackOpts.extraFiles);
     const fs::path origFilename = fs::path(actualDesignFile).filename();
 
-    std::atomic<std::size_t> next{0};
-    std::vector<std::thread> pool;
-    pool.reserve(workers);
-    for (int worker = 0; worker < workers; ++worker) {
-        pool.emplace_back([&] {
-            for (;;) {
-                const std::size_t index = next.fetch_add(1);
-                if (index >= assertions.size()) return;
+    // Serialize legacy fallback proofs on ONE single stable path so no sibling
+    // candidate directory can be created or mutated between the parity probe
+    // and the proof run. (The normal resident-worker path remains parallel.)
+    const fs::path candDir = privateScratch / "cand";
+    fs::create_directories(candDir);
+    const auto candidate = (candDir / origFilename).string();
 
-                CheckResult& result = results[index];
-                result.assertion = assertions[index];
-
-                const auto start = std::chrono::steady_clock::now();
-                // Each candidate runs in its own isolated parent directory (`iso_<i>/cand/<origFilename>`)
-                // and verifies `ebmc --preprocess` parity on that exact path before splicing.
-                const fs::path isoRoot = privateScratch / ("iso_" + std::to_string(index));
-                const fs::path candDir = isoRoot / "cand";
-                std::error_code dirEc;
-                fs::create_directories(candDir, dirEc);
-                const auto candidate = (candDir / origFilename).string();
-                try {
-                    writeFileText(candidate, source);
-                    std::string parityErr;
-                    if (!helper::verifyLegacyRelocationParity(
-                            fallbackOpts.ebmc, actualDesignFile, candidate,
-                            fallbackOpts.defines, origIncludeDirs, fallbackOpts.includeDirs,
-                            hasEarlierFiles, fallbackOpts.timeoutSeconds, &parityErr)) {
-                        result.status = CheckStatus::Error;
-                        result.detail = parityErr;
-                        result.seconds = std::chrono::duration<double>(
-                                             std::chrono::steady_clock::now() - start)
-                                             .count();
-                        std::error_code ignored;
-                        fs::remove_all(isoRoot, ignored);
-                        continue;
-                    }
-
-                    const std::string assertBlock =
-                        formatAssertionsBlock({assertions[index]}, fallbackOpts.clock, label);
-                    const std::string emitted = injectAssumeInTargetFile
-                        ? spliceBlocksAtOffsets(source, assumeEndOffset, assumeBlock,
-                                                targetEndOffset, assertBlock)
-                        : insertAtOffset(source, targetEndOffset, assertBlock);
-                    writeFileText(candidate, emitted);
-
-                    const auto checked = helper::checkProperty(candidate, fallbackOpts, label);
-                    result.status = checked.status;
-                    result.detail = checked.detail;
-                } catch (const std::exception& e) {
-                    result.status = CheckStatus::Error;
-                    result.detail = e.what();
-                }
-
-                result.seconds = std::chrono::duration<double>(
-                                     std::chrono::steady_clock::now() - start)
-                                     .count();
-
-                if (result.status == CheckStatus::Verified) {
-                    std::error_code error;
-                    fs::remove_all(isoRoot, error);
-                }
-            }
-        });
+    try {
+        writeFileText(candidate, source);
+        std::string parityErr;
+        if (!helper::verifyLegacyRelocationParity(
+                fallbackOpts.ebmc, actualDesignFile, candidate,
+                fallbackOpts.defines, origIncludeDirs, fallbackOpts.includeDirs,
+                hasEarlierFiles, fallbackOpts.timeoutSeconds, &parityErr)) {
+            std::error_code ignored;
+            fs::remove_all(privateScratch, ignored);
+            return makeAllError(assertions, parityErr);
+        }
+    } catch (const std::exception& e) {
+        std::error_code ignored;
+        fs::remove_all(privateScratch, ignored);
+        return makeAllError(assertions, e.what());
     }
-    for (auto& thread : pool) thread.join();
 
+    for (std::size_t index = 0; index < assertions.size(); ++index) {
+        CheckResult& result = results[index];
+        result.assertion = assertions[index];
+
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            const std::string assertBlock =
+                formatAssertionsBlock({assertions[index]}, fallbackOpts.clock, label);
+            const std::string emitted = injectAssumeInTargetFile
+                ? spliceBlocksAtOffsets(source, assumeEndOffset, assumeBlock,
+                                        targetEndOffset, assertBlock)
+                : insertAtOffset(source, targetEndOffset, assertBlock);
+            writeFileText(candidate, emitted);
+
+            const auto checked = helper::checkProperty(candidate, fallbackOpts, label);
+            result.status = checked.status;
+            result.detail = checked.detail;
+        } catch (const std::exception& e) {
+            result.status = CheckStatus::Error;
+            result.detail = e.what();
+        }
+
+        result.seconds = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+    }
+
+    std::error_code cleanupErr;
+    fs::remove_all(privateScratch, cleanupErr);
     return results;
 }
 

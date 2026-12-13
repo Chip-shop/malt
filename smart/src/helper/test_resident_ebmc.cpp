@@ -577,18 +577,26 @@ void testLegacyBasenameCollisionAndDirectVerilogChecker(const fs::path& root) {
               "legacy mode on foo.sv with `include \"foo_check0.sv\" avoids candidate-name collision");
     }
 
-    // 10b. Two-property `../cand_1/foo.sv` control in legacy mode (parallel jobs=2):
-    //      each candidate runs in isolated iso_<i>/cand/foo.sv with exact-path parity.
+    // 10b. Two-property `../cand_1/foo.sv` control in legacy mode with include guard:
+    //      legacy checks run sequentially on ONE verified stable path, so real
+    //      header `../cand_1/foo.sv` is always read (y==1 Verified, y==0 Refuted).
     {
         const auto rtlRoot = root / "legacy_cand1_collide";
         const auto scratchDir = rtlRoot / "scratch";
-        writeText(rtlRoot / "cand_1" / "foo.sv", "`define CAND1_VAL 4'd1\n");
+        writeText(rtlRoot / "cand_1" / "foo.sv", "`define REAL_HEADER_READ 1\n");
         const auto fooFile = rtlRoot / "cand_0" / "foo.sv";
         writeText(fooFile,
+                  "`ifndef FOO_GUARD\n"
+                  "`define FOO_GUARD\n"
                   "`include \"../cand_1/foo.sv\"\n"
                   "module cand1_top(input clk, output [3:0] y);\n"
-                  "  assign y = `CAND1_VAL;\n"
-                  "endmodule\n");
+                  "`ifdef REAL_HEADER_READ\n"
+                  "  assign y = 4'd1;\n"
+                  "`else\n"
+                  "  assign y = 4'd0;\n"
+                  "`endif\n"
+                  "endmodule\n"
+                  "`endif\n");
 
         CheckOptions opts;
         opts.topModule = "cand1_top";
@@ -601,8 +609,8 @@ void testLegacyBasenameCollisionAndDirectVerilogChecker(const fs::path& root) {
         const auto results = checkAssertions(fooFile.string(), {"y == 4'd1", "y == 4'd0"}, opts);
         check(results.size() == 2 &&
                   results[0].status == CheckStatus::Verified &&
-                  results[1].status != CheckStatus::Verified,
-              "legacy mode on ../cand_1/foo.sv isolates candidates and proves y==1 while rejecting y==0");
+                  results[1].status == CheckStatus::Refuted,
+              "legacy mode on guarded ../cand_1/foo.sv proves y==1 and strictly refutes y==0");
     }
 
     // 10c. Direct legacy VerilogChecker with sibling cfg.vh and NO -I
