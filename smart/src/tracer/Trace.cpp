@@ -127,19 +127,25 @@ bool Trace::isAssumeMonitorSignal(const std::string& name) {
     return false;
 }
 
-bool Trace::isExcludedInternalSignal(const std::string& name,
-                                     const std::set<std::string>& declaredSignals) {
-    if (isAssumeMonitorSignal(name)) return true;
-    if (!declaredSignals.empty() && declaredSignals.count(name) > 0) return false;
+bool Trace::isExcludedInternalSignal(const std::string& rawName,
+                                     const std::set<std::string>& declaredSignals,
+                                     const std::string& qualifiedName) {
+    if (isAssumeMonitorSignal(rawName)) return true;
+    if (!declaredSignals.empty()) {
+        if ((!qualifiedName.empty() && declaredSignals.count(qualifiedName) > 0) ||
+            declaredSignals.count(rawName) > 0) {
+            return false;
+        }
+    }
     // Exclude undeclared Verilator internal `__V*` signals that may appear
     // when `--trace-underscore` is enabled for M2 monitor tracing.
     // When `declaredSignals` is provided, any undeclared `__V*` is excluded;
     // otherwise only Verilator's `__V[a-z_]*` naming convention (e.g.
     // `__Vcellinp__*`, `__Vclklast__*`, `__Vtrigprevexpr_*`) is excluded so
     // real user RTL signals like `__VALUE` are preserved.
-    if (name.rfind("__V", 0) == 0 && name.size() > 3) {
+    if (rawName.rfind("__V", 0) == 0 && rawName.size() > 3) {
         if (!declaredSignals.empty()) return true;
-        const unsigned char c = static_cast<unsigned char>(name[3]);
+        const unsigned char c = static_cast<unsigned char>(rawName[3]);
         if (std::islower(c) != 0 || c == '_') return true;
     }
     return false;
@@ -358,11 +364,11 @@ void Trace::readVCDFile(VCDFile* vcdFile){
 
     valueLength = static_cast<int>(sampledTimes.size());
 
-    const auto shouldExclude = [&](const std::string& ref) {
+    const auto shouldExclude = [&](const std::string& rawRef, const std::string& qualName) {
         // Never apply Verilator's `__V*` internal-signal filter to SMT
         // counterexamples (EBMC emits only real design signals).
-        if (traceType == TraceType::SMT) return isAssumeMonitorSignal(ref);
-        return isExcludedInternalSignal(ref, declaredSignals);
+        if (traceType == TraceType::SMT) return isAssumeMonitorSignal(rawRef);
+        return isExcludedInternalSignal(rawRef, declaredSignals, qualName);
     };
 
     // Step 3: Populate signals_map (excluding M2 monitor and undeclared
@@ -375,7 +381,10 @@ void Trace::readVCDFile(VCDFile* vcdFile){
         if(found == naming.end()) continue;
         const auto& named = found->second;
         for(VCDSignal* signal : scope -> signals){
-            if (shouldExclude(signal->reference)) continue;
+            const std::string qualName =
+                named.second.empty() ? signal->reference
+                                     : named.second + "." + signal->reference;
+            if (shouldExclude(signal->reference, qualName)) continue;
 
             Signal s = createSignal(signal,named.first,named.second);
 
@@ -412,7 +421,10 @@ void Trace::readVCDFile(VCDFile* vcdFile){
             if(found == naming.end()) continue;
             const auto& named = found->second;
             for(VCDSignal* signal: scope->signals){
-                if (shouldExclude(signal->reference)) continue;
+                const std::string qualName =
+                    named.second.empty() ? signal->reference
+                                         : named.second + "." + signal->reference;
+                if (shouldExclude(signal->reference, qualName)) continue;
                 Signal s = createSignal(signal,named.first,named.second);
                 VCDValue* val = vcdFile->get_signal_value_at(signal->hash,time);
                 if(val == nullptr){

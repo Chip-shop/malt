@@ -57,8 +57,9 @@ class   Trace{
         // RTL signals (e.g. __VALUE) are preserved.
         static bool isAssumeMonitorSignal(const std::string& name);
         static bool isExcludedInternalSignal(
-            const std::string& name,
-            const std::set<std::string>& declaredSignals = {});
+            const std::string& rawName,
+            const std::set<std::string>& declaredSignals = {},
+            const std::string& qualifiedName = "");
 
     private:
         //variables:

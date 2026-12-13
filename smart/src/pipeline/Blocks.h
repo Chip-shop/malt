@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -46,7 +47,8 @@ struct CandidateSet {
 
 CandidateSet candidateVariables(const std::string& top,
                                 const std::string& simResultsDir,
-                                bool hierarchical = false);
+                                bool hierarchical = false,
+                                const std::set<std::string>& declaredSignals = {});
 
 // Write one file per block into `variablesDir`, named `<prefix><i>.txt`.
 // Each holds `k` variables, one per line.

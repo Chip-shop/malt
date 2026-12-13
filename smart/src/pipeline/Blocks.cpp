@@ -36,8 +36,10 @@ int subsetCount(std::size_t variableCount, double blockSize) {
 
 CandidateSet candidateVariables(const std::string& top,
                                 const std::string& simResultsDir,
-                                bool hierarchical) {
+                                bool hierarchical,
+                                const std::set<std::string>& declaredSignals) {
     Module module(top, hierarchical);
+    if (!declaredSignals.empty()) module.setDeclaredSignals(declaredSignals);
     module.addTracesfromDir(SIM, simResultsDir);
 
     std::vector<Signal>* signals = module.getAllSignals();

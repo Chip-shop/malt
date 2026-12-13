@@ -195,7 +195,8 @@ add_executable(test_simprep ${SMART_SRC}/simgen/test_simprep.cpp)
 target_link_libraries(test_simprep PRIVATE smart_simgen)
 
 add_executable(test_sampling_and_m2 ${SMART_SRC}/simgen/test_sampling_and_m2.cpp)
-target_link_libraries(test_sampling_and_m2 PRIVATE smart_simgen smart_blocks smart_core)
+target_link_libraries(test_sampling_and_m2 PRIVATE
+    smart_simgen smart_blocks smart_core smart_slang_frontend)
 target_compile_definitions(test_sampling_and_m2 PRIVATE
     SMART_BIN_PATH="$<TARGET_FILE:smart>")
 

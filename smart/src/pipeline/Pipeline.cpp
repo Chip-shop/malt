@@ -252,8 +252,7 @@ ExitCode Pipeline::run(RunSummary& summary) {
         frontendOptions.extraFiles.push_back(inputs[i]);
     try {
         info = frontend::parseModuleFile(mainFile, options_.getString("top"), frontendOptions,
-                                         useVerilator || !requestedModule.empty() ? &instances : nullptr,
-                                         &designFiles);
+                                         &instances, &designFiles);
     } catch (const std::exception& e) {
         std::cerr << "smart: " << e.what() << "\n";
         return ExitCode::UserError;
@@ -487,11 +486,30 @@ ExitCode Pipeline::run(RunSummary& summary) {
     // what a documented mode means.
     const bool hierarchical =
         options_.getBool("hierarchical") && mineModule == top;
+    std::set<std::string> declaredSignals;
+    if (mineModule == top) {
+        for (const auto& port : info.ports) declaredSignals.insert(port.name);
+        for (const auto& var : info.variables) declaredSignals.insert(var.name);
+        if (hierarchical) {
+            for (const auto& inst : instances) {
+                for (const auto& sig : inst.signals) {
+                    declaredSignals.insert(inst.path + "." + sig);
+                }
+            }
+        }
+    } else {
+        for (const auto& inst : instances) {
+            if (mineModule == top + "." + inst.path || mineModule == inst.path) {
+                for (const auto& sig : inst.signals) declaredSignals.insert(sig);
+                break;
+            }
+        }
+    }
     std::vector<std::string> variables;
     std::size_t hierarchicalVariables = 0;
     try {
         auto found =
-            candidateVariables(mineModule, work.simResultsDir(), hierarchical);
+            candidateVariables(mineModule, work.simResultsDir(), hierarchical, declaredSignals);
         variables = std::move(found.names);
         hierarchicalVariables = found.fromSubScopes;
     } catch (const std::exception& e) {
