@@ -1,0 +1,63 @@
+#ifndef SMART_SIMGEN_SIMPREP_H
+#define SMART_SIMGEN_SIMPREP_H
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace smart {
+namespace simgen {
+
+enum class SimPrepBackend { Verilator, Icarus };
+
+// Policy when an assertion/assumption/cover has a non-empty action block
+// (pass or else statement) or calls a potentially side-effecting function /
+// mutates state inside its expression.
+enum class SideEffectPolicy {
+    Error,        // Fail closed with file:line diagnostic (default).
+    WarnAndStrip  // Record diagnostic warning and still strip.
+};
+
+struct SimPrepOptions {
+    SimPrepBackend backend = SimPrepBackend::Verilator;
+    std::string toolPath;  // "verilator" or "iverilog"
+    std::vector<std::string> defines;
+    std::vector<std::string> includeDirs;
+    SideEffectPolicy sideEffectPolicy = SideEffectPolicy::Error;
+};
+
+struct SimPrepResult {
+    std::string text;                    // Flat, assertion-stripped SV text
+    std::size_t strippedImmediate = 0;   // Immediate assert/assume/cover stripped
+    std::size_t strippedConcurrent = 0;  // Concurrent assert/assume/cover/restrict stripped
+    std::vector<std::string> warnings;   // Non-fatal diagnostics (if any)
+    std::string preprocessCommand;       // Native -E command run (empty for CST-only)
+};
+
+// Strip side-effect-free assertions/assumptions/covers from SystemVerilog text
+// using slang's CST (SyntaxTree + SyntaxRewriter + SyntaxPrinter).
+// Rejects syntax errors / parse recovery cleanly (fail-closed with file:line),
+// reparses emitted SV to verify validity, and enforces `sideEffectPolicy`.
+// Throws std::runtime_error on parse error, reparse error, or rejected side effect.
+SimPrepResult stripAssertionsCST(const std::string& svText,
+                                 const std::string& virtualName = "sim_input.sv",
+                                 SideEffectPolicy sideEffectPolicy = SideEffectPolicy::Error);
+
+// Full M1a simulation preparation:
+// 1. Preprocess with the target simulator's native `-E` and relative-include
+//    flags (`verilator -E -Wno-fatal --relative-includes` or
+//    `iverilog -E -g2012 -grelative-include`), preserving tool-specific defines
+//    (`VERILATOR` / `__ICARUS__`), user `-D`/`-I`, source order, and
+//    compilation-unit boundaries.
+// 2. Parse with slang CST, reject parse errors/recovery, strip side-effect-free
+//    assertions/assumptions/covers, reparse to verify, and return flat SV text.
+// `scratchDir` holds temporary preprocessor outputs (never /tmp).
+// Throws std::runtime_error on preprocessor failure, parse error, or side-effect error.
+SimPrepResult prepareSimulationDesign(const std::vector<std::string>& designFiles,
+                                      const std::string& scratchDir,
+                                      const SimPrepOptions& options);
+
+}  // namespace simgen
+}  // namespace smart
+
+#endif  // SMART_SIMGEN_SIMPREP_H

@@ -38,14 +38,15 @@ cd smartVerilog
 ./install.sh
 ```
 
-`install.sh` downloads the pinned hw-cbmc source under `.deps/`, builds EBMC
-and the Verilog frontend SMART links against, fetches Verilator (the default
-simulator) and Icarus Verilog via oss-cad-suite, builds libcvc5, and then builds
-`build/smart`. Expect the better part of an hour the first time, almost all of
-it in CBMC and cvc5; afterwards, rebuilding SMART takes seconds.
+`install.sh` downloads the pinned hw-cbmc and slang sources under `.deps/`,
+builds EBMC, the Verilog frontend, and `slang` (for simulation CST
+preprocessing), fetches Verilator (the default simulator) and Icarus Verilog
+via oss-cad-suite, builds libcvc5, and then builds `build/smart`. Expect the
+better part of an hour the first time, almost all of it in CBMC and cvc5;
+afterwards, rebuilding SMART takes seconds.
 
-Host requirements: a C++17 compiler, `make`, `flex`, `bison`, `git`, `curl`
-and CMake ≥ 3.16 (`python3 -m pip install --user cmake` is enough).
+Host requirements: a C++20 compiler, `make`, `flex`, `bison`, `git`, `curl`
+and CMake ≥ 3.20 (`python3 -m pip install --user cmake` is enough).
 
 ```bash
 ./install.sh --check       # report what is missing without building

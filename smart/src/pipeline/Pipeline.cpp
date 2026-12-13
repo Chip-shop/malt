@@ -425,11 +425,10 @@ ExitCode Pipeline::run(RunSummary& summary) {
         " traces x " + std::to_string(harness.cycles) + " cycles with " +
         simulatorName + ", " + policyName + " stimulus");
     try {
-        // Simulate the design as it sits in the workdir, so the traces match
-        // the sources the blocks reason about.
-        // The workdir root, not sim_src: runSimulations makes its own
-        // sim_src/ underneath for the assume-stripped copies.
-        const auto sim = simgen::runSimulations(info, workdirDesign, work.root(),
+        // Pass the original design file paths to simulation preparation so
+        // native `-E` resolves relative includes beside each source file.
+        // The formal EBMC path still reads workdirDesign (untouched for M1b).
+        const auto sim = simgen::runSimulations(info, designFiles, work.root(),
                                                 work.simResultsDir(), harness);
         runLog.record("\"stage\":\"simulate\",\"simulator\":\"" +
                       jsonEscape(simulatorName) + "\",\"traces\":" +

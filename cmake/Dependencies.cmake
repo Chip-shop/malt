@@ -103,3 +103,74 @@ if(NOT SMART_EXTERNAL_HWCBMC)
 endif()
 
 # The checker stage invokes this binary through the runtime dependency path.
+
+# slang: SystemVerilog CST parser/rewriter for simulation preprocessing (M1a).
+# Isolated behind smart_simprep's C++17 header boundary so the rest of SMART
+# stays C++17 while slang itself compiles/links as C++20.
+set(SLANG_ROOT "$ENV{SLANG_ROOT}" CACHE PATH "Path to slang source tree (with build/ subdirectory)")
+set(SLANG_BUILD_DIR "$ENV{SLANG_BUILD_DIR}" CACHE PATH "Path to slang CMake build directory (defaults to SLANG_ROOT/build)")
+
+if(NOT SLANG_ROOT)
+    foreach(_slang_candidate
+        "${SMART_DEPS_ROOT}/slang"
+        "${HWCBMC_DIR}/../slang")
+        if(EXISTS "${_slang_candidate}/include/slang/syntax/SyntaxTree.h")
+            set(SLANG_ROOT "${_slang_candidate}")
+            break()
+        endif()
+    endforeach()
+endif()
+
+if(SLANG_ROOT)
+    get_filename_component(SLANG_ROOT "${SLANG_ROOT}" ABSOLUTE)
+endif()
+if(NOT SLANG_BUILD_DIR AND SLANG_ROOT)
+    set(SLANG_BUILD_DIR "${SLANG_ROOT}/build")
+endif()
+if(SLANG_BUILD_DIR)
+    get_filename_component(SLANG_BUILD_DIR "${SLANG_BUILD_DIR}" ABSOLUTE)
+endif()
+
+find_library(SLANG_SVLANG_LIB svlang
+    HINTS "${SLANG_BUILD_DIR}/lib64" "${SLANG_BUILD_DIR}/lib"
+    NO_DEFAULT_PATH)
+find_library(SLANG_FMT_LIB fmt
+    HINTS "${SLANG_BUILD_DIR}/lib64" "${SLANG_BUILD_DIR}/lib"
+    NO_DEFAULT_PATH)
+
+set(_slang_fmt_target)
+set(_slang_fmt_include)
+if(SLANG_FMT_LIB AND EXISTS "${SLANG_BUILD_DIR}/_deps/fmt-src/include/fmt/core.h")
+    set(_slang_fmt_target "${SLANG_FMT_LIB}")
+    set(_slang_fmt_include "${SLANG_BUILD_DIR}/_deps/fmt-src/include")
+else()
+    find_package(fmt 12.1 QUIET)
+    if(TARGET fmt::fmt)
+        set(_slang_fmt_target fmt::fmt)
+    endif()
+endif()
+
+if(NOT SLANG_ROOT
+   OR NOT EXISTS "${SLANG_ROOT}/include/slang/syntax/SyntaxTree.h"
+   OR NOT EXISTS "${SLANG_BUILD_DIR}/source/slang/syntax/AllSyntax.h"
+   OR NOT SLANG_SVLANG_LIB
+   OR NOT _slang_fmt_target)
+    message(FATAL_ERROR
+        "slang static library or generated headers/fmt not found. Run ./install.sh, or pass "
+        "-DSLANG_ROOT=<slang-src> (and optionally -DSLANG_BUILD_DIR=<slang-build>) where "
+        "include/slang/syntax/SyntaxTree.h, source/slang/syntax/AllSyntax.h, libsvlang.a, "
+        "and bundled libfmt.a (or system fmt::fmt) exist.")
+endif()
+
+set(SLANG_INCLUDE_DIRS
+    "${SLANG_ROOT}/include"
+    "${SLANG_ROOT}/external"
+    "${SLANG_BUILD_DIR}/source")
+if(_slang_fmt_include)
+    list(APPEND SLANG_INCLUDE_DIRS "${_slang_fmt_include}")
+endif()
+
+add_library(slang_lib INTERFACE)
+target_include_directories(slang_lib SYSTEM INTERFACE ${SLANG_INCLUDE_DIRS})
+target_compile_definitions(slang_lib INTERFACE SLANG_BOOST_SINGLE_HEADER)
+target_link_libraries(slang_lib INTERFACE "${SLANG_SVLANG_LIB}" "${_slang_fmt_target}")

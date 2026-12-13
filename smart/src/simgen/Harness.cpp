@@ -1,6 +1,7 @@
 #include "Harness.h"
 
 #include "Fuzz.h"
+#include "SimPrep.h"
 #include "../helper/Shell.h"
 
 #include <array>
@@ -279,46 +280,32 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
 
     const auto tbPath = fs::path(workDir) / "tb.sv";
 
-    // Simulation runs on assume-STRIPPED copies: an `assume(...)` that the
-    // random stimulus violates would fire as a runtime assertion under
-    // iverilog and pollute the trace. The originals stay untouched for the
-    // formal side (plan WP3 / WP7).
+    // Prepare a flat, assertion-stripped simulation design using the target
+    // simulator's native preprocessor (`--relative-includes` / `-grelative-include`)
+    // followed by slang CST assertion stripping. The original user files stay
+    // untouched for the formal side.
     const auto simSrcDir = fs::path(workDir) / "sim_src";
     fs::create_directories(simSrcDir);
 
-    std::vector<std::string> strippedFiles, sources;
-    strippedFiles.reserve(designFiles.size());
-    for (const auto& file : designFiles) {
-        std::ifstream in(file);
-        if (!in) throw std::runtime_error("cannot read " + file);
-        std::ostringstream text;
-        text << in.rdbuf();
-        sources.push_back(text.str());
-
-        const auto stripped = simSrcDir / fs::path(file).filename();
-        std::ofstream out(stripped);
-        if (!out) throw std::runtime_error("cannot write " + stripped.string());
-        out << frontend::stripAssumes(text.str());
-        strippedFiles.push_back(stripped.string());
-    }
-
     const bool useVerilator = options.simulator == Simulator::Verilator;
 
-    // The driver module is compiled with the design: its names must be free.
-    // A macro can form a name the raw text never spells (`p``_drive`), so
-    // reserve against the text Verilator compiles too: its preprocessor
-    // output, with the build's include path. Should that fail, the build
-    // below fails the same way and reports it.
-    if (useVerilator) {
-        std::ostringstream preprocess;
-        preprocess << helper::shellQuote(options.verilator) << " -E -P -I"
-                   << helper::shellQuote(simSrcDir.string())
-                   << helper::preprocessorFlags(options.defines, options.includeDirs);
-        for (const auto& file : strippedFiles) preprocess << " " << helper::shellQuote(file);
-        int preprocessCode = 0;
-        sources.push_back(run(preprocess.str(), preprocessCode));
+    SimPrepOptions prepOpts;
+    prepOpts.backend = useVerilator ? SimPrepBackend::Verilator : SimPrepBackend::Icarus;
+    prepOpts.toolPath = useVerilator ? options.verilator : options.iverilog;
+    prepOpts.defines = options.defines;
+    prepOpts.includeDirs = options.includeDirs;
+    const auto prepared = prepareSimulationDesign(designFiles, simSrcDir.string(), prepOpts);
+
+    const auto simDesignPath = simSrcDir / "sim_design.sv";
+    {
+        std::ofstream out(simDesignPath);
+        if (!out) throw std::runtime_error("cannot write " + simDesignPath.string());
+        out << prepared.text;
     }
-    options.driverTag = driverTagFor(sources);
+
+    // The driver module is compiled with the design: reserve its names against
+    // the exact expanded RTL that Verilator will compile.
+    options.driverTag = driverTagFor({prepared.text});
 
     const auto simPath = fs::path(workDir) /
                          (useVerilator ? "obj_dir/sim_" + info.top : "sim.vvp");
@@ -365,14 +352,13 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
                 // --timing / --no-timing, Verilator 5 rejects any delay, such
                 // as the `#0` in the initial blocks Vitis HLS writes.
                 << " --no-timing"
+                // Simulation only records traces; EBMC owns assertion checking.
+                << " --no-assert"
                 << " --Mdir "
                 << helper::shellQuote((fs::path(workDir) / "obj_dir").string())
                 << " --top-module " << helper::shellQuote(info.top)
-                << " -o " << helper::shellQuote("sim_" + info.top);
-        compile << " -I" << helper::shellQuote(simSrcDir.string())
-                << helper::preprocessorFlags(options.defines, options.includeDirs);
-        for (const auto& file : strippedFiles)
-            compile << " " << helper::shellQuote(file);
+                << " -o " << helper::shellQuote("sim_" + info.top)
+                << " " << helper::shellQuote(simDesignPath.string());
         if (!driver.empty()) compile << " " << helper::shellQuote(driverPath.string());
         compile << " " << helper::shellQuote(harnessPath.string());
     } else {
@@ -380,19 +366,12 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
         if (!out) throw std::runtime_error("cannot write " + tbPath.string());
         out << renderTestbench(info, options);
 
-        // Only the original formal sources carry authored assertions.
+        // sim_design.sv is already preprocessed and assertion-stripped; no -I
+        // staging is needed.
         compile << helper::shellQuote(options.iverilog) << " -g2012 -gno-assertions -s tb -o "
-                << helper::shellQuote(simPath.string());
-        // Both the stripped copies (for `include "sibling.sv"` between them)
-        // and the original directory, for includes we did not copy.
-        compile << " -I " << helper::shellQuote(simSrcDir.string());
-        compile << " -I "
-                << helper::shellQuote(
-                       fs::path(designFiles.front()).parent_path().string())
-                << helper::preprocessorFlags(options.defines, options.includeDirs);
-        for (const auto& file : strippedFiles)
-            compile << " " << helper::shellQuote(file);
-        compile << " " << helper::shellQuote(tbPath.string());
+                << helper::shellQuote(simPath.string())
+                << " " << helper::shellQuote(simDesignPath.string())
+                << " " << helper::shellQuote(tbPath.string());
     }
 
     result.command = compile.str();
