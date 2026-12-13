@@ -40,7 +40,6 @@ struct ElaboratedInstance {
     std::string module;
     std::vector<FreeReg> freeRegs;
     std::vector<std::string> inputs;
-    std::vector<std::string> signals;  // Declared ports and variables in this instance.
 };
 
 // Normalize a `-D` define for slang's PreprocessorOptions::predefines.

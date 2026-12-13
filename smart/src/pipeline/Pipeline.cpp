@@ -252,7 +252,8 @@ ExitCode Pipeline::run(RunSummary& summary) {
         frontendOptions.extraFiles.push_back(inputs[i]);
     try {
         info = frontend::parseModuleFile(mainFile, options_.getString("top"), frontendOptions,
-                                         &instances, &designFiles);
+                                         useVerilator || !requestedModule.empty() ? &instances : nullptr,
+                                         &designFiles);
     } catch (const std::exception& e) {
         std::cerr << "smart: " << e.what() << "\n";
         return ExitCode::UserError;

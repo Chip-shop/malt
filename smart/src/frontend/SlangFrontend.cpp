@@ -186,21 +186,6 @@ public:
     }
 };
 
-std::vector<std::string> collectDeclaredSignalNames(const InstanceBodySymbol& body) {
-    std::vector<std::string> names;
-    std::set<std::string> seen;
-    for (const auto& member : body.members()) {
-        if (member.kind == SymbolKind::Port) {
-            const std::string name(member.name);
-            if (!name.empty() && seen.insert(name).second) names.push_back(name);
-        } else if (member.kind == SymbolKind::Variable || member.kind == SymbolKind::Net) {
-            const std::string name(member.name);
-            if (!name.empty() && seen.insert(name).second) names.push_back(name);
-        }
-    }
-    return names;
-}
-
 std::string joinPath(const std::string& prefix, const std::string& seg) {
     return prefix.empty() ? seg : prefix + "." + seg;
 }
@@ -241,8 +226,7 @@ void visitInstanceMember(const Compilation& comp, const Symbol& member,
             const std::string fullRef = joinPath(refPrefix, segRef);
 
             out.push_back({fullPath, fullRef, std::string(inst.getDefinition().name),
-                           collectFreeRegs(comp, inst.body), collectInputPortNames(inst.body),
-                           collectDeclaredSignalNames(inst.body)});
+                           collectFreeRegs(comp, inst.body), collectInputPortNames(inst.body)});
 
             collectInstances(comp, inst.body, fullPath, fullRef, out);
             break;

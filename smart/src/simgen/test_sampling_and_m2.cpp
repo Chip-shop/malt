@@ -9,7 +9,6 @@
 #include "Harness.h"
 #include "Module.h"
 #include "SimPrep.h"
-#include "SlangFrontend.h"
 #include "SyGuSGenerater.h"
 #include "Trace.h"
 
