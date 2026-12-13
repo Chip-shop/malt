@@ -25,7 +25,7 @@ class   Trace{
         // behaviour: a signal belongs to the scope that declares it and
         // nothing below the mined scope is visible.
         Trace(TraceType type, std::string path, std::string hierarchyRoot = "",
-              std::string exactScope = "");
+              std::string exactScope = "", std::string clockName = "");
 
         ~Trace();
         
@@ -42,6 +42,16 @@ class   Trace{
 
         bool checkStateExist(State*);
 
+        // Number of settled cycle ticks kept after assume-monitor valid-prefix
+        // truncation, and total settled cycle ticks before truncation.
+        int getValidCycles() const { return validCycles; }
+        int getTotalCycles() const { return totalCycles; }
+        bool hadAssumeViolation() const { return assumeViolated; }
+
+        // Returns true for SimPrep M2 monitor signals (__smart_assume_ok and
+        // __smart_assume_site_<N>) that must never enter synthesis candidates.
+        static bool isAssumeMonitorSignal(const std::string& name);
+
     private:
         //variables:
         static std::mutex VCDFileParserMutex;
@@ -55,8 +65,12 @@ class   Trace{
         // "" disables hierarchical naming; see the constructor.
         std::string hierarchyRoot;
         std::string exactScope;  // Select one fully qualified instance, excluding simulator wrappers.
+        std::string clockName;   // Optional clock signal name for dual-edge VCD cycle-tick filtering.
 
         int valueLength = 0;
+        int validCycles = 0;
+        int totalCycles = 0;
+        bool assumeViolated = false;
 
         //major data structure to store the signal values
         std::map<Signal, std::vector<Value*>*> signals_map;

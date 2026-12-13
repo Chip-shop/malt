@@ -1,10 +1,83 @@
 #include "Trace.h"
-#include <string>
+#include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <stdexcept>
+#include <string>
+
+namespace {
+
+bool isStrictlyOne(VCDValue* val) {
+    if (val == nullptr) return false;
+    if (val->get_type() == VCDValueType::VCD_SCALAR) {
+        return val->get_value_bit() == VCDBit::VCD_1;
+    }
+    if (val->get_type() == VCDValueType::VCD_VECTOR) {
+        const auto* vec = val->get_value_vector();
+        if (vec == nullptr || vec->empty()) return false;
+        // 1-bit vector or multi-bit: strictly equal to 1'b1 (all leading bits 0, LSB 1).
+        for (std::size_t i = 0; i + 1 < vec->size(); ++i) {
+            if ((*vec)[i] != VCDBit::VCD_0) return false;
+        }
+        return vec->back() == VCDBit::VCD_1;
+    }
+    return false;
+}
+
+bool isScopeUnderAny(const VCDScope* scope, const std::set<const VCDScope*>& roots) {
+    for (const VCDScope* cur = scope; cur != nullptr && cur->type != VCD_SCOPE_ROOT;
+         cur = cur->parent) {
+        if (roots.count(cur) > 0) return true;
+    }
+    return false;
+}
+
+const VCDSignal* findClockSignal(
+    VCDFile* vcdFile,
+    const std::map<const VCDScope*, std::pair<std::string, std::string>>& naming,
+    const std::string& explicitClock) {
+    static const std::vector<std::string> kClockNames = {
+        "clk", "clock", "CLK", "CLOCK", "ap_clk", "clk_i", "i_clk",
+        "CK", "aclk", "HCLK", "PCLK", "s_axi_aclk", "m_axi_aclk"
+    };
+
+    auto searchScopes = [&](const std::string& targetName) -> const VCDSignal* {
+        for (VCDScope* scope : *vcdFile->get_scopes()) {
+            if (naming.find(scope) == naming.end()) continue;
+            for (VCDSignal* sig : scope->signals) {
+                if (sig != nullptr && sig->size == 1 && sig->reference == targetName) {
+                    return sig;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    if (!explicitClock.empty()) {
+        if (const VCDSignal* found = searchScopes(explicitClock)) return found;
+    }
+    for (const auto& candidate : kClockNames) {
+        if (const VCDSignal* found = searchScopes(candidate)) return found;
+    }
+    return nullptr;
+}
+
+}  // namespace
 
 std::mutex Trace::VCDFileParserMutex;
+
+bool Trace::isAssumeMonitorSignal(const std::string& name) {
+    if (name == "__smart_assume_ok") return true;
+    static const std::string kPrefix = "__smart_assume_site_";
+    if (name.rfind(kPrefix, 0) == 0 && name.size() > kPrefix.size()) {
+        return std::all_of(name.begin() + static_cast<std::ptrdiff_t>(kPrefix.size()),
+                           name.end(),
+                           [](unsigned char c) { return std::isdigit(c) != 0; });
+    }
+    return false;
+}
 
 Trace::Trace() 
 {
@@ -13,8 +86,12 @@ Trace::Trace()
     smtPath = "";
 }
 
-Trace::Trace(TraceType type, std::string path, std::string root, std::string scope)
-    : traceType(type), hierarchyRoot(std::move(root)), exactScope(std::move(scope))
+Trace::Trace(TraceType type, std::string path, std::string root, std::string scope,
+             std::string clock)
+    : traceType(type),
+      hierarchyRoot(std::move(root)),
+      exactScope(std::move(scope)),
+      clockName(std::move(clock))
 {
     if (type == TraceType::SIM) vcdPath = path;
     else if (type == TraceType::SMT) smtPath = path;
@@ -122,34 +199,124 @@ void Trace::readVCDFile(VCDFile* vcdFile){
         return;
     }
 
-    std::vector<VCDTime>* timestamps = vcdFile -> get_timestamps();
-
+    std::vector<VCDTime>* allTimestamps = vcdFile->get_timestamps();
     const auto naming = scopeNaming(vcdFile);
 
-    //loop the signals and the time to make the map
+    // Step 1: Establish the cycle-tick sampling contract for SIM traces.
+    // Dual-edge VCDs (containing both clk=0 and clk=1 timestamps, such as
+    // Icarus or legacy harnesses) are filtered down to settled rising-edge
+    // cycle ticks (clk == 1 on a rising transition, or #0 if clk starts high).
+    // Single-edge VCDs (where clk is 1 at every dumped tick, as emitted by the
+    // Verilator harness), combinational designs (no clock), and SMT traces
+    // keep every timestamp.
+    std::vector<VCDTime> sampledTimes;
+    if (allTimestamps != nullptr) {
+        if (traceType == TraceType::SIM) {
+            const VCDSignal* clkSig = findClockSignal(vcdFile, naming, clockName);
+            if (clkSig != nullptr) {
+                bool hasLow = false;
+                bool hasHigh = false;
+                for (VCDTime time : *allTimestamps) {
+                    if (isStrictlyOne(vcdFile->get_signal_value_at(clkSig->hash, time)))
+                        hasHigh = true;
+                    else
+                        hasLow = true;
+                }
+                if (hasLow && hasHigh) {
+                    bool prevHigh = false;
+                    for (std::size_t idx = 0; idx < allTimestamps->size(); ++idx) {
+                        const VCDTime time = (*allTimestamps)[idx];
+                        const bool curHigh =
+                            isStrictlyOne(vcdFile->get_signal_value_at(clkSig->hash, time));
+                        if (curHigh && (idx == 0 || !prevHigh)) {
+                            sampledTimes.push_back(time);
+                        }
+                        prevHigh = curHigh;
+                    }
+                } else if (hasHigh) {
+                    sampledTimes = *allTimestamps;
+                } else {
+                    // Clock never reached 1 in this trace -> 0 settled rising edges.
+                    sampledTimes.clear();
+                }
+            } else {
+                sampledTimes = *allTimestamps;
+            }
+        } else {
+            sampledTimes = *allTimestamps;
+        }
+    }
+
+    totalCycles = static_cast<int>(sampledTimes.size());
+    validCycles = totalCycles;
+    assumeViolated = false;
+
+    // Step 2: Apply the unified M2 valid-prefix cutoff on SIM traces.
+    // Sample __smart_assume_ok ONLY at the settled cycle ticks above, never on
+    // half-cycle clk=0 glitches. Any value other than strict 1'b1 (including
+    // 0, X, Z, or missing) truncates the trace strictly before that cycle.
+    if (traceType == TraceType::SIM && !sampledTimes.empty()) {
+        std::set<const VCDScope*> namedScopes;
+        for (const auto& kv : naming) namedScopes.insert(kv.first);
+
+        std::vector<const VCDSignal*> monitorSigs;
+        for (VCDScope* scope : *vcdFile->get_scopes()) {
+            if (!isScopeUnderAny(scope, namedScopes)) continue;
+            for (VCDSignal* sig : scope->signals) {
+                if (sig != nullptr && sig->reference == "__smart_assume_ok") {
+                    monitorSigs.push_back(sig);
+                }
+            }
+        }
+
+        if (!monitorSigs.empty()) {
+            for (std::size_t k = 0; k < sampledTimes.size(); ++k) {
+                const VCDTime time = sampledTimes[k];
+                bool allOk = true;
+                for (const VCDSignal* mon : monitorSigs) {
+                    if (!isStrictlyOne(vcdFile->get_signal_value_at(mon->hash, time))) {
+                        allOk = false;
+                        break;
+                    }
+                }
+                if (!allOk) {
+                    assumeViolated = true;
+                    validCycles = static_cast<int>(k);
+                    sampledTimes.resize(k);
+                    break;
+                }
+            }
+        }
+    }
+
+    valueLength = static_cast<int>(sampledTimes.size());
+
+    // Step 3: Populate signals_map (excluding M2 monitor signals) over the
+    // valid-prefix cycle ticks. Even if sampledTimes is empty (cycle-0 assume
+    // violation), every design signal key is still registered with an empty
+    // vector so getAllSignals() never crashes.
     for(VCDScope* scope : *vcdFile -> get_scopes()){
         const auto found = naming.find(scope);
         if(found == naming.end()) continue;
         const auto& named = found->second;
         for(VCDSignal* signal : scope -> signals){
+            if (isAssumeMonitorSignal(signal->reference)) continue;
 
             Signal s = createSignal(signal,named.first,named.second);
 
             std::vector<Value*>* values = new std::vector<Value*>();
             
-            //if there exists timestamps, means there is change in the signal
-            for(VCDTime time : *timestamps){
+            for(VCDTime time : sampledTimes){
                 VCDValue* val = vcdFile -> get_signal_value_at(signal -> hash, time);
-                //if there is no value for the signal, then we make a X value for that
                 if(val == nullptr){
                     if(traceType==TraceType::SMT){
                         Value* value = Value::makeXValue(s.type,s.lindex - s.rindex + 1);
                         printDebug("Unknown Signal: "+s.name+" has length: "+std::to_string(s.lindex - s.rindex + 1),3);
-                        // std::cout<<"Unknown Signal: "<<s.name<<" has length: "<<s.lindex - s.rindex + 1<<std::endl;
                         values->push_back(value);
                     }
                     else{
-                        printError("Simulation trace should not have unknown value\n");
+                        Value* value = Value::makeXValue(s.type,s.lindex - s.rindex + 1);
+                        values->push_back(value);
                     }
                 }
                 else{
@@ -158,29 +325,24 @@ void Trace::readVCDFile(VCDFile* vcdFile){
                 }
             }
             signals_map[s] = values;
-            valueLength = values->size();
+            valueLength = static_cast<int>(values->size());
         }
     }
 
-    for(VCDTime time: *timestamps){
+    for(VCDTime time: sampledTimes){
         printDebug("VCD Time: "+std::to_string(time),3);
-        //Each time, there is a state
         State* state = new State();
         for(VCDScope* scope: *vcdFile->get_scopes()){
             const auto found = naming.find(scope);
             if(found == naming.end()) continue;
             const auto& named = found->second;
             for(VCDSignal* signal: scope->signals){
+                if (isAssumeMonitorSignal(signal->reference)) continue;
                 Signal s = createSignal(signal,named.first,named.second);
                 VCDValue* val = vcdFile->get_signal_value_at(signal->hash,time);
                 if(val == nullptr){
-                    if(traceType == TraceType::SMT){
-                        Value* value = Value::makeXValue(s.type,s.lindex - s.rindex + 1);
-                        state->addValue(s,value);
-                    }
-                    else{
-                        printError("Simulation trace should not have unknown value\n");
-                    }
+                    Value* value = Value::makeXValue(s.type,s.lindex - s.rindex + 1);
+                    state->addValue(s,value);
                 }
                 else{
                     Value* value = new Value(val, s.lindex - s.rindex + 1);

@@ -194,6 +194,9 @@ target_link_libraries(test_verilator_driver PRIVATE smart_simgen)
 add_executable(test_simprep ${SMART_SRC}/simgen/test_simprep.cpp)
 target_link_libraries(test_simprep PRIVATE smart_simgen)
 
+add_executable(test_sampling_and_m2 ${SMART_SRC}/simgen/test_sampling_and_m2.cpp)
+target_link_libraries(test_sampling_and_m2 PRIVATE smart_simgen smart_blocks smart_core)
+
 # --- pipeline (WP4): options/config, workdir, orchestration ----------------
 # Options is separate from the rest of the pipeline because smart_core needs it
 # too (a block reads the same config), and smart_core must not depend on the
@@ -280,6 +283,9 @@ add_test(NAME smt_parser COMMAND test_smt_parser)
 add_test(NAME bv_predicates COMMAND test_bv_predicates)
 add_test(NAME verilator_driver COMMAND test_verilator_driver)
 add_test(NAME simprep COMMAND test_simprep ${CMAKE_CURRENT_BINARY_DIR}/simprep-test)
+add_test(NAME sampling_and_m2
+         COMMAND test_sampling_and_m2 ${CMAKE_CURRENT_BINARY_DIR}/sampling-m2-test)
+set_tests_properties(sampling_and_m2 PROPERTIES TIMEOUT 180)
 add_test(NAME preprocessor
          COMMAND ${CMAKE_COMMAND} -DSMART=$<TARGET_FILE:smart>
                  -DWORK=${CMAKE_CURRENT_BINARY_DIR}/preprocessor-test

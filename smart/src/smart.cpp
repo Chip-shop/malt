@@ -157,6 +157,7 @@ int runSmartBlock(int argc, char* argv[]){
   const bool hierarchical =
       options.getBool("hierarchical") && mineModule == moduleName;
   module = new Module(mineModule, hierarchical);
+  module->setClock(options.getString("clock"));
   sygus = new SyGuSGenerater();
   sygus->setSygusTimeoutMs(static_cast<int>(options.getInt("sygus_timeout_ms")));
   sygus->setUseSubprocess(options.getBool("sygus_subprocess"));

@@ -48,6 +48,9 @@ std::string freeRegSignal(const HarnessOptions& options, std::size_t index) {
 std::string stateSignal(const HarnessOptions& options, std::size_t index) {
     return "smart" + options.driverTag + "_st" + std::to_string(index);
 }
+std::string assumeOkSignal(const HarnessOptions& options) {
+    return "smart" + options.driverTag + "_assume_ok";
+}
 // A driver signal as C++ on the model's root.
 std::string driverRef(const std::string& top, const HarnessOptions& options,
                       const std::string& signal) {
@@ -170,7 +173,8 @@ std::string renderDriver(const frontend::ModuleInfo& info,
     for (const auto& reg : options.hierFreeRegs)
         regs.push_back({reg.reference, reg.kind, effectiveWidth(reg.width)});
     const auto internal = internalState(info, options);
-    if (regs.empty() && internal.empty()) return {};
+    const bool hasAssumeMonitor = !options.assumeMonitorRefs.empty();
+    if (regs.empty() && internal.empty() && !hasAssumeMonitor) return {};
 
     // Bound into the top, the driver names the top's scope by the top's own
     // name: IEEE 1800-2017 23.8 resolves `top.x` upwards from the bound
@@ -192,6 +196,8 @@ std::string renderDriver(const frontend::ModuleInfo& info,
            << " /*verilator public_flat_rw*/;\n";
     for (std::size_t i = 0; i < internal.size(); ++i)
         os << "  logic [63:0] " << stateSignal(options, i) << " /*verilator public_flat_rw*/;\n";
+    if (hasAssumeMonitor)
+        os << "  logic " << assumeOkSignal(options) << " /*verilator public_flat_rw*/;\n";
     for (const std::string kind : {"anyconst", "anyseq"}) {
         if (std::none_of(regs.begin(), regs.end(),
                          [&](const Reg& reg) { return reg.kind == kind; }))
@@ -208,6 +214,14 @@ std::string renderDriver(const frontend::ModuleInfo& info,
     for (std::size_t i = 0; i < internal.size(); ++i)
         os << "  assign " << stateSignal(options, i) << " = 64'(" << top << "."
            << frontend::escapedIdentifier(internal[i].name) << ");\n";
+    if (hasAssumeMonitor) {
+        os << "  assign " << assumeOkSignal(options) << " = (";
+        for (std::size_t i = 0; i < options.assumeMonitorRefs.size(); ++i) {
+            if (i > 0) os << " && ";
+            os << "(" << top << "." << options.assumeMonitorRefs[i] << " === 1'b1)";
+        }
+        os << ");\n";
+    }
     os << "endmodule\n"
        << "/*verilator tracing_on*/\n"
        << "bind " << top << " " << driverModule(options) << " " << driverInstance(options)
@@ -223,7 +237,8 @@ std::string driverTagFor(const std::vector<std::string>& sources) {
         // functions, which extend it), and the signals.
         const std::vector<std::string> names{driverModule(candidate), driverInstance(candidate),
                                              "smart" + candidate.driverTag + "_fr",
-                                             "smart" + candidate.driverTag + "_st"};
+                                             "smart" + candidate.driverTag + "_st",
+                                             assumeOkSignal(candidate)};
         const bool used = std::any_of(sources.begin(), sources.end(), [&](const auto& text) {
             return std::any_of(names.begin(), names.end(), [&](const auto& name) {
                 return text.find(name) != std::string::npos;
@@ -323,7 +338,17 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
        << "        const auto mid = static_cast<QData>(::random());\n"
        << "        return lo | (mid << 31) | (static_cast<QData>(::random() & 3) << 62);\n"
        << "    };\n\n"
-       << "    vluint64_t now = 0;\n";
+       << "    vluint64_t now = 0;\n"
+       << "    bool assumeStillOk = true;\n"
+       << "    int validCycles = 0;\n";
+    if (!options.assumeMonitorRefs.empty()) {
+        os << "    auto assumeOkNow = [&]() -> bool {\n"
+           << "        return (" << driverRef(info.top, options, assumeOkSignal(options))
+           << " == 1);\n"
+           << "    };\n";
+    } else {
+        os << "    auto assumeOkNow = [&]() -> bool { return true; };\n";
+    }
 
     // anyconst: drawn once, before anything runs. These consume the first
     // entries of the stimulus file, so a fuzzer writes them ahead of cycle 0.
@@ -360,12 +385,16 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
         // an evaluated low value, Verilator 5.037 takes the first
         // `clock = 1` eval for no edge and never clocks cycle 0 in, while
         // 5.047 (and the iverilog testbench) count it as a posedge.
+        // Never dump pre-reset settling or falling-edge (clk = 0) deltas:
+        // every VCD timestamp and assume-monitor sample is a settled posedge tick.
         os << "\n    top->" << *clock << " = 0; top->eval();\n";
         if (reset) {
             os << "    top->" << reset->signal << " = " << reset->active << ";\n"
                << "    for (int i = 0; i < " << reset->cycles << "; ++i) {\n"
                << "        top->" << *clock << " = 1; top->eval();\n"
                << "        if (dump) trace->dump(now); now += 5;\n"
+               << "        if (assumeStillOk && !assumeOkNow()) assumeStillOk = false;\n"
+               << "        if (assumeStillOk) ++validCycles;\n"
                << "        top->" << *clock << " = 0; top->eval();\n"
                << "        if (dump) trace->dump(now); now += 5;\n"
                << "    }\n"
@@ -403,20 +432,26 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
     if (hasSeq) os << "        " << driverApply(options, "anyseq") << "();\n";
 
     if (clock) {
-        // One full clock period per cycle, sampled on both edges so the trace
-        // carries the settled values either side of the edge.
+        // Sample the M2 assume monitor and fuzz state hash ONLY at the settled
+        // rising-edge cycle tick (clk = 1), never on clk = 0. Both clock phases
+        // are dumped to VCD so the clock edge toggles (preventing VerilatedVcdC
+        // from eliding idle cycles), while Trace::readVCDFile() filters VCDs
+        // to the exact same settled rising-edge cycle ticks.
         os << "        top->" << *clock << " = 1; top->eval();\n"
-           << "        if (dump) trace->dump(now);\n        now += 5;\n"
-           << "        top->" << *clock << " = 0; top->eval();\n"
-           << "        if (dump) trace->dump(now);\n        now += 5;\n";
+           << "        if (dump) trace->dump(now);\n"
+           << "        now += 5;\n";
     } else {
         os << "        top->eval();\n"
-           << "        if (dump) trace->dump(now);\n        now += 10;\n";
+           << "        if (dump) trace->dump(now);\n"
+           << "        now += 10;\n";
     }
 
+    os << "        if (assumeStillOk && !assumeOkNow()) assumeStillOk = false;\n"
+       << "        if (assumeStillOk) {\n"
+       << "            ++validCycles;\n";
+
     // What the fuzzer scores a sequence by: how many distinct states the run
-    // visits. Uniform random stimulus tends to revisit a small corner of a
-    // control FSM, and a state never visited cannot appear in a constraint.
+    // visits within the valid prefix (before the first assume violation).
     // See hashedState for what the vector holds.
     {
         std::vector<std::string> observed;
@@ -430,19 +465,25 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
                 if (info.freeRegs[i].width <= 64) observed.push_back(freeRegTarget(i));
 
         if (!observed.empty()) {
-            os << "        {\n"
-               << "            std::ostringstream state;\n";
+            os << "            std::ostringstream state;\n";
             for (std::size_t i = 0; i < observed.size(); ++i)
                 os << "            state << " << (i ? "',' << " : "")
                    << "static_cast<long long>(" << observed[i] << ");\n";
-            os << "            statesSeen.insert(state.str());\n"
-               << "        }\n";
+            os << "            statesSeen.insert(state.str());\n";
         }
+    }
+
+    os << "        }\n";
+    if (clock) {
+        os << "        top->" << *clock << " = 0; top->eval();\n"
+           << "        if (dump) trace->dump(now);\n"
+           << "        now += 5;\n";
     }
 
     os << "    }\n\n"
        << "    if (!statesPath.empty()) {\n"
        << "        std::ofstream out(statesPath);\n"
+       << "        out << \"valid_cycles \" << validCycles << \"\\n\";\n"
        << "        out << statesSeen.size() << \"\\n\";\n"
        << "        for (const auto& s : statesSeen) out << s << \"\\n\";\n"
        << "    }\n"

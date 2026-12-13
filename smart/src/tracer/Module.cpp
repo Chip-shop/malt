@@ -15,6 +15,10 @@ Module::~Module(){
     for (Trace* trace : traces) delete trace;
 }
 
+void Module::setClock(std::string clock){
+    this->clockName = std::move(clock);
+}
+
 void Module::addTrace(TraceType traceType,std::string input_tracePath){
     for(auto tracePath:tracePaths){
         if(tracePath == input_tracePath){
@@ -27,7 +31,8 @@ void Module::addTrace(TraceType traceType,std::string input_tracePath){
     const bool selectedInstance = moduleName.find('.') != std::string::npos;
     Trace* trace = new Trace(traceType,input_tracePath,
                              hierarchical ? moduleName : std::string(),
-                             selectedInstance ? moduleName : std::string());
+                             selectedInstance ? moduleName : std::string(),
+                             clockName);
     traces.push_back(trace);
     tracePaths.push_back(input_tracePath);
 }
@@ -82,4 +87,17 @@ Constrains Module::getConstrain(std::string tracePath,std::vector<Signal>* signa
     }
     print("Trace not found"); 
     exit(1);
+}
+
+int Module::totalValidCycles() const {
+    int total = 0;
+    for (const Trace* trace : traces) total += trace->getValidCycles();
+    return total;
+}
+
+bool Module::hadAssumeViolation() const {
+    for (const Trace* trace : traces) {
+        if (trace->hadAssumeViolation()) return true;
+    }
+    return false;
 }

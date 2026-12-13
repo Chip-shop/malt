@@ -20,15 +20,19 @@ class Module{
     // scope's own signals only, which is what --module relies on.
     Module(std::string, bool hierarchical = false);
     ~Module();
+    void setClock(std::string clock);
     void addTrace(TraceType,std::string);
     void addTracesfromDir(TraceType,std::string);
     std::vector<Signal>* getAllSignals();
     std::vector<Constrains> getAllConstraints(std::vector<Signal>*);
     Constrains getConstrain(std::string,std::vector<Signal>*);
+    int totalValidCycles() const;
+    bool hadAssumeViolation() const;
     private:
     std::string moduleName;
 
     bool hierarchical;
+    std::string clockName;
 
     std::vector<Trace*> traces;
     std::vector<std::string> tracePaths;

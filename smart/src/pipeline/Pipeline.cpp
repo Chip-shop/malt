@@ -385,11 +385,13 @@ ExitCode Pipeline::run(RunSummary& summary) {
 
     // Use the width of each elaborated instance, including parameter overrides.
     if (useVerilator) {
-        for (const auto& instance : instances)
+        for (const auto& instance : instances) {
+            harness.hierInstances.emplace_back(instance.module, instance.reference);
             for (const auto& reg : instance.freeRegs)
                 harness.hierFreeRegs.push_back(
                     {reg.kind, reg.width,
                      instance.reference + "." + frontend::escapedIdentifier(reg.name), reg.name});
+        }
     }
     if (!harness.hierFreeRegs.empty())
         say("[" + timestamp() + "] driving " +
@@ -422,10 +424,16 @@ ExitCode Pipeline::run(RunSummary& summary) {
         // The formal EBMC path still reads workdirDesign (untouched for M1b).
         const auto sim = simgen::runSimulations(info, designFiles, work.root(),
                                                 work.simResultsDir(), harness);
+        for (const auto& gap : sim.unmonitoredAssumes)
+            say("note: " + gap);
         runLog.record("\"stage\":\"simulate\",\"simulator\":\"" +
                       jsonEscape(simulatorName) + "\",\"traces\":" +
                       std::to_string(harness.traces) + ",\"cycles\":" +
-                      std::to_string(harness.cycles));
+                      std::to_string(harness.cycles) +
+                      ",\"monitored_assumes\":" +
+                      std::to_string(sim.monitoredImmediateAssumes) +
+                      ",\"unmonitored_assumes\":" +
+                      std::to_string(sim.unmonitoredAssumes.size()));
         if (sim.fuzz.ran) {
             say("[" + timestamp() + "] fuzz: " +
                 std::to_string(sim.fuzz.statesSelected) + " states in " +

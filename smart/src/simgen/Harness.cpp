@@ -4,6 +4,7 @@
 #include "SimPrep.h"
 #include "../helper/Shell.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -234,7 +235,10 @@ std::string renderTestbench(const frontend::ModuleInfo& info,
 
     if (reset) {
         os << "\n    " << reset->signal << " = " << reset->active << ";\n"
-           << "    repeat (" << reset->cycles << ") @(posedge " << *clock << ");\n"
+           << "    repeat (" << reset->cycles << ") begin\n"
+           << "      @(posedge " << *clock << ");\n"
+           << "      @(negedge " << *clock << ");\n"
+           << "    end\n"
            << "    " << reset->signal << " = " << (1 - reset->active) << ";\n";
     }
 
@@ -246,7 +250,8 @@ std::string renderTestbench(const frontend::ModuleInfo& info,
         os << driveStatement(info.top + "." + reg.name, reg.width, options, "      ");
     }
     if (clock)
-        os << "      @(posedge " << *clock << ");\n";
+        os << "      @(posedge " << *clock << ");\n"
+           << "      @(negedge " << *clock << ");\n";
     else
         os << "      #10;\n";
     os << "    end\n\n"
@@ -294,7 +299,24 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
     prepOpts.toolPath = useVerilator ? options.verilator : options.iverilog;
     prepOpts.defines = options.defines;
     prepOpts.includeDirs = options.includeDirs;
+    prepOpts.monitorImmediateAssumes = options.monitorImmediateAssumes;
     const auto prepared = prepareSimulationDesign(designFiles, simSrcDir.string(), prepOpts);
+
+    if (options.monitorImmediateAssumes && !prepared.monitoredModules.empty()) {
+        auto isMonitored = [&](const std::string& modName) {
+            return std::find(prepared.monitoredModules.begin(),
+                             prepared.monitoredModules.end(),
+                             modName) != prepared.monitoredModules.end();
+        };
+        if (isMonitored(info.top)) {
+            options.assumeMonitorRefs.push_back("__smart_assume_ok");
+        }
+        for (const auto& inst : options.hierInstances) {
+            if (isMonitored(inst.first)) {
+                options.assumeMonitorRefs.push_back(inst.second + ".__smart_assume_ok");
+            }
+        }
+    }
 
     const auto simDesignPath = simSrcDir / "sim_design.sv";
     {
@@ -311,6 +333,8 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
                          (useVerilator ? "obj_dir/sim_" + info.top : "sim.vvp");
 
     SimResult result;
+    result.monitoredImmediateAssumes = prepared.monitoredImmediateAssumes;
+    result.unmonitoredAssumes = prepared.unmonitoredAssumes;
     int exitCode = 0;
 
     std::ostringstream compile;
@@ -332,7 +356,14 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
         }
 
         compile << helper::shellQuote(options.verilator)
-                << " --cc --exe --build --trace"
+                << " --cc --exe --build --trace";
+        if (!options.assumeMonitorRefs.empty()) {
+            // Verilator omits signals starting with `_` from VCD unless
+            // `--trace-underscore` is set; enable it when M2 __smart_assume_ok
+            // monitors are instrumented so Trace reads the exact same monitor.
+            compile << " --trace-underscore";
+        }
+        compile
                 // We mine from the user's design; we do not lint it. Verilator
                 // treats warnings as fatal by default, and real designs carry
                 // things like an out-of-range part-select in a branch their
@@ -401,7 +432,7 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
         const auto found = fuzzStimulus(fuzz);
         chosenStimulus = found.stimulusFiles;
         result.fuzz = {true, found.iterations, found.statesSelected,
-                       found.statesSeen, found.statesRandom};
+                       found.statesSeen, found.statesRandom, found.maxValidCycles};
     }
 
     for (int i = 0; i < options.traces; ++i) {

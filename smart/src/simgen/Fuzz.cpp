@@ -45,10 +45,15 @@ void write(const Sequence& sequence, const std::string& path) {
     for (const auto value : sequence) out << value << "\n";
 }
 
-// The states a run visited, as the harness printed them: a count, then one
-// line per state vector.
-std::set<std::string> runCandidate(const FuzzInput& input,
-                                   const Sequence& sequence, int index) {
+struct CandidateRun {
+    std::set<std::string> states;
+    int validCycles = 0;
+};
+
+// The valid-prefix states a run visited, as the harness printed them:
+// optional `valid_cycles <V>` header, a count, then one line per state vector.
+CandidateRun runCandidate(const FuzzInput& input,
+                          const Sequence& sequence, int index) {
     const auto stim = input.scratchDir + "/stim" + std::to_string(index) + ".txt";
     const auto states =
         input.scratchDir + "/states" + std::to_string(index) + ".txt";
@@ -62,19 +67,27 @@ std::set<std::string> runCandidate(const FuzzInput& input,
             << helper::shellQuote(states) << " > /dev/null 2>&1";
     std::system(command.str().c_str());
 
-    std::set<std::string> visited;
+    CandidateRun run;
     std::ifstream in(states);
     std::string line;
-    bool first = true;
+    bool readCount = false;
     while (std::getline(in, line)) {
-        if (first) {  // the count
-            first = false;
+        if (!readCount && line.rfind("valid_cycles ", 0) == 0) {
+            try {
+                run.validCycles = std::stoi(line.substr(13));
+            } catch (...) {
+                run.validCycles = 0;
+            }
             continue;
         }
-        if (!line.empty()) visited.insert(line);
+        if (!readCount) {  // the count
+            readCount = true;
+            continue;
+        }
+        if (!line.empty()) run.states.insert(line);
     }
     fs::remove(states);
-    return visited;
+    return run;
 }
 
 // --- mutation ---------------------------------------------------------------
@@ -135,9 +148,11 @@ FuzzResult fuzzStimulus(const FuzzInput& input) {
     struct Entry {
         Sequence sequence;
         std::set<std::string> states;
+        int validCycles = 0;
     };
     std::vector<Entry> corpus;
     std::set<std::string> everything;
+    int maxValidCycles = 0;
 
     // Seed the corpus with plain random draws, and record what that alone
     // achieves so the run log can say whether the search was worth it.
@@ -145,7 +160,10 @@ FuzzResult fuzzStimulus(const FuzzInput& input) {
     for (int i = 0; i < seeds && result.iterations < input.iterations; ++i) {
         Entry entry;
         entry.sequence = randomSequence(rng, input);
-        entry.states = runCandidate(input, entry.sequence, ++result.iterations);
+        auto run = runCandidate(input, entry.sequence, ++result.iterations);
+        entry.states = std::move(run.states);
+        entry.validCycles = run.validCycles;
+        if (entry.validCycles > maxValidCycles) maxValidCycles = entry.validCycles;
         everything.insert(entry.states.begin(), entry.states.end());
         corpus.push_back(std::move(entry));
     }
@@ -175,41 +193,56 @@ FuzzResult fuzzStimulus(const FuzzInput& input) {
                 break;
         }
 
-        auto states = runCandidate(input, child, ++result.iterations);
+        auto run = runCandidate(input, child, ++result.iterations);
 
-        // Keep only what adds something. Without this the corpus fills with
-        // equivalent sequences and the search stops moving.
+        // Keep what adds novel valid-prefix states OR extends the longest
+        // valid prefix reached so far (climbing past early assumes).
         bool novel = false;
-        for (const auto& state : states)
+        for (const auto& state : run.states)
             if (everything.insert(state).second) novel = true;
-        if (novel) corpus.push_back({std::move(child), std::move(states)});
+        bool longerValid = false;
+        if (run.validCycles > maxValidCycles) {
+            maxValidCycles = run.validCycles;
+            longerValid = true;
+        }
+        if (novel || longerValid) {
+            corpus.push_back({std::move(child), std::move(run.states), run.validCycles});
+        }
     }
     result.statesSeen = static_cast<int>(everything.size());
+    result.maxValidCycles = maxValidCycles;
 
-    // Greedy set cover: repeatedly take the sequence adding the most states.
+    // Greedy set cover: repeatedly take the sequence adding the most valid
+    // states, breaking ties by longer valid prefix.
     std::set<std::string> covered;
     std::vector<bool> used(corpus.size(), false);
     for (int picked = 0; picked < input.traces; ++picked) {
         std::size_t best = corpus.size();
         std::size_t bestGain = 0;
+        int bestValid = -1;
         for (std::size_t i = 0; i < corpus.size(); ++i) {
             if (used[i]) continue;
             std::size_t gain = 0;
             for (const auto& state : corpus[i].states)
                 if (covered.count(state) == 0) ++gain;
-            if (gain > bestGain) {
+            if (gain > bestGain ||
+                (gain > 0 && gain == bestGain && corpus[i].validCycles > bestValid)) {
                 bestGain = gain;
+                bestValid = corpus[i].validCycles;
                 best = i;
             }
         }
-        // Nothing adds anything new: fall back to any unused sequence so the
-        // caller still gets the trace count it asked for.
-        if (best == corpus.size())
-            for (std::size_t i = 0; i < corpus.size(); ++i)
-                if (!used[i]) {
+        // Nothing adds anything new: fall back to the unused sequence with the
+        // longest valid prefix so the caller still gets the trace count it asked for.
+        if (best == corpus.size()) {
+            int fallbackValid = -1;
+            for (std::size_t i = 0; i < corpus.size(); ++i) {
+                if (!used[i] && corpus[i].validCycles > fallbackValid) {
+                    fallbackValid = corpus[i].validCycles;
                     best = i;
-                    break;
                 }
+            }
+        }
         if (best == corpus.size()) break;
 
         used[best] = true;

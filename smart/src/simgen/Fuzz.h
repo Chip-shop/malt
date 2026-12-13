@@ -49,6 +49,7 @@ struct FuzzResult {
     int statesSeen = 0;      // union over everything the search tried
     int statesRandom = 0;    // what the same budget of plain random draws got,
                              // measured on the first `traces` candidates
+    int maxValidCycles = 0;  // longest assume-valid prefix reached during search
 };
 
 // Runs the search. Never throws for a failed simulation — a candidate that

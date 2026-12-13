@@ -55,8 +55,16 @@ void SyGuSGenerater::addConstraints(std::vector<std::vector<Value*>> inputConstr
     }
     //Make sure the inputConstraints has the same size as the signals
     assert(inputConstraints.size() == this->signals.size());
+    const int segLen =
+        inputConstraints.empty() ? 0 : static_cast<int>(inputConstraints[0].size());
+    if (segLen == 0) {
+        printDebug("Skipping empty trace in SyGuSGenerater::addConstraints", 2);
+        return;
+    }
     //if the constraints are empty then we add the inputConstraints one by one
     if(trueConstrains){
+        const int segStart =
+            constraints.empty() ? 0 : static_cast<int>(constraints[0].size());
         if(constraints.size() == 0){
             for(auto &constraint : inputConstraints){
                 this->constraints.push_back(constraint);
@@ -72,6 +80,7 @@ void SyGuSGenerater::addConstraints(std::vector<std::vector<Value*>> inputConstr
                 std::cout<<"The constraints size is not the same"<<std::endl;
             }
         }
+        positiveSegments.push_back({segStart, segLen});
     }
     else{
         if(falseConstraints.size() == 0){
@@ -103,6 +112,8 @@ void SyGuSGenerater::addConstraints(State* state,bool trueConstrains)
     //we suppose the signal order is correct
     // addConstrainComments("This constrainsts are added from the state",trueConstrains);
     if(trueConstrains){
+       const int segStart =
+           constraints.empty() ? 0 : static_cast<int>(constraints[0].size());
        if(constraints.size()==0){
             for(auto value : values){
                 std::vector<Value*> constraint;
@@ -116,6 +127,7 @@ void SyGuSGenerater::addConstraints(State* state,bool trueConstrains)
                 constraints[i].push_back(values[i]);
             }
        }
+       positiveSegments.push_back({segStart, 1});
     }
     else{
         printDebug("Adding false constraints",3);
@@ -244,23 +256,26 @@ std::string SyGuSGenerater::printLTLSygusPath(std::string path,int latency)
 
             file<<createSynthesisFunction(signals,latency);
             printDebug("Synthesis Function Down in file",3);
-            //print out  the constraints, only if constraints exist
-            if(constraints.size() >0){
-                //we believe that the constraints are the same length with the signals
-                for(int i = 0;
-                    i + latency < static_cast<int>(constraints[0].size()); i++){
-                    if(comments.find(i) != comments.end()){
-                        file<<"; "<<comments[i]<<std::endl;
+            //print out the constraints, respecting per-trace segment boundaries
+            //so temporal windows (i, i + latency) never cross independent traces.
+            if(constraints.size() > 0 && !constraints[0].empty()){
+                for(const auto& seg : positiveSegments){
+                    for(int offset = 0; offset + latency < seg.length; ++offset){
+                        const int i = seg.start + offset;
+                        if(comments.find(i) != comments.end()){
+                            file<<"; "<<comments[i]<<std::endl;
+                        }
+                        positive.push_back(createLTLConstraint(true,i,latency));
+                        file<<positive.back();
                     }
-                    positive.push_back(createLTLConstraint(true,i,latency));
-                    file<<positive.back();
                 }
             }
             printDebug("True Constraints Down in file",3);
             file<<"; "<<"False Constraints below"<<std::endl;
-            if(falseConstraints.size() > 0){
+            if(falseConstraints.size() > 0 && constraints.size() > 0 && !constraints[0].empty()){
+                const int maxPos = static_cast<int>(constraints[0].size());
                 for(int i = 0;
-                    i < static_cast<int>(falseConstraints[0].size()); i++){
+                    i < static_cast<int>(falseConstraints[0].size()) && i < maxPos; i++){
                     if(falseComments.find(i) != falseComments.end()){
                         file<<"; "<<falseComments[i]<<std::endl;
                     }
@@ -816,9 +831,15 @@ std::string SyGuSGenerater::createConstraint(bool constraintType,int index)
 std::string SyGuSGenerater::createLTLConstraint(bool constraintType,int index,int latency)
 {
     // printDebug("Creating "+std::to_string(constraintType)+" LTL Constraint at index "+std::to_string(index)+" with latency "+std::to_string(latency),3);
-    assert(index >= 0 && static_cast<std::size_t>(index) < constraints[0].size());
-    assert(latency >= 0 &&
-           static_cast<std::size_t>(index + latency) < constraints[0].size());
+    assert(index >= 0 && !constraints.empty() &&
+           static_cast<std::size_t>(index) < constraints[0].size());
+    if (constraintType) {
+        assert(latency >= 0 &&
+               static_cast<std::size_t>(index + latency) < constraints[0].size());
+    } else {
+        assert(!falseConstraints.empty() &&
+               static_cast<std::size_t>(index) < falseConstraints[0].size());
+    }
     std::string constraintLine;
     
     printDebug("PASS assertion",3);

@@ -1,0 +1,607 @@
+// Unit and integration tests for MALT Step 3:
+//   Part A: Temporal sampling contract (settled clock-edge VCD sampling +
+//           per-trace boundaries in SyGuSGenerater).
+//   Part B: M2 immediate-assume shadow monitor (__smart_assume_ok) +
+//           unified valid-prefix cutoff across Trace, Fuzz, and SyGuS.
+
+#include "Blocks.h"
+#include "Fuzz.h"
+#include "Harness.h"
+#include "Module.h"
+#include "SimPrep.h"
+#include "SyGuSGenerater.h"
+#include "Trace.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+namespace {
+
+namespace fs = std::filesystem;
+using smart::simgen::FuzzInput;
+using smart::simgen::HarnessOptions;
+using smart::simgen::SideEffectPolicy;
+using smart::simgen::Simulator;
+using smart::simgen::TracePolicy;
+
+int failures = 0;
+
+void check(bool condition, const std::string& what) {
+    if (condition) {
+        std::cout << "ok  " << what << "\n";
+    } else {
+        std::cout << "FAIL " << what << "\n";
+        ++failures;
+    }
+}
+
+bool contains(const std::string& text, const std::string& part) {
+    return text.find(part) != std::string::npos;
+}
+
+bool onPath(const std::string& tool) {
+    return std::system(("command -v " + tool + " >/dev/null 2>&1").c_str()) == 0;
+}
+
+void writeFile(const fs::path& path, const std::string& content) {
+    fs::create_directories(path.parent_path());
+    std::ofstream out(path);
+    if (!out) throw std::runtime_error("cannot write " + path.string());
+    out << content;
+}
+
+std::string readFile(const fs::path& path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("cannot read " + path.string());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+std::size_t countOccurrences(const std::string& text, const std::string& needle) {
+    std::size_t count = 0;
+    for (std::size_t pos = text.find(needle); pos != std::string::npos;
+         pos = text.find(needle, pos + needle.size())) {
+        ++count;
+    }
+    return count;
+}
+
+Value* makeBoolValue(bool v) {
+    VCDValue vcd(v ? VCDBit::VCD_1 : VCDBit::VCD_0);
+    return new Value(&vcd, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Part A.1: Per-trace boundaries in SyGuSGenerater
+// ---------------------------------------------------------------------------
+void testCrossTraceBoundary(const fs::path& root) {
+    // Two independent traces:
+    //   Trace 0: cycle 0: (a=0, b=0), cycle 1: (a=1, b=0)
+    //   Trace 1: cycle 0: (a=0, b=1), cycle 1: (a=0, b=0)
+    // Within each trace, a=1 is NEVER followed by b=1.
+    // Before Step 3, flat concatenation paired Trace 0 cycle 1 (a=1, b=0) with
+    // Trace 1 cycle 0 (a=0, b=1), creating a spurious `(inv true false false true)`
+    // positive constraint!
+    Signal sigA{"top", "a", SignalType::BOOLEAN, 0, 0};
+    Signal sigB{"top", "b", SignalType::BOOLEAN, 0, 0};
+    std::vector<Signal> sigs{sigA, sigB};
+
+    std::vector<std::unique_ptr<Value>> owned;
+    auto own = [&](bool v) {
+        owned.emplace_back(makeBoolValue(v));
+        return owned.back().get();
+    };
+
+    SyGuSGenerater gen;
+    gen.setSignals(&sigs);
+    // Trace 0
+    gen.addConstraints({{own(false), own(true)}, {own(false), own(false)}}, true);
+    // Trace 1
+    gen.addConstraints({{own(false), own(false)}, {own(true), own(false)}}, true);
+
+    const auto slPath = root / "cross_trace.sl";
+    (void)gen.printLTLSygusPath(slPath.string(), 1);
+    const std::string sl = readFile(slPath);
+
+    // Exactly 2 within-trace ##1 transitions:
+    //   Trace 0 (0->1): (inv false false true false)
+    //   Trace 1 (0->1): (inv false true false false)
+    // And ZERO cross-trace transition (inv true false false true)!
+    check(contains(sl, "(constraint (=(inv false false true false ) true))"),
+          "LTL ##1 keeps within-trace transition for trace 0");
+    check(contains(sl, "(constraint (=(inv false true false false ) true))"),
+          "LTL ##1 keeps within-trace transition for trace 1");
+    check(!contains(sl, "(constraint (=(inv true false false true ) true))"),
+          "LTL ##1 never synthesizes a cross-trace constraint from trace 0 end to trace 1 start");
+    check(countOccurrences(sl, ") true))") == 2,
+          "two 2-cycle traces emit exactly 2 LTL ##1 positive constraints, not 3");
+}
+
+// ---------------------------------------------------------------------------
+// Part A.2: Dual-edge VCD sampling & clk=0 glitch immunity in Trace
+// ---------------------------------------------------------------------------
+void testDualEdgeVcdAndGlitchImmunity(const fs::path& root) {
+    // Icarus-shaped dual-edge VCD:
+    //   #0: clk=0, x=0, __smart_assume_ok=0  (pre-posedge low + glitch -> SKIP)
+    //   #1: clk=1, x=1, __smart_assume_ok=1  (cycle 0 posedge -> KEEP)
+    //   #2: clk=0, x=0, __smart_assume_ok=0  (falling-edge glitch -> SKIP)
+    //   #3: clk=1, x=0, __smart_assume_ok=1  (cycle 1 posedge -> KEEP)
+    //   #4: clk=0, x=1, __smart_assume_ok=0  (falling-edge glitch -> SKIP)
+    //   #5: clk=1, x=1, __smart_assume_ok=1  (cycle 2 posedge -> KEEP)
+    const char* kDualEdgeVcd = R"(
+$timescale 1ns $end
+$scope module tb $end
+ $scope module top $end
+  $var wire 1 ! clk $end
+  $var wire 1 " x $end
+  $var wire 1 # __smart_assume_ok $end
+  $var reg  1 $ __smart_assume_site_0 $end
+ $upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0"
+0#
+0$
+#1
+1!
+1"
+1#
+1$
+#2
+0!
+0"
+0#
+0$
+#3
+1!
+0"
+1#
+1$
+#4
+0!
+1"
+0#
+0$
+#5
+1!
+1"
+1#
+1$
+)";
+    const auto vcdPath = root / "dual_edge.vcd";
+    writeFile(vcdPath, kDualEdgeVcd);
+
+    Trace tr(TraceType::SIM, vcdPath.string(), "", "", "clk");
+    check(tr.getTotalCycles() == 3, "dual-edge VCD samples exactly 3 rising-edge cycle ticks");
+    check(tr.getValidCycles() == 3 && !tr.hadAssumeViolation(),
+          "clk=0 __smart_assume_ok=0 glitches do NOT falsely truncate valid cycles");
+
+    auto* sigs = tr.getAllSignals("top");
+    std::vector<std::string> names;
+    for (const auto& s : *sigs) names.push_back(s.name);
+    std::sort(names.begin(), names.end());
+    check(names == std::vector<std::string>({"clk", "x"}),
+          "monitor signals __smart_assume_ok and __smart_assume_site_0 are excluded from Trace signals");
+
+    auto sigXIt = std::find_if(sigs->begin(), sigs->end(),
+                               [](const Signal& s) { return s.name == "x"; });
+    check(sigXIt != sigs->end(), "signal x is present in Trace");
+    if (sigXIt != sigs->end()) {
+        auto* xVals = tr.getSignalValue(*sigXIt);
+        check(xVals->size() == 3 &&
+                  (*xVals)[0]->toSyGusString() == "true" &&
+                  (*xVals)[1]->toSyGusString() == "false" &&
+                  (*xVals)[2]->toSyGusString() == "true",
+              "Trace records exact settled posedge values (1, 0, 1) skipping clk=0 deltas");
+    }
+    delete sigs;
+}
+
+// ---------------------------------------------------------------------------
+// Part B.1: SimPrep M2 CST instrumentation unit tests
+// ---------------------------------------------------------------------------
+void testSimPrepM2CST() {
+    const std::string src = R"sv(
+module m(input logic clk, input logic en, input logic a, input logic b, output logic y);
+  // Concurrent assume -> stripped + reported as unmonitored coverage gap
+  p_conc: assume property (@(posedge clk) a |-> b);
+
+  initial begin
+    assume (a);
+  end
+
+  always_comb assume (a || b);
+
+  always @(*) if (en) assume (b);
+
+  always_ff @(posedge clk) begin
+    if (en) lbl_seq: assume (a == b); else y <= a;
+    assume #0 (a);
+    assume ($past(a));
+  end
+endmodule
+)sv";
+
+    const auto res = smart::simgen::stripAssertionsCST(src, "m2.sv", SideEffectPolicy::Error,
+                                                       /*monitorImmediateAssumes=*/true);
+    check(res.monitoredImmediateAssumes == 4,
+          "M2 instruments all 4 pure non-deferred immediate assumes (initial, 2 comb, 1 seq)");
+    check(res.monitoredModules == std::vector<std::string>({"m"}),
+          "M2 records module 'm' in monitoredModules");
+    check(res.unmonitoredAssumes.size() == 3,
+          "M2 reports 3 unmonitored coverage gaps (concurrent, deferred #0, formal-only $past)");
+    check(contains(res.text, "wire __smart_assume_ok =") &&
+              contains(res.text, "=== 1'b1") &&
+              contains(res.text, "!== 1'bx"),
+          "M2 emits 4-state __smart_assume_ok shadow monitor wire");
+    check(contains(res.text, "lbl_seq: begin if"),
+          "M2 preserves statement labels on instrumented assumes");
+
+    // Collision fail-closed check
+    const std::string colliding = R"sv(
+module bad(input logic a);
+  wire __smart_assume_ok = 1'b1;
+  always_comb assume (a);
+endmodule
+)sv";
+    bool threw = false;
+    try {
+        (void)smart::simgen::stripAssertionsCST(colliding, "collide.sv",
+                                                SideEffectPolicy::Error, true);
+    } catch (const std::exception& e) {
+        threw = contains(e.what(), "__smart_assume_");
+    }
+    check(threw, "M2 fails closed if design already defines reserved __smart_assume_* name");
+}
+
+// ---------------------------------------------------------------------------
+// Part B.2–B.6: Live Verilator + Icarus end-to-end M2 tests
+// ---------------------------------------------------------------------------
+void testLiveVerilatorM2Suite(const fs::path& root) {
+    // (B2) Passing immediate assume -> full trace preserved, single-edge VCD
+    {
+        const auto dir = root / "m2_pass";
+        const auto srcPath = dir / "pass_top.sv";
+        writeFile(srcPath, R"sv(
+module pass_top(input logic clk, input logic a, output logic [3:0] cnt);
+  initial cnt = 4'd0;
+  always @(posedge clk) begin
+    assume (a == 1'b1);
+    cnt <= cnt + 4'd1;
+  end
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "pass_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "a"}, {"output", 4, "cnt"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.cycles = 5;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["a"].constant = 1;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        check(sim.monitoredImmediateAssumes == 1 && sim.vcdPaths.size() == 1,
+              "B2 passing assume simulates under Verilator");
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk");
+        check(tr.getTotalCycles() == 5 && tr.getValidCycles() == 5 && !tr.hadAssumeViolation(),
+              "B2 passing assume preserves all 5 single-edge cycle ticks");
+    }
+
+    // (B3) Mid-trace immediate assume violation -> exact same cutoff (validCycles == 3)
+    // across Trace, Fuzz (+states=), and SyGuSGenerater!
+    {
+        const auto dir = root / "m2_mid";
+        const auto srcPath = dir / "mid_top.sv";
+        // cnt starts at 0.
+        // Cycle 0 posedge: cnt==0 (<3 ok), cnt <= 1
+        // Cycle 1 posedge: cnt==1 (<3 ok), cnt <= 2
+        // Cycle 2 posedge: cnt==2 (<3 ok), cnt <= 3
+        // Cycle 3 posedge: cnt==3 (VIOLATION -> __smart_assume_site_0 <= 0), cnt <= 4
+        // Cycle 4 posedge: cnt==4 (still violated)
+        writeFile(srcPath, R"sv(
+module mid_top(input logic clk, input logic din, output logic [3:0] cnt);
+  initial cnt = 4'd0;
+  always @(posedge clk) begin
+    assume (cnt < 4'd3);
+    cnt <= cnt + 4'd1;
+  end
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "mid_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "din"}, {"output", 4, "cnt"}};
+        info.variables = {{"cnt", 4, true}};
+
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.policy = TracePolicy::Fuzz;
+        opts.fuzzIterations = 6;
+        opts.cycles = 6;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        check(sim.vcdPaths.size() == 1 && sim.fuzz.ran,
+              "B3 mid-trace assume violation simulates with Verilator + Fuzz");
+        check(sim.fuzz.maxValidCycles == 3 && sim.fuzz.statesSelected == 3,
+              "B3 Fuzz scores ONLY the 3 valid-prefix cycles (valid_cycles=3, states=3)");
+
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk");
+        check(tr.getTotalCycles() == 6 && tr.getValidCycles() == 3 && tr.hadAssumeViolation(),
+              "B3 Trace truncates to exact same valid prefix (validCycles=3 of 6)");
+
+        // Feed Trace into SyGuSGenerater and verify SyGuS trains ONLY on the 3 valid cycles.
+        auto* sigs = tr.getAllSignals("mid_top");
+        std::sort(sigs->begin(), sigs->end());
+        auto* c = tr.getConstraints(sigs);
+        SyGuSGenerater gen;
+        gen.setSignals(sigs);
+        gen.addConstraints(*c, true);
+        const auto sl0 = dir / "mid_lat0.sl";
+        const auto sl1 = dir / "mid_lat1.sl";
+        (void)gen.printSysgusPath(sl0.string());
+        (void)gen.printLTLSygusPath(sl1.string(), 1);
+        check(countOccurrences(readFile(sl0), ") true))") == 3,
+              "B3 SyGuS (latency 0) trains on exact 3 valid-prefix cycles");
+        check(countOccurrences(readFile(sl1), ") true))") == 2,
+              "B3 SyGuS (latency 1) trains on exact 2 valid-prefix transitions");
+        delete c;
+        delete sigs;
+    }
+
+    // (B4) Cycle-0 immediate assume violation -> clean 0 valid cycles, zero crash
+    {
+        const auto dir = root / "m2_cycle0";
+        const auto srcPath = dir / "zero_top.sv";
+        writeFile(srcPath, R"sv(
+module zero_top(input logic clk, input logic a, output logic y);
+  initial assume (1'b0);
+  always_comb begin
+    y = a;
+  end
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "zero_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "a"}, {"output", 1, "y"}};
+        info.variables = {{"y", 1, true}};
+
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.policy = TracePolicy::Fuzz;
+        opts.fuzzIterations = 4;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["a"].constant = 0;  // Violates assume(a == 1'b1) on cycle 0!
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        check(sim.vcdPaths.size() == 1, "B4 cycle-0 assume violation simulates cleanly");
+        check(sim.fuzz.maxValidCycles == 0 && sim.fuzz.statesSelected == 0,
+              "B4 Fuzz reports 0 valid cycles and 0 states on cycle-0 violation");
+
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk");
+        check(tr.getValidCycles() == 0 && tr.hadAssumeViolation(),
+              "B4 Trace reports 0 valid cycles on cycle-0 violation");
+
+        auto* sigs = tr.getAllSignals("zero_top");
+        check(sigs->size() == 3, "B4 Trace::getAllSignals still returns all 3 design signals");
+        auto* c = tr.getConstraints(sigs);
+        SyGuSGenerater gen;
+        gen.setSignals(sigs);
+        gen.addConstraints(*c, true);
+        // Add a negative state to ensure printLTLSygusPath handles 0 positive + 1 negative cleanly.
+        std::vector<std::unique_ptr<Value>> negOwned;
+        std::vector<std::vector<Value*>> negC;
+        for (std::size_t i = 0; i < sigs->size(); ++i) {
+            negOwned.emplace_back(makeBoolValue(false));
+            negC.push_back({negOwned.back().get()});
+        }
+        gen.addConstraints(negC, false);
+        const auto sl0 = dir / "zero_lat0.sl";
+        const auto sl1 = dir / "zero_lat1.sl";
+        (void)gen.printSysgusPath(sl0.string());
+        (void)gen.printLTLSygusPath(sl1.string(), 1);
+        check(countOccurrences(readFile(sl0), ") true))") == 0 &&
+                  countOccurrences(readFile(sl1), ") true))") == 0,
+              "B4 SyGuS handles 0 valid cycles cleanly for latency 0 and latency 1 without crashing");
+        delete c;
+        delete sigs;
+    }
+
+    // (B6) Half-cycle combinational glitch during clk=0 under Verilator
+    {
+        const auto dir = root / "m2_glitch_verilator";
+        const auto srcPath = dir / "glitch_top.sv";
+        writeFile(srcPath, R"sv(
+module glitch_top(input logic clk, input logic a, output logic y);
+  wire glitchy = clk ? 1'b1 : 1'b0;
+  always_comb begin
+    assume (glitchy == 1'b1);
+    y = a;
+  end
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "glitch_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "a"}, {"output", 1, "y"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["a"].constant = 1;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk");
+        check(tr.getTotalCycles() == 4 && tr.getValidCycles() == 4 && !tr.hadAssumeViolation(),
+              "B6 Verilator half-cycle clk=0 combinational glitch does NOT falsely truncate");
+    }
+}
+
+void testLiveIcarusM2Suite(const fs::path& root) {
+    // (B5a) 4-state X immediate assume under Icarus -> treated as violation at cycle 2
+    {
+        const auto dir = root / "m2_icarus_x";
+        const auto srcPath = dir / "x_top.sv";
+        writeFile(srcPath, R"sv(
+module x_top(input wire clk, input wire a, output reg [2:0] cnt);
+  reg cond;
+  initial begin
+    cnt = 3'd0;
+    cond = 1'b1;
+  end
+  always @(posedge clk) begin
+    assume (cond);
+    cnt <= cnt + 3'd1;
+    if (cnt == 3'd1) cond <= 1'bx;
+  end
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "x_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "a"}, {"output", 3, "cnt"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Icarus;
+        opts.cycles = 5;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["a"].constant = 1;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk");
+        // Cycle 0: cnt=0, cond=1 (valid), cnt<=1
+        // Cycle 1: cnt=1, cond=1 (valid), cnt<=2, cond<=1'bx
+        // Cycle 2: cnt=2, cond=1'bx -> VIOLATION! validCycles == 2
+        check(tr.getTotalCycles() == 5 && tr.getValidCycles() == 2 && tr.hadAssumeViolation(),
+              "B5 Icarus 4-state 1'bx immediate assume treated as violation -> truncated at cycle 2");
+    }
+
+    // (B5b) 4-state Z immediate assume under Icarus -> treated as violation at cycle 1
+    {
+        const auto dir = root / "m2_icarus_z";
+        const auto srcPath = dir / "z_top.sv";
+        writeFile(srcPath, R"sv(
+module z_top(input wire clk, input wire a, output reg [2:0] cnt);
+  reg cond;
+  initial begin
+    cnt = 3'd0;
+    cond = 1'b1;
+  end
+  always @(posedge clk) begin
+    assume (cond);
+    cnt <= cnt + 3'd1;
+    if (cnt == 3'd0) cond <= 1'bz;
+  end
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "z_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "a"}, {"output", 3, "cnt"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Icarus;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["a"].constant = 1;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk");
+        check(tr.getTotalCycles() == 4 && tr.getValidCycles() == 1 && tr.hadAssumeViolation(),
+              "B5 Icarus 4-state 1'bz immediate assume treated as violation -> truncated at cycle 1");
+    }
+
+    // (B6b) Half-cycle combinational glitch during clk=0 under Icarus
+    {
+        const auto dir = root / "m2_glitch_icarus";
+        const auto srcPath = dir / "glitch_ic.sv";
+        writeFile(srcPath, R"sv(
+module glitch_ic(input wire clk, input wire a, output reg y);
+  wire glitchy = clk ? 1'b1 : 1'b0;
+  always @(*) begin
+    assume (glitchy == 1'b1);
+    y = a;
+  end
+endmodule
+)sv");
+        smart::frontend::ModuleInfo info;
+        info.top = "glitch_ic";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "a"}, {"output", 1, "y"}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Icarus;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.inputs["a"].constant = 1;
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk");
+        check(tr.getTotalCycles() == 4 && tr.getValidCycles() == 4 && !tr.hadAssumeViolation(),
+              "B6 Icarus half-cycle clk=0 combinational glitch does NOT falsely truncate");
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    fs::path root =
+        argc > 1 ? fs::path(argv[1])
+                 : (fs::current_path() /
+                    ("sampling-m2-test-" + std::to_string(static_cast<long>(::getpid()))));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+
+    testCrossTraceBoundary(root);
+    testDualEdgeVcdAndGlitchImmunity(root);
+    testSimPrepM2CST();
+
+    if (onPath("verilator")) {
+        testLiveVerilatorM2Suite(root);
+    } else {
+        std::cout << "skip live Verilator M2 checks (verilator not on PATH)\n";
+    }
+
+    if (onPath("iverilog") && onPath("vvp")) {
+        testLiveIcarusM2Suite(root);
+    } else {
+        std::cout << "skip live Icarus M2 checks (iverilog/vvp not on PATH)\n";
+    }
+
+    if (failures == 0) {
+        fs::remove_all(root, ec);
+        std::cout << "all sampling & M2 tests passed\n";
+        return 0;
+    }
+    std::cout << failures << " sampling & M2 test(s) failed (kept " << root.string() << ")\n";
+    return 1;
+}

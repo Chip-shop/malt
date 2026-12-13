@@ -24,24 +24,38 @@ struct SimPrepOptions {
     std::vector<std::string> defines;
     std::vector<std::string> includeDirs;
     SideEffectPolicy sideEffectPolicy = SideEffectPolicy::Error;
+    // M2: instrument pure, non-deferred immediate `assume (expr)` statements
+    // into a 4-state `__smart_assume_ok` shadow monitor wire instead of
+    // stripping them. Defaults to false for direct strip-only callers;
+    // HarnessOptions enables it by default for simulation.
+    bool monitorImmediateAssumes = false;
 };
 
 struct SimPrepResult {
-    std::string text;                    // Flat, assertion-stripped SV text
-    std::size_t strippedImmediate = 0;   // Immediate assert/assume/cover stripped
-    std::size_t strippedConcurrent = 0;  // Concurrent assert/assume/cover/restrict stripped
-    std::vector<std::string> warnings;   // Non-fatal diagnostics (if any)
-    std::string preprocessCommand;       // Native -E command run (empty for CST-only)
+    std::string text;                             // Flat, assertion-stripped/monitored SV text
+    std::size_t strippedImmediate = 0;            // Immediate assert/assume/cover stripped
+    std::size_t strippedConcurrent = 0;           // Concurrent assert/assume/cover/restrict stripped
+    std::size_t monitoredImmediateAssumes = 0;    // Immediate assumes instrumented into __smart_assume_ok
+    std::vector<std::string> monitoredModules;    // Modules containing an instrumented __smart_assume_ok
+    std::vector<std::string> unmonitoredAssumes;  // Coverage-gap diagnostics (file:line)
+    std::vector<std::string> warnings;            // Non-fatal diagnostics (if any)
+    std::string preprocessCommand;                // Native -E command run (empty for CST-only)
 };
 
 // Strip side-effect-free assertions/assumptions/covers from SystemVerilog text
 // using slang's CST (SyntaxTree + SyntaxRewriter + SyntaxPrinter).
+// When `monitorImmediateAssumes` is true, pure non-deferred immediate `assume`
+// statements in supported procedural blocks are instrumented into a 4-state
+// `__smart_assume_ok` monitor wire (`1'b1` iff `expr` is known and non-zero),
+// while unsupported/deferred/concurrent assumes are stripped and reported in
+// `unmonitoredAssumes`.
 // Rejects syntax errors / parse recovery cleanly (fail-closed with file:line),
 // reparses emitted SV to verify validity, and enforces `sideEffectPolicy`.
 // Throws std::runtime_error on parse error, reparse error, or rejected side effect.
 SimPrepResult stripAssertionsCST(const std::string& svText,
                                  const std::string& virtualName = "sim_input.sv",
-                                 SideEffectPolicy sideEffectPolicy = SideEffectPolicy::Error);
+                                 SideEffectPolicy sideEffectPolicy = SideEffectPolicy::Error,
+                                 bool monitorImmediateAssumes = false);
 
 // Full M1a simulation preparation:
 // 1. Preprocess with the target simulator's native `-E` and relative-include

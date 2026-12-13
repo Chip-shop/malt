@@ -54,6 +54,15 @@ class SyGuSGenerater
         std::vector<std::vector<Value*>> constraints; 
         std::vector<std::vector<Value*>> falseConstraints;
 
+        // Per-trace segment bounds within `constraints` so temporal windows
+        // (i, i + latency) never cross from the end of one trace into the
+        // start of the next independent trace.
+        struct TraceSegment {
+            int start = 0;
+            int length = 0;
+        };
+        std::vector<TraceSegment> positiveSegments;
+
         std::map<int,std::string> comments;
         std::map<int,std::string> falseComments;
 
