@@ -183,47 +183,6 @@ void VerilogChecker::writeVerilogFile()
     const std::string effAssumeMod = assumeModule.empty() ? topModule : assumeModule;
     const std::string effAssumeClk = assumeClock.has_value() ? *assumeClock : clock;
 
-    const auto formatAssumes = [&](const std::vector<std::string>& items, const std::string& clk) {
-        std::ostringstream os;
-        os << "\n";
-        for(const auto& item : items) {
-            os << "    ";
-            if(clk.empty())
-                os << "always_comb assume (" << smart::helper::normalizeUnclockedExpression(item) << ");\n";
-            else
-                os << "assume property (@(posedge " << clk << ") " << item << ");\n";
-        }
-        return os.str();
-    };
-    const auto formatAsserts = [&](const std::vector<std::string>& items,
-                                   const std::string& clk,
-                                   const std::string& lbl) {
-        std::ostringstream os;
-        os << "\n";
-        for(const auto& item : items) {
-            os << "    ";
-            if(clk.empty()) os << "always_comb ";
-            if(!lbl.empty()) os << lbl << ": ";
-            if(clk.empty())
-                os << "assert (" << smart::helper::normalizeUnclockedExpression(item) << ");\n";
-            else
-                os << "assert property (@(posedge " << clk << ") " << item << ");\n";
-        }
-        return os.str();
-    };
-    const auto spliceTwo = [](const std::string& base,
-                              std::size_t offA, const std::string& blkA,
-                              std::size_t offB, const std::string& blkB) {
-        if(offA == offB)
-            return base.substr(0, offA) + blkA + blkB + base.substr(offA);
-        if(offA > offB) {
-            std::string tmp = base.substr(0, offA) + blkA + base.substr(offA);
-            return tmp.substr(0, offB) + blkB + tmp.substr(offB);
-        }
-        std::string tmp = base.substr(0, offB) + blkB + base.substr(offB);
-        return tmp.substr(0, offA) + blkA + tmp.substr(offA);
-    };
-
     smart::emit::CstContext cstCtx;
     cstCtx.files = allDesignFiles.empty() ? std::vector<std::string>{verilogSrcPath} : allDesignFiles;
     cstCtx.defines = defines;
@@ -317,7 +276,8 @@ void VerilogChecker::writeVerilogFile()
                 }
                 const std::size_t off =
                     smart::emit::findModuleEndmoduleOffsetInFileCST(assumeFile, effAssumeMod, cstCtx);
-                const std::string assumeBlk = formatAssumes(assumes, effAssumeClk);
+                const std::string assumeBlk =
+                    smart::emit::formatAssumptionsBlock(assumes, effAssumeClk, false);
                 const std::string injectedAssume =
                     assumeSrc.substr(0, off) + assumeBlk + assumeSrc.substr(off);
                 {
@@ -340,10 +300,13 @@ void VerilogChecker::writeVerilogFile()
     fs::create_directories(targetDir);
     formalFilePath = (targetDir / fs::path(verilogSrcPath).filename()).string();
 
-    const std::string assertBlk = formatAsserts(properties, clock, propertyLabel);
+    const std::string assertBlk =
+        smart::emit::formatAssertionsBlock(properties, clock, propertyLabel);
     const std::string emitted = legacyInjectAssumeInTarget
-        ? spliceTwo(source, legacyAssumeEndOffset, formatAssumes(assumes, effAssumeClk),
-                    legacyTargetEndOffset, assertBlk)
+        ? smart::emit::spliceBlocksAtOffsets(
+              source, legacyAssumeEndOffset,
+              smart::emit::formatAssumptionsBlock(assumes, effAssumeClk, false),
+              legacyTargetEndOffset, assertBlk)
         : (source.substr(0, legacyTargetEndOffset) + assertBlk +
            source.substr(legacyTargetEndOffset));
 

@@ -37,58 +37,10 @@ void writeFileText(const std::string& path, const std::string& text) {
     out.close();
 }
 
-std::string formatAssertionsBlock(const std::vector<std::string>& assertions,
-                                  const std::string& clock,
-                                  const std::string& label) {
-    std::ostringstream injected;
-    injected << "\n";
-    for (const auto& assertion : assertions) {
-        injected << "    ";
-        if (clock.empty()) injected << "always_comb ";
-        if (!label.empty()) injected << label << ": ";
-        if (clock.empty())
-            injected << "assert (" << helper::normalizeUnclockedExpression(assertion) << ");\n";
-        else
-            injected << "assert property (@(posedge " << clock << ") " << assertion << ");\n";
-    }
-    return injected.str();
-}
-
-std::string formatAssumesBlock(const std::vector<std::string>& assumes,
-                               const std::string& clock,
-                               bool withComment) {
-    std::ostringstream injected;
-    injected << "\n";
-    if (withComment) {
-        injected << "    // Active CLI assumptions under which the assertions below were verified:\n";
-    }
-    for (const auto& assume : assumes) {
-        injected << "    ";
-        if (clock.empty())
-            injected << "always_comb assume (" << helper::normalizeUnclockedExpression(assume) << ");\n";
-        else
-            injected << "assume property (@(posedge " << clock << ") " << assume << ");\n";
-    }
-    return injected.str();
-}
-
 std::string insertAtOffset(const std::string& source,
                            std::size_t offset,
                            const std::string& block) {
     return source.substr(0, offset) + block + source.substr(offset);
-}
-
-std::string insertTwoBlocks(const std::string& source,
-                            std::size_t offA, const std::string& blockA,
-                            std::size_t offB, const std::string& blockB) {
-    if (offA == offB)
-        return source.substr(0, offA) + blockA + blockB + source.substr(offA);
-    if (offA > offB) {
-        std::string tmp = insertAtOffset(source, offA, blockA);
-        return insertAtOffset(tmp, offB, blockB);
-    }
-    std::string tmp = insertAtOffset(source, offB, blockB);
-    return insertAtOffset(tmp, offA, blockA);
 }
 
 std::vector<std::string> assembleDesignFiles(const std::string& designFile,
@@ -147,6 +99,54 @@ std::string fileDeclaringModule(const std::vector<std::string>& files,
     return {};
 }
 
+std::string formatAssertionsBlock(const std::vector<std::string>& assertions,
+                                  const std::string& clock,
+                                  const std::string& label) {
+    std::ostringstream injected;
+    injected << "\n";
+    for (const auto& assertion : assertions) {
+        injected << "    ";
+        if (clock.empty()) injected << "always_comb ";
+        if (!label.empty()) injected << label << ": ";
+        if (clock.empty())
+            injected << "assert (" << helper::normalizeUnclockedExpression(assertion) << ");\n";
+        else
+            injected << "assert property (@(posedge " << clock << ") " << assertion << ");\n";
+    }
+    return injected.str();
+}
+
+std::string formatAssumptionsBlock(const std::vector<std::string>& assumes,
+                                   const std::string& clock,
+                                   bool withComment) {
+    std::ostringstream injected;
+    injected << "\n";
+    if (withComment) {
+        injected << "    // Active CLI assumptions under which the assertions below were verified:\n";
+    }
+    for (const auto& assume : assumes) {
+        injected << "    ";
+        if (clock.empty())
+            injected << "always_comb assume (" << helper::normalizeUnclockedExpression(assume) << ");\n";
+        else
+            injected << "assume property (@(posedge " << clock << ") " << assume << ");\n";
+    }
+    return injected.str();
+}
+
+std::string spliceBlocksAtOffsets(const std::string& source,
+                                  std::size_t offA, const std::string& blockA,
+                                  std::size_t offB, const std::string& blockB) {
+    if (offA == offB)
+        return source.substr(0, offA) + blockA + blockB + source.substr(offA);
+    if (offA > offB) {
+        std::string tmp = insertAtOffset(source, offA, blockA);
+        return insertAtOffset(tmp, offB, blockB);
+    }
+    std::string tmp = insertAtOffset(source, offB, blockB);
+    return insertAtOffset(tmp, offA, blockA);
+}
+
 std::string injectAssertions(const std::string& source, const std::string& top,
                              const std::vector<std::string>& assertions,
                              const std::string& clock, const std::string& label,
@@ -162,7 +162,7 @@ std::string injectAssumptions(const std::string& source, const std::string& top,
                               const CstContext& ctx) {
     if (assumes.empty()) return source;
     const std::size_t endmodule = findModuleEndmoduleOffsetCST(source, top, ctx);
-    return insertAtOffset(source, endmodule, formatAssumesBlock(assumes, clock, false));
+    return insertAtOffset(source, endmodule, formatAssumptionsBlock(assumes, clock, false));
 }
 
 std::vector<CheckResult> checkAssertions(const std::string& designFile,
@@ -309,7 +309,7 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
         const fs::path origFilename = fs::path(actualDesignFile).filename();
 
         if (!fallbackOpts.assumes.empty()) {
-            assumeBlock = formatAssumesBlock(fallbackOpts.assumes, assumeClock, false);
+            assumeBlock = formatAssumptionsBlock(fallbackOpts.assumes, assumeClock, false);
             if (assumeModule == targetModule) {
                 injectAssumeInTargetFile = true;
                 assumeEndOffset = targetEndOffset;
@@ -360,29 +360,14 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
                 }
             }
         }
-
-        // Verify parity at the exact candidate directory/filename layout (cand_0/<origFilename>).
-        // Each worker uses cand_<i>/<origFilename>, an empty private subdir holding only
-        // <origFilename>, so candidate filenames never collide with relative includes.
-        const fs::path firstCandDir = privateScratch / "cand_0";
-        fs::create_directories(firstCandDir);
-        const fs::path firstCandidate = firstCandDir / origFilename;
-        writeFileText(firstCandidate.string(), source);
-        std::string parityErr;
-        if (!helper::verifyLegacyRelocationParity(
-                fallbackOpts.ebmc, actualDesignFile, firstCandidate.string(),
-                fallbackOpts.defines, origIncludeDirs, fallbackOpts.includeDirs,
-                hasEarlierFiles, fallbackOpts.timeoutSeconds, &parityErr)) {
-            std::error_code ignored;
-            fs::remove_all(privateScratch, ignored);
-            return makeAllError(assertions, parityErr);
-        }
     } catch (const std::exception& e) {
         std::error_code ignored;
         fs::remove_all(privateScratch, ignored);
         return makeAllError(assertions, e.what());
     }
 
+    const auto origIncludeDirs = options.includeDirs;
+    const bool hasEarlierFiles = fallbackOpts.designFileIndex > 0;
     const auto label = helper::freshPropertyLabel(source, fallbackOpts.extraFiles);
     const fs::path origFilename = fs::path(actualDesignFile).filename();
 
@@ -399,16 +384,35 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
                 result.assertion = assertions[index];
 
                 const auto start = std::chrono::steady_clock::now();
-                const fs::path candDir = privateScratch / ("cand_" + std::to_string(index));
+                // Each candidate runs in its own isolated parent directory (`iso_<i>/cand/<origFilename>`)
+                // and verifies `ebmc --preprocess` parity on that exact path before splicing.
+                const fs::path isoRoot = privateScratch / ("iso_" + std::to_string(index));
+                const fs::path candDir = isoRoot / "cand";
                 std::error_code dirEc;
                 fs::create_directories(candDir, dirEc);
                 const auto candidate = (candDir / origFilename).string();
                 try {
+                    writeFileText(candidate, source);
+                    std::string parityErr;
+                    if (!helper::verifyLegacyRelocationParity(
+                            fallbackOpts.ebmc, actualDesignFile, candidate,
+                            fallbackOpts.defines, origIncludeDirs, fallbackOpts.includeDirs,
+                            hasEarlierFiles, fallbackOpts.timeoutSeconds, &parityErr)) {
+                        result.status = CheckStatus::Error;
+                        result.detail = parityErr;
+                        result.seconds = std::chrono::duration<double>(
+                                             std::chrono::steady_clock::now() - start)
+                                             .count();
+                        std::error_code ignored;
+                        fs::remove_all(isoRoot, ignored);
+                        continue;
+                    }
+
                     const std::string assertBlock =
                         formatAssertionsBlock({assertions[index]}, fallbackOpts.clock, label);
                     const std::string emitted = injectAssumeInTargetFile
-                        ? insertTwoBlocks(source, assumeEndOffset, assumeBlock,
-                                          targetEndOffset, assertBlock)
+                        ? spliceBlocksAtOffsets(source, assumeEndOffset, assumeBlock,
+                                                targetEndOffset, assertBlock)
                         : insertAtOffset(source, targetEndOffset, assertBlock);
                     writeFileText(candidate, emitted);
 
@@ -426,7 +430,7 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
 
                 if (result.status == CheckStatus::Verified) {
                     std::error_code error;
-                    fs::remove_all(candDir, error);
+                    fs::remove_all(isoRoot, error);
                 }
             }
         });
@@ -514,19 +518,19 @@ void writeAssertionFile(const std::string& designFile, const std::string& output
     std::string body = source;
     if (assumesInTop) {
         const std::size_t topEnd = findModuleEndmoduleOffsetInFileCST(designFile, top, effectiveCtx);
-        std::string combined = formatAssumesBlock(assumes, effectiveAssumeClock, true);
+        std::string combined = formatAssumptionsBlock(assumes, effectiveAssumeClock, true);
         if (!assertions.empty())
             combined += formatAssertionsBlock(assertions, clock, {});
         body = insertAtOffset(source, topEnd, combined);
     } else if (assumesInSameFileOtherModule) {
         const std::size_t assumeEnd =
             findModuleEndmoduleOffsetInFileCST(designFile, assumeModule, effectiveCtx);
-        const std::string assumeBlock = formatAssumesBlock(assumes, effectiveAssumeClock, true);
+        const std::string assumeBlock = formatAssumptionsBlock(assumes, effectiveAssumeClock, true);
         if (!assertions.empty()) {
             const std::size_t topEnd =
                 findModuleEndmoduleOffsetInFileCST(designFile, top, effectiveCtx);
             const std::string assertBlock = formatAssertionsBlock(assertions, clock, {});
-            body = insertTwoBlocks(source, assumeEnd, assumeBlock, topEnd, assertBlock);
+            body = spliceBlocksAtOffsets(source, assumeEnd, assumeBlock, topEnd, assertBlock);
         } else {
             body = insertAtOffset(source, assumeEnd, assumeBlock);
         }

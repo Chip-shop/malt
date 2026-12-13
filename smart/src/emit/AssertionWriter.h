@@ -68,6 +68,18 @@ std::string fileDeclaringModule(const std::vector<std::string>& files,
                                 const std::string& name,
                                 const CstContext& ctx = {});
 
+std::string formatAssertionsBlock(const std::vector<std::string>& assertions,
+                                  const std::string& clock,
+                                  const std::string& label = {});
+
+std::string formatAssumptionsBlock(const std::vector<std::string>& assumes,
+                                   const std::string& clock,
+                                   bool withComment = false);
+
+std::string spliceBlocksAtOffsets(const std::string& source,
+                                  std::size_t offA, const std::string& blockA,
+                                  std::size_t offB, const std::string& blockB);
+
 std::string injectAssertions(const std::string& source, const std::string& top,
                              const std::vector<std::string>& assertions,
                              const std::string& clock, const std::string& label = {},

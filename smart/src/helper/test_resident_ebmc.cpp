@@ -577,7 +577,35 @@ void testLegacyBasenameCollisionAndDirectVerilogChecker(const fs::path& root) {
               "legacy mode on foo.sv with `include \"foo_check0.sv\" avoids candidate-name collision");
     }
 
-    // 10b. Direct legacy VerilogChecker with sibling cfg.vh and NO -I
+    // 10b. Two-property `../cand_1/foo.sv` control in legacy mode (parallel jobs=2):
+    //      each candidate runs in isolated iso_<i>/cand/foo.sv with exact-path parity.
+    {
+        const auto rtlRoot = root / "legacy_cand1_collide";
+        const auto scratchDir = rtlRoot / "scratch";
+        writeText(rtlRoot / "cand_1" / "foo.sv", "`define CAND1_VAL 4'd1\n");
+        const auto fooFile = rtlRoot / "cand_0" / "foo.sv";
+        writeText(fooFile,
+                  "`include \"../cand_1/foo.sv\"\n"
+                  "module cand1_top(input clk, output [3:0] y);\n"
+                  "  assign y = `CAND1_VAL;\n"
+                  "endmodule\n");
+
+        CheckOptions opts;
+        opts.topModule = "cand1_top";
+        opts.clock = "clk";
+        opts.unbounded = true;
+        opts.jobs = 2;
+        opts.scratchDir = scratchDir.string();
+        opts.legacyOutput = true;
+
+        const auto results = checkAssertions(fooFile.string(), {"y == 4'd1", "y == 4'd0"}, opts);
+        check(results.size() == 2 &&
+                  results[0].status == CheckStatus::Verified &&
+                  results[1].status != CheckStatus::Verified,
+              "legacy mode on ../cand_1/foo.sv isolates candidates and proves y==1 while rejecting y==0");
+    }
+
+    // 10c. Direct legacy VerilogChecker with sibling cfg.vh and NO -I
     {
         const auto rtlDir = root / "legacy_vc_sibling" / "rtl";
         const auto scratchDir = root / "legacy_vc_sibling" / "scratch";
