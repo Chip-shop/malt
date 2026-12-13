@@ -408,36 +408,35 @@ $enddefinitions $end
           "v3-P2 Module (SMT) never drops __V* user signals while still excluding __smart_assume_ok");
     delete smtSigs;
 
-    // v4-P2: Frontend-declared signals wired BEFORE Blocks::candidateVariables
-    // preserve both top-level lowercase `__Vvalid` AND hierarchical child
-    // `u0.__Vvalid`, while Verilator internal `__Vclklast__TOP__clk` is still excluded.
-    const auto v4Dir = root / "v4_p2_blocks";
-    const auto svPath = v4Dir / "vvalid_hier.sv";
-    writeFile(svPath, R"sv(
+    // v5-P2: Prepared-design declaredSignals from SimPrep (including active
+    // named generate blocks) wired into Blocks::candidateVariables with exact
+    // qualified matching: distinct top (`__Vtop`), child (`u0.__Vchild`), and
+    // active named generate block (`g.__Vgen`) all survive, while Verilator
+    // internals (`__Vclklast__TOP__clk`, `u0.__Vclklast__TOP__clk`) and an
+    // undeclared `u0.__Vtop` (testing exact qualified matching!) are excluded.
+    const auto v5Dir = root / "v5_p2_blocks";
+    const std::string v5Sv = R"sv(
 module vvalid_child(input logic clk, input logic a, output logic q);
-  logic __Vvalid;
+  logic __Vchild;
   always @(posedge clk) begin
-    __Vvalid <= a;
-    q <= __Vvalid;
+    __Vchild <= a;
+    q <= __Vchild;
   end
 endmodule
 module vvalid_top(input logic clk, input logic a, output logic y);
-  logic __Vvalid;
-  always @(posedge clk) __Vvalid <= a;
-  vvalid_child u0(.clk(clk), .a(__Vvalid), .q(y));
+  logic __Vtop;
+  always @(posedge clk) __Vtop <= a;
+  if (1) begin : g
+    wire __Vgen = a;
+  end
+  vvalid_child u0(.clk(clk), .a(__Vtop), .q(y));
 endmodule
-)sv");
-    smart::frontend::FrontendOptions fopts;
-    fopts.autoDiscoverSiblings = false;
-    std::vector<smart::frontend::ElaboratedInstance> insts;
-    const auto info = smart::frontend::parseModuleFile(svPath.string(), "vvalid_top", fopts, &insts);
-
+)sv";
+    const auto prepRes = smart::simgen::stripAssertionsCST(
+        v5Sv, "vvalid_hier.sv", SideEffectPolicy::Error, true, "vvalid_top");
     std::set<std::string> flatDeclared;
-    for (const auto& p : info.ports) flatDeclared.insert(p.name);
-    for (const auto& v : info.variables) flatDeclared.insert(v.name);
-    std::set<std::string> hierDeclared = flatDeclared;
-    for (const auto& inst : insts) {
-        for (const auto& sig : inst.signals) hierDeclared.insert(inst.path + "." + sig);
+    for (const auto& sig : prepRes.declaredSignals) {
+        if (sig.find('.') == std::string::npos) flatDeclared.insert(sig);
     }
 
     const char* kHierLowerVcd = R"(
@@ -447,15 +446,19 @@ $scope module TOP $end
   $var wire 1 ! clk $end
   $var wire 1 " a $end
   $var wire 1 # y $end
-  $var wire 1 $ __Vvalid $end
+  $var wire 1 $ __Vtop $end
   $var wire 1 % __Vclklast__TOP__clk $end
   $var wire 1 & __smart_assume_ok $end
+  $scope module g $end
+   $var wire 1 ' __Vgen $end
+  $upscope $end
   $scope module u0 $end
-   $var wire 1 ' clk $end
-   $var wire 1 ( a $end
-   $var wire 1 ) q $end
-   $var wire 1 * __Vvalid $end
-   $var wire 1 + __Vclklast__TOP__clk $end
+   $var wire 1 ( clk $end
+   $var wire 1 ) a $end
+   $var wire 1 * q $end
+   $var wire 1 + __Vchild $end
+   $var wire 1 , __Vtop $end
+   $var wire 1 - __Vclklast__TOP__clk $end
   $upscope $end
  $upscope $end
 $upscope $end
@@ -469,35 +472,41 @@ $enddefinitions $end
 1&
 1'
 1(
-0)
-1*
-0+
+1)
+0*
+1+
+0,
+0-
 #5
 0!
-0'
+0(
 )";
-    const auto simDir = v4Dir / "sim_results";
+    const auto simDir = v5Dir / "sim_results";
     writeFile(simDir / "sim1.vcd", kHierLowerVcd);
 
     const auto flatCand =
         smart::pipeline::candidateVariables("vvalid_top", simDir.string(), false, flatDeclared);
-    check(std::find(flatCand.names.begin(), flatCand.names.end(), "__Vvalid") !=
+    check(std::find(flatCand.names.begin(), flatCand.names.end(), "__Vtop") !=
                   flatCand.names.end() &&
               std::find(flatCand.names.begin(), flatCand.names.end(), "__Vclklast__TOP__clk") ==
                   flatCand.names.end(),
-          "v4-P2 flat Blocks::candidateVariables preserves frontend-declared __Vvalid and excludes __Vclklast");
+          "v5-P2 flat Blocks::candidateVariables preserves prepared-design __Vtop and excludes __Vclklast");
 
-    const auto hierCand =
-        smart::pipeline::candidateVariables("vvalid_top", simDir.string(), true, hierDeclared);
-    check(std::find(hierCand.names.begin(), hierCand.names.end(), "__Vvalid") !=
+    const auto hierCand = smart::pipeline::candidateVariables(
+        "vvalid_top", simDir.string(), true, prepRes.declaredSignals);
+    check(std::find(hierCand.names.begin(), hierCand.names.end(), "__Vtop") !=
                   hierCand.names.end() &&
-              std::find(hierCand.names.begin(), hierCand.names.end(), "u0.__Vvalid") !=
+              std::find(hierCand.names.begin(), hierCand.names.end(), "u0.__Vchild") !=
+                  hierCand.names.end() &&
+              std::find(hierCand.names.begin(), hierCand.names.end(), "g.__Vgen") !=
+                  hierCand.names.end() &&
+              std::find(hierCand.names.begin(), hierCand.names.end(), "u0.__Vtop") ==
                   hierCand.names.end() &&
               std::find(hierCand.names.begin(), hierCand.names.end(), "__Vclklast__TOP__clk") ==
                   hierCand.names.end() &&
               std::find(hierCand.names.begin(), hierCand.names.end(),
                         "u0.__Vclklast__TOP__clk") == hierCand.names.end(),
-          "v4-P2 hierarchical Blocks::candidateVariables preserves u0.__Vvalid and excludes __Vclklast");
+          "v5-P2 hierarchical Blocks::candidateVariables preserves __Vtop, u0.__Vchild, g.__Vgen and excludes undeclared u0.__Vtop and __Vclklast");
 }
 
 // ---------------------------------------------------------------------------

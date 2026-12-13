@@ -324,6 +324,7 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
     SimResult result;
     result.monitoredImmediateAssumes = prepared.monitoredImmediateAssumes;
     result.unmonitoredAssumes = prepared.unmonitoredAssumes;
+    result.declaredSignals = prepared.declaredSignals;
     int exitCode = 0;
 
     std::ostringstream compile;

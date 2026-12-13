@@ -417,12 +417,14 @@ ExitCode Pipeline::run(RunSummary& summary) {
     say("[" + timestamp() + "] simulating " + std::to_string(harness.traces) +
         " traces x " + std::to_string(harness.cycles) + " cycles with " +
         simulatorName + ", " + policyName + " stimulus");
+    std::set<std::string> simDeclaredSignals;
     try {
         // Pass the original design file paths to simulation preparation so
         // native `-E` resolves relative includes beside each source file.
         // The formal EBMC path still reads workdirDesign (untouched for M1b).
         const auto sim = simgen::runSimulations(info, designFiles, work.root(),
                                                 work.simResultsDir(), harness);
+        simDeclaredSignals = sim.declaredSignals;
         for (const auto& gap : sim.unmonitoredAssumes)
             say("note: " + gap);
 
@@ -488,20 +490,24 @@ ExitCode Pipeline::run(RunSummary& summary) {
         options_.getBool("hierarchical") && mineModule == top;
     std::set<std::string> declaredSignals;
     if (mineModule == top) {
-        for (const auto& port : info.ports) declaredSignals.insert(port.name);
-        for (const auto& var : info.variables) declaredSignals.insert(var.name);
         if (hierarchical) {
-            for (const auto& inst : instances) {
-                for (const auto& sig : inst.signals) {
-                    declaredSignals.insert(inst.path + "." + sig);
-                }
+            declaredSignals = simDeclaredSignals;
+        } else {
+            for (const auto& sig : simDeclaredSignals) {
+                if (sig.find('.') == std::string::npos) declaredSignals.insert(sig);
             }
         }
     } else {
-        for (const auto& inst : instances) {
-            if (mineModule == top + "." + inst.path || mineModule == inst.path) {
-                for (const auto& sig : inst.signals) declaredSignals.insert(sig);
-                break;
+        std::string prefix;
+        if (mineModule.rfind(top + ".", 0) == 0) {
+            prefix = mineModule.substr(top.size() + 1) + ".";
+        } else {
+            prefix = mineModule + ".";
+        }
+        for (const auto& sig : simDeclaredSignals) {
+            if (sig.rfind(prefix, 0) == 0) {
+                const std::string local = sig.substr(prefix.size());
+                if (local.find('.') == std::string::npos) declaredSignals.insert(local);
             }
         }
     }

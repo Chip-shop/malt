@@ -12,6 +12,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -179,6 +180,7 @@ struct SimResult {
     FuzzOutcome fuzz;                   // empty unless the fuzz policy ran
     std::size_t monitoredImmediateAssumes = 0;
     std::vector<std::string> unmonitoredAssumes;
+    std::set<std::string> declaredSignals;
 };
 
 // Thrown when a tool the harness needs is not on PATH — distinct from a

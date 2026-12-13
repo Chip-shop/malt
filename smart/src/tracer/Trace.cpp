@@ -132,10 +132,8 @@ bool Trace::isExcludedInternalSignal(const std::string& rawName,
                                      const std::string& qualifiedName) {
     if (isAssumeMonitorSignal(rawName)) return true;
     if (!declaredSignals.empty()) {
-        if ((!qualifiedName.empty() && declaredSignals.count(qualifiedName) > 0) ||
-            declaredSignals.count(rawName) > 0) {
-            return false;
-        }
+        const std::string& key = qualifiedName.empty() ? rawName : qualifiedName;
+        if (declaredSignals.count(key) > 0) return false;
     }
     // Exclude undeclared Verilator internal `__V*` signals that may appear
     // when `--trace-underscore` is enabled for M2 monitor tracing.

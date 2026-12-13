@@ -2,6 +2,7 @@
 #define SMART_SIMGEN_SIMPREP_H
 
 #include <cstddef>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -41,7 +42,8 @@ struct SimPrepResult {
     std::size_t monitoredImmediateAssumes = 0;    // Immediate assumes instrumented into __smart_assume_ok
     std::vector<std::string> monitoredModules;    // Modules containing an instrumented __smart_assume_ok
     std::vector<std::string> monitorInstancePaths; // Exact SV hierarchical refs below topModule to __smart_assume_ok
-    std::vector<std::string> unmonitoredAssumes;  // Coverage-gap diagnostics (file:line)
+    std::set<std::string> declaredSignals;         // Dotted relative paths of all declared RTL signals below topModule
+    std::vector<std::string> unmonitoredAssumes;   // Coverage-gap diagnostics (file:line)
     std::vector<std::string> warnings;            // Non-fatal diagnostics (if any)
     std::string preprocessCommand;                // Native -E command run (empty for CST-only)
 };

@@ -7,6 +7,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -861,22 +862,42 @@ bool hasLineDirectives(std::string_view text) {
     return false;
 }
 
+bool isInternalAssumeName(std::string_view name) {
+    return name == "__smart_assume_ok" || name.rfind("__smart_assume_site_", 0) == 0;
+}
+
 std::string joinSvRef(const std::string& prefix, const std::string& seg) {
     return prefix.empty() ? seg : prefix + "." + seg;
 }
 
-void collectElaboratedMonitors(const slang::ast::Scope& scope,
-                               const std::string& refPrefix,
-                               std::vector<std::string>& out);
+void collectElaboratedHierarchy(const slang::ast::Scope& scope,
+                                const std::string& dotPrefix,
+                                const std::string& refPrefix,
+                                bool collectMonitors,
+                                std::vector<std::string>& monitorPaths,
+                                std::set<std::string>& declaredSignals);
 
-void visitMonitorMember(const slang::ast::Symbol& member,
-                        const std::string& refPrefix,
-                        std::vector<std::string>& out) {
+void visitElaboratedMember(const slang::ast::Symbol& member,
+                           const std::string& dotPrefix,
+                           const std::string& refPrefix,
+                           bool collectMonitors,
+                           std::vector<std::string>& monitorPaths,
+                           std::set<std::string>& declaredSignals) {
     using namespace slang::ast;
     switch (member.kind) {
+        case SymbolKind::Port:
+        case SymbolKind::Variable:
+        case SymbolKind::Net: {
+            const std::string_view name = member.name;
+            if (!name.empty() && !isInternalAssumeName(name)) {
+                declaredSignals.insert(joinSvRef(dotPrefix, std::string(name)));
+            }
+            break;
+        }
         case SymbolKind::Instance: {
             const auto& inst = member.as<InstanceSymbol>();
             if (!inst.isModule()) return;
+            std::string segDot;
             std::string segRef;
             if (!inst.arrayPath.empty()) {
                 SmallVector<ConstantRange, 8> dims;
@@ -888,21 +909,28 @@ void visitMonitorMember(const slang::ast::Symbol& member,
                         static_cast<int32_t>(inst.arrayPath[i]) + dims[i].lower();
                     idxSuffix += "[" + std::to_string(svIdx) + "]";
                 }
+                segDot = baseName + idxSuffix;
                 segRef = frontend::escapedIdentifier(baseName) + idxSuffix;
             } else {
-                segRef = frontend::escapedIdentifier(std::string(inst.name));
+                segDot = std::string(inst.name);
+                segRef = frontend::escapedIdentifier(segDot);
             }
+            const std::string fullDot = joinSvRef(dotPrefix, segDot);
             const std::string fullRef = joinSvRef(refPrefix, segRef);
-            if (inst.body.find("__smart_assume_ok") != nullptr) {
-                out.push_back(fullRef + ".__smart_assume_ok");
+            if (collectMonitors && inst.body.find("__smart_assume_ok") != nullptr) {
+                monitorPaths.push_back(fullRef + ".__smart_assume_ok");
             }
-            collectElaboratedMonitors(inst.body, fullRef, out);
+            collectElaboratedHierarchy(inst.body, fullDot, fullRef, collectMonitors,
+                                       monitorPaths, declaredSignals);
             break;
         }
         case SymbolKind::InstanceArray: {
             const auto& arr = member.as<InstanceArraySymbol>();
             for (const auto* elem : arr.elements) {
-                if (elem) visitMonitorMember(*elem, refPrefix, out);
+                if (elem) {
+                    visitElaboratedMember(*elem, dotPrefix, refPrefix, collectMonitors,
+                                          monitorPaths, declaredSignals);
+                }
             }
             break;
         }
@@ -913,9 +941,11 @@ void visitMonitorMember(const slang::ast::Symbol& member,
                 if (!entry || entry->isUninstantiated) continue;
                 std::string idx;
                 if (entry->arrayIndex) idx = entry->arrayIndex->toString();
+                const std::string fullDot = joinSvRef(dotPrefix, extName + "[" + idx + "]");
                 const std::string fullRef = joinSvRef(
                     refPrefix, frontend::escapedIdentifier(extName) + "[" + idx + "]");
-                collectElaboratedMonitors(*entry, fullRef, out);
+                collectElaboratedHierarchy(*entry, fullDot, fullRef, collectMonitors,
+                                           monitorPaths, declaredSignals);
             }
             break;
         }
@@ -923,10 +953,13 @@ void visitMonitorMember(const slang::ast::Symbol& member,
             const auto& gen = member.as<GenerateBlockSymbol>();
             if (gen.isUninstantiated) return;
             const std::string extName = gen.getExternalName();
+            const std::string fullDot =
+                extName.empty() ? dotPrefix : joinSvRef(dotPrefix, extName);
             const std::string fullRef =
                 extName.empty() ? refPrefix
                                 : joinSvRef(refPrefix, frontend::escapedIdentifier(extName));
-            collectElaboratedMonitors(gen, fullRef, out);
+            collectElaboratedHierarchy(gen, fullDot, fullRef, collectMonitors,
+                                       monitorPaths, declaredSignals);
             break;
         }
         default:
@@ -934,19 +967,25 @@ void visitMonitorMember(const slang::ast::Symbol& member,
     }
 }
 
-void collectElaboratedMonitors(const slang::ast::Scope& scope,
-                               const std::string& refPrefix,
-                               std::vector<std::string>& out) {
+void collectElaboratedHierarchy(const slang::ast::Scope& scope,
+                                const std::string& dotPrefix,
+                                const std::string& refPrefix,
+                                bool collectMonitors,
+                                std::vector<std::string>& monitorPaths,
+                                std::set<std::string>& declaredSignals) {
     for (const auto& member : scope.members()) {
-        visitMonitorMember(member, refPrefix, out);
+        visitElaboratedMember(member, dotPrefix, refPrefix, collectMonitors,
+                              monitorPaths, declaredSignals);
     }
 }
 
-std::vector<std::string> discoverMonitorInstancePaths(
+void discoverPreparedHierarchy(
     const std::shared_ptr<SyntaxTree>& reparsed,
-    const std::string& topModule) {
-    std::vector<std::string> paths;
-    if (topModule.empty()) return paths;
+    const std::string& topModule,
+    bool collectMonitors,
+    std::vector<std::string>& monitorPaths,
+    std::set<std::string>& declaredSignals) {
+    if (topModule.empty()) return;
 
     slang::ast::CompilationOptions compOpts;
     compOpts.topModules.emplace(topModule);
@@ -962,13 +1001,13 @@ std::vector<std::string> discoverMonitorInstancePaths(
             break;
         }
     }
-    if (topInst == nullptr) return paths;
+    if (topInst == nullptr) return;
 
-    if (topInst->body.find("__smart_assume_ok") != nullptr) {
-        paths.push_back("__smart_assume_ok");
+    if (collectMonitors && topInst->body.find("__smart_assume_ok") != nullptr) {
+        monitorPaths.push_back("__smart_assume_ok");
     }
-    collectElaboratedMonitors(topInst->body, "", paths);
-    return paths;
+    collectElaboratedHierarchy(topInst->body, "", "", collectMonitors,
+                               monitorPaths, declaredSignals);
 }
 
 }  // namespace
@@ -1051,8 +1090,11 @@ SimPrepResult stripAssertionsCST(const std::string& svText,
         throw std::runtime_error("simprep verification failed: " + remaining.firstRemaining);
     }
 
-    if (monitorImmediateAssumes && !result.monitoredModules.empty() && !topModule.empty()) {
-        result.monitorInstancePaths = discoverMonitorInstancePaths(reparsed, topModule);
+    if (!topModule.empty()) {
+        const bool collectMonitors =
+            monitorImmediateAssumes && !result.monitoredModules.empty();
+        discoverPreparedHierarchy(reparsed, topModule, collectMonitors,
+                                  result.monitorInstancePaths, result.declaredSignals);
     }
 
     return result;
