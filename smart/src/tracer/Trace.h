@@ -1,6 +1,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 #include <mutex>
 #include "VCDFile.hpp"
 #include "VCDValue.hpp"
@@ -26,7 +27,8 @@ class   Trace{
         // nothing below the mined scope is visible.
         Trace(TraceType type, std::string path, std::string hierarchyRoot = "",
               std::string exactScope = "", std::string clockName = "",
-              std::string topScope = "");
+              std::string topScope = "",
+              std::set<std::string> declaredSignals = {});
 
         ~Trace();
         
@@ -50,10 +52,13 @@ class   Trace{
         bool hadAssumeViolation() const { return assumeViolated; }
 
         // Returns true for SimPrep M2 monitor signals (__smart_assume_ok and
-        // __smart_assume_site_<N>) or Verilator internal __V* signals that
-        // must never enter synthesis candidates.
+        // __smart_assume_site_<N>) or undeclared Verilator internal __V*
+        // signals that must never enter synthesis candidates. Declared user
+        // RTL signals (e.g. __VALUE) are preserved.
         static bool isAssumeMonitorSignal(const std::string& name);
-        static bool isExcludedInternalSignal(const std::string& name);
+        static bool isExcludedInternalSignal(
+            const std::string& name,
+            const std::set<std::string>& declaredSignals = {});
 
     private:
         //variables:
@@ -70,6 +75,7 @@ class   Trace{
         std::string exactScope;  // Select one fully qualified instance, excluding simulator wrappers.
         std::string clockName;   // Explicit top-level harness sampling clock (empty = combinational).
         std::string topScope;    // Top-level DUT scope name for clock & unified monitor discovery.
+        std::set<std::string> declaredSignals;  // Optional declared RTL signal names to preserve.
 
         int valueLength = 0;
         int validCycles = 0;

@@ -169,9 +169,18 @@ void SyGuSGenerater::addConstraintComments(std::string comment,bool isTrueConstr
 
 bool SyGuSGenerater::hasUsablePositiveExamples(int latency) const
 {
-    if (latency < 0) return false;
+    if (latency < 0 || constraints.empty() || constraints[0].empty()) return false;
+    if (latency == 0) return !positiveSegments.empty();
+    // Match printLTLSygusPath / createLTLConstraint: an LTL window (i, i + latency)
+    // is usable iff both endpoints are fully defined (no X/Z/unknown values).
     for (const auto& seg : positiveSegments) {
-        if (seg.length > latency) return true;
+        for (int offset = 0; offset + latency < seg.length; ++offset) {
+            const int i = seg.start + offset;
+            if (checkConstraintsDefined(i, true) &&
+                checkConstraintsDefined(i + latency, true)) {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -951,7 +960,7 @@ std::string SyGuSGenerater::createKeyGrammar(int latency)
     return trueGrammar;
 }
 
-bool SyGuSGenerater::checkConstraintsDefined(int index,bool trueConstrains)
+bool SyGuSGenerater::checkConstraintsDefined(int index,bool trueConstrains) const
 {   
     if(trueConstrains){
         for(auto &constraint : constraints){

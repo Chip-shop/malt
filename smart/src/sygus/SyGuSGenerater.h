@@ -102,7 +102,7 @@ class SyGuSGenerater
         // Render one `(inv ...)` argument list, filling undefined values with
         // concrete zeros instead of disqualifying the whole constraint.
         std::string renderArguments(const std::vector<std::vector<Value*>>&, int) const;
-        bool checkConstraintsDefined(int,bool);
+        bool checkConstraintsDefined(int,bool) const;
         // Which `inv` arguments a grammar term can depend on, in argument
         // order (signals, then their next-state copies for latency > 0).
         std::vector<bool> readableArguments(int latency) const;

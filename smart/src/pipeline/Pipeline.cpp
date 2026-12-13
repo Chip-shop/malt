@@ -387,13 +387,11 @@ ExitCode Pipeline::run(RunSummary& summary) {
 
     // Use the width of each elaborated instance, including parameter overrides.
     if (useVerilator) {
-        for (const auto& instance : instances) {
-            harness.hierInstances.emplace_back(instance.module, instance.reference);
+        for (const auto& instance : instances)
             for (const auto& reg : instance.freeRegs)
                 harness.hierFreeRegs.push_back(
                     {reg.kind, reg.width,
                      instance.reference + "." + frontend::escapedIdentifier(reg.name), reg.name});
-        }
     }
     if (!harness.hierFreeRegs.empty())
         say("[" + timestamp() + "] driving " +

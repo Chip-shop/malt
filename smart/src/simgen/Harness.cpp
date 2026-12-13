@@ -300,22 +300,11 @@ SimResult runSimulations(const frontend::ModuleInfo& info,
     prepOpts.defines = options.defines;
     prepOpts.includeDirs = options.includeDirs;
     prepOpts.monitorImmediateAssumes = options.monitorImmediateAssumes;
+    prepOpts.topModule = info.top;
     const auto prepared = prepareSimulationDesign(designFiles, simSrcDir.string(), prepOpts);
 
-    if (options.monitorImmediateAssumes && !prepared.monitoredModules.empty()) {
-        auto isMonitored = [&](const std::string& modName) {
-            return std::find(prepared.monitoredModules.begin(),
-                             prepared.monitoredModules.end(),
-                             modName) != prepared.monitoredModules.end();
-        };
-        if (isMonitored(info.top)) {
-            options.assumeMonitorRefs.push_back("__smart_assume_ok");
-        }
-        for (const auto& inst : options.hierInstances) {
-            if (isMonitored(inst.first)) {
-                options.assumeMonitorRefs.push_back(inst.second + ".__smart_assume_ok");
-            }
-        }
+    if (options.monitorImmediateAssumes) {
+        options.assumeMonitorRefs = prepared.monitorInstancePaths;
     }
 
     const auto simDesignPath = simSrcDir / "sim_design.sv";

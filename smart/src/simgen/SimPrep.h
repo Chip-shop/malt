@@ -29,6 +29,9 @@ struct SimPrepOptions {
     // stripping them. Defaults to false for direct strip-only callers;
     // HarnessOptions enables it by default for simulation.
     bool monitorImmediateAssumes = false;
+    // Top module name for elaborating the prepared simulation design to
+    // discover exact hierarchical `__smart_assume_ok` monitor instance paths.
+    std::string topModule;
 };
 
 struct SimPrepResult {
@@ -37,6 +40,7 @@ struct SimPrepResult {
     std::size_t strippedConcurrent = 0;           // Concurrent assert/assume/cover/restrict stripped
     std::size_t monitoredImmediateAssumes = 0;    // Immediate assumes instrumented into __smart_assume_ok
     std::vector<std::string> monitoredModules;    // Modules containing an instrumented __smart_assume_ok
+    std::vector<std::string> monitorInstancePaths; // Exact SV hierarchical refs below topModule to __smart_assume_ok
     std::vector<std::string> unmonitoredAssumes;  // Coverage-gap diagnostics (file:line)
     std::vector<std::string> warnings;            // Non-fatal diagnostics (if any)
     std::string preprocessCommand;                // Native -E command run (empty for CST-only)
@@ -56,7 +60,8 @@ struct SimPrepResult {
 SimPrepResult stripAssertionsCST(const std::string& svText,
                                  const std::string& virtualName = "sim_input.sv",
                                  SideEffectPolicy sideEffectPolicy = SideEffectPolicy::Error,
-                                 bool monitorImmediateAssumes = false);
+                                 bool monitorImmediateAssumes = false,
+                                 const std::string& topModule = "");
 
 // Full M1a simulation preparation:
 // 1. Preprocess with the target simulator's native `-E` and relative-include

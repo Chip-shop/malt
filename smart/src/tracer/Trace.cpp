@@ -127,11 +127,21 @@ bool Trace::isAssumeMonitorSignal(const std::string& name) {
     return false;
 }
 
-bool Trace::isExcludedInternalSignal(const std::string& name) {
+bool Trace::isExcludedInternalSignal(const std::string& name,
+                                     const std::set<std::string>& declaredSignals) {
     if (isAssumeMonitorSignal(name)) return true;
-    // Exclude Verilator internal `__V*` signals that may appear when
-    // `--trace-underscore` is enabled for M2 monitor tracing.
-    if (name.rfind("__V", 0) == 0) return true;
+    if (!declaredSignals.empty() && declaredSignals.count(name) > 0) return false;
+    // Exclude undeclared Verilator internal `__V*` signals that may appear
+    // when `--trace-underscore` is enabled for M2 monitor tracing.
+    // When `declaredSignals` is provided, any undeclared `__V*` is excluded;
+    // otherwise only Verilator's `__V[a-z_]*` naming convention (e.g.
+    // `__Vcellinp__*`, `__Vclklast__*`, `__Vtrigprevexpr_*`) is excluded so
+    // real user RTL signals like `__VALUE` are preserved.
+    if (name.rfind("__V", 0) == 0 && name.size() > 3) {
+        if (!declaredSignals.empty()) return true;
+        const unsigned char c = static_cast<unsigned char>(name[3]);
+        if (std::islower(c) != 0 || c == '_') return true;
+    }
     return false;
 }
 
@@ -143,12 +153,13 @@ Trace::Trace()
 }
 
 Trace::Trace(TraceType type, std::string path, std::string root, std::string scope,
-             std::string clock, std::string top)
+             std::string clock, std::string top, std::set<std::string> declared)
     : traceType(type),
       hierarchyRoot(std::move(root)),
       exactScope(std::move(scope)),
       clockName(std::move(clock)),
-      topScope(std::move(top))
+      topScope(std::move(top)),
+      declaredSignals(std::move(declared))
 {
     if (type == TraceType::SIM) vcdPath = path;
     else if (type == TraceType::SMT) smtPath = path;
@@ -356,7 +367,7 @@ void Trace::readVCDFile(VCDFile* vcdFile){
         if(found == naming.end()) continue;
         const auto& named = found->second;
         for(VCDSignal* signal : scope -> signals){
-            if (isExcludedInternalSignal(signal->reference)) continue;
+            if (isExcludedInternalSignal(signal->reference, declaredSignals)) continue;
 
             Signal s = createSignal(signal,named.first,named.second);
 
@@ -393,7 +404,7 @@ void Trace::readVCDFile(VCDFile* vcdFile){
             if(found == naming.end()) continue;
             const auto& named = found->second;
             for(VCDSignal* signal: scope->signals){
-                if (isExcludedInternalSignal(signal->reference)) continue;
+                if (isExcludedInternalSignal(signal->reference, declaredSignals)) continue;
                 Signal s = createSignal(signal,named.first,named.second);
                 VCDValue* val = vcdFile->get_signal_value_at(signal->hash,time);
                 if(val == nullptr){

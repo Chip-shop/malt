@@ -105,16 +105,13 @@ struct HarnessOptions {
     // Free registers inside instances; the top's own are in ModuleInfo.
     std::vector<HierarchicalFreeReg> hierFreeRegs;
 
-    // Elaborated child instances (moduleName, SV reference below top) so
-    // runSimulations can aggregate submodule __smart_assume_ok monitors.
-    std::vector<std::pair<std::string, std::string>> hierInstances;
-
     // M2 immediate-assume shadow monitoring: enabled by default in simulation.
     bool monitorImmediateAssumes = true;
 
     // Hierarchical references below top to `__smart_assume_ok` wires (e.g.
     // "__smart_assume_ok" for top, "u0.__smart_assume_ok" for a child).
-    // Populated automatically by runSimulations from SimPrepResult.
+    // Populated automatically by runSimulations from SimPrepResult's
+    // elaboration of the exact prepared simulation design.
     std::vector<std::string> assumeMonitorRefs;
 
     // Appended to the Verilator driver's names (module, instance, signals and

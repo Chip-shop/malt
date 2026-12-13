@@ -15,6 +15,10 @@
 
 #include <sys/wait.h>
 
+#include "slang/ast/Compilation.h"
+#include "slang/ast/symbols/BlockSymbols.h"
+#include "slang/ast/symbols/CompilationUnitSymbols.h"
+#include "slang/ast/symbols/InstanceSymbols.h"
 #include "slang/diagnostics/DiagnosticEngine.h"
 #include "slang/parsing/Lexer.h"
 #include "slang/parsing/Parser.h"
@@ -856,12 +860,133 @@ bool hasLineDirectives(std::string_view text) {
     return false;
 }
 
+std::string escapeSvIdent(std::string_view name) {
+    bool simple = !name.empty() &&
+                  (std::isalpha(static_cast<unsigned char>(name[0])) || name[0] == '_');
+    for (std::size_t i = 1; simple && i < name.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        if (!std::isalnum(c) && c != '_' && c != '$') simple = false;
+    }
+    if (simple) return std::string(name);
+    return "\\" + std::string(name) + " ";
+}
+
+std::string joinSvRef(const std::string& prefix, const std::string& seg) {
+    return prefix.empty() ? seg : prefix + "." + seg;
+}
+
+void collectElaboratedMonitors(const slang::ast::Scope& scope,
+                               const std::string& refPrefix,
+                               std::vector<std::string>& out);
+
+void visitMonitorMember(const slang::ast::Symbol& member,
+                        const std::string& refPrefix,
+                        std::vector<std::string>& out) {
+    using namespace slang::ast;
+    switch (member.kind) {
+        case SymbolKind::Instance: {
+            const auto& inst = member.as<InstanceSymbol>();
+            if (!inst.isModule()) return;
+            std::string segRef;
+            if (!inst.arrayPath.empty()) {
+                SmallVector<ConstantRange, 8> dims;
+                inst.getArrayDimensions(dims);
+                const std::string baseName(inst.getArrayName());
+                std::string idxSuffix;
+                for (std::size_t i = 0; i < dims.size() && i < inst.arrayPath.size(); ++i) {
+                    const int32_t svIdx =
+                        static_cast<int32_t>(inst.arrayPath[i]) + dims[i].lower();
+                    idxSuffix += "[" + std::to_string(svIdx) + "]";
+                }
+                segRef = escapeSvIdent(baseName) + idxSuffix;
+            } else {
+                segRef = escapeSvIdent(inst.name);
+            }
+            const std::string fullRef = joinSvRef(refPrefix, segRef);
+            if (inst.body.find("__smart_assume_ok") != nullptr) {
+                out.push_back(fullRef + ".__smart_assume_ok");
+            }
+            collectElaboratedMonitors(inst.body, fullRef, out);
+            break;
+        }
+        case SymbolKind::InstanceArray: {
+            const auto& arr = member.as<InstanceArraySymbol>();
+            for (const auto* elem : arr.elements) {
+                if (elem) visitMonitorMember(*elem, refPrefix, out);
+            }
+            break;
+        }
+        case SymbolKind::GenerateBlockArray: {
+            const auto& genArr = member.as<GenerateBlockArraySymbol>();
+            const std::string extName = genArr.getExternalName();
+            for (const auto* entry : genArr.entries) {
+                if (!entry || entry->isUninstantiated) continue;
+                std::string idx;
+                if (entry->arrayIndex) idx = entry->arrayIndex->toString();
+                const std::string fullRef =
+                    joinSvRef(refPrefix, escapeSvIdent(extName) + "[" + idx + "]");
+                collectElaboratedMonitors(*entry, fullRef, out);
+            }
+            break;
+        }
+        case SymbolKind::GenerateBlock: {
+            const auto& gen = member.as<GenerateBlockSymbol>();
+            if (gen.isUninstantiated) return;
+            const std::string extName = gen.getExternalName();
+            const std::string fullRef =
+                extName.empty() ? refPrefix : joinSvRef(refPrefix, escapeSvIdent(extName));
+            collectElaboratedMonitors(gen, fullRef, out);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void collectElaboratedMonitors(const slang::ast::Scope& scope,
+                               const std::string& refPrefix,
+                               std::vector<std::string>& out) {
+    for (const auto& member : scope.members()) {
+        visitMonitorMember(member, refPrefix, out);
+    }
+}
+
+std::vector<std::string> discoverMonitorInstancePaths(
+    const std::shared_ptr<SyntaxTree>& reparsed,
+    const std::string& topModule) {
+    std::vector<std::string> paths;
+    if (topModule.empty()) return paths;
+
+    slang::ast::CompilationOptions compOpts;
+    compOpts.topModules.emplace(topModule);
+    Bag compBag;
+    compBag.set(compOpts);
+    slang::ast::Compilation comp(compBag);
+    comp.addSyntaxTree(reparsed);
+
+    const slang::ast::InstanceSymbol* topInst = nullptr;
+    for (const auto* inst : comp.getRoot().topInstances) {
+        if (inst != nullptr && inst->name == topModule) {
+            topInst = inst;
+            break;
+        }
+    }
+    if (topInst == nullptr) return paths;
+
+    if (topInst->body.find("__smart_assume_ok") != nullptr) {
+        paths.push_back("__smart_assume_ok");
+    }
+    collectElaboratedMonitors(topInst->body, "", paths);
+    return paths;
+}
+
 }  // namespace
 
 SimPrepResult stripAssertionsCST(const std::string& svText,
                                  const std::string& virtualName,
                                  SideEffectPolicy sideEffectPolicy,
-                                 bool monitorImmediateAssumes) {
+                                 bool monitorImmediateAssumes,
+                                 const std::string& topModule) {
     SourceManager sm;
     const auto opts = makeParserOptions();
     auto tree = SyntaxTree::fromFileInMemory(svText, sm, virtualName, "", opts);
@@ -935,6 +1060,10 @@ SimPrepResult stripAssertionsCST(const std::string& svText,
         throw std::runtime_error("simprep verification failed: " + remaining.firstRemaining);
     }
 
+    if (monitorImmediateAssumes && !result.monitoredModules.empty() && !topModule.empty()) {
+        result.monitorInstancePaths = discoverMonitorInstancePaths(reparsed, topModule);
+    }
+
     return result;
 }
 
@@ -994,7 +1123,7 @@ SimPrepResult prepareSimulationDesign(const std::vector<std::string>& designFile
     const std::string virtualName =
         hasLineDirectives(preprocessed) ? designFiles.front() : preOutPath.string();
     auto result = stripAssertionsCST(preprocessed, virtualName, options.sideEffectPolicy,
-                                     options.monitorImmediateAssumes);
+                                     options.monitorImmediateAssumes, options.topModule);
     result.preprocessCommand = command;
     return result;
 }

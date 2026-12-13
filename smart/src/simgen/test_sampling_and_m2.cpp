@@ -126,6 +126,20 @@ void testCrossTraceBoundary(const fs::path& root) {
           "LTL ##1 never synthesizes a cross-trace constraint from trace 0 end to trace 1 start");
     check(countOccurrences(sl, ") true))") == 2,
           "two 2-cycle traces emit exactly 2 LTL ##1 positive constraints, not 3");
+
+    // v2-P2b: Nonempty trace whose endpoints are all X/undefined has ZERO
+    // usable positive examples at latency 1 (must not reach cvc5).
+    {
+        SyGuSGenerater xGen;
+        xGen.setSignals(&sigs);
+        std::unique_ptr<Value> xA0(Value::makeXValue(SignalType::BOOLEAN, 1));
+        std::unique_ptr<Value> xA1(Value::makeXValue(SignalType::BOOLEAN, 1));
+        std::unique_ptr<Value> xB0(Value::makeXValue(SignalType::BOOLEAN, 1));
+        std::unique_ptr<Value> xB1(Value::makeXValue(SignalType::BOOLEAN, 1));
+        xGen.addConstraints({{xA0.get(), xA1.get()}, {xB0.get(), xB1.get()}}, true);
+        check(!xGen.hasUsablePositiveExamples(1),
+              "v2-P2b nonempty all-X trace reports hasUsablePositiveExamples(1) == false");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -316,8 +330,9 @@ $scope module TOP $end
   $var wire 1 ! clk $end
   $var wire 1 " a $end
   $var wire 1 # __Vcellinp__top__a $end
-  $var wire 1 $ __Vtrigprevexpr_h1234 $end
+  $var wire 1 $ __Vclklast__TOP__clk $end
   $var wire 1 % __smart_assume_ok $end
+  $var wire 1 & __VALUE $end
  $upscope $end
 $upscope $end
 $enddefinitions $end
@@ -327,6 +342,7 @@ $enddefinitions $end
 1#
 0$
 1%
+1&
 #5
 0!
 )";
@@ -337,8 +353,8 @@ $enddefinitions $end
     std::vector<std::string> names;
     for (const auto& s : *sigs) names.push_back(s.name);
     std::sort(names.begin(), names.end());
-    check(names == std::vector<std::string>({"a", "clk"}),
-          "P2-4 Trace excludes Verilator __V* internals and __smart_assume_ok");
+    check(names == std::vector<std::string>({"__VALUE", "a", "clk"}),
+          "v2-P2a Trace preserves user RTL __VALUE while excluding __Vclklast/__Vcellinp and __smart_assume_ok");
     delete sigs;
 }
 
@@ -673,7 +689,6 @@ endmodule
         opts.cycles = 4;
         opts.traces = 1;
         opts.clock = "clk";
-        opts.hierInstances = {{"unmon_child", "u0"}};
         opts.monitorImmediateAssumes = true;
 
         const auto sim = smart::simgen::runSimulations(
@@ -715,7 +730,6 @@ endmodule
         opts.cycles = 5;
         opts.traces = 1;
         opts.clock = "clk";
-        opts.hierInstances = {{"unmon_child", "u0"}, {"failing_sib", "u1"}};
         opts.monitorImmediateAssumes = true;
 
         const auto sim = smart::simgen::runSimulations(
@@ -723,6 +737,53 @@ endmodule
         Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "sib_top.u0", "clk", "sib_top");
         check(sim.fuzz.maxValidCycles == 2 && tr.getValidCycles() == 2 && tr.hadAssumeViolation(),
               "P1-2 Verilator: failing sibling assume + selected child u0 -> Fuzz & Trace agree on 2 valid cycles");
+    }
+
+    // v2-P1: Child monitor instantiated ONLY behind `ifdef VERILATOR` (both
+    // without a top monitor and with a passing top monitor). Because SimPrep
+    // elaborates the exact prepared simulation design, both Fuzz and Trace
+    // discover the `ifdef VERILATOR` child monitor and agree on 0 valid cycles!
+    for (bool withTopMonitor : {false, true}) {
+        const auto dir = root / (withTopMonitor ? "v2_p1_ifdef_verilator_with_top"
+                                                : "v2_p1_ifdef_verilator_no_top");
+        const auto srcPath = dir / "verilator_only_child.sv";
+        std::string sv = R"sv(
+module ver_only_child(input logic clk);
+  initial assume (1'b0);
+endmodule
+module ver_if_top(input logic clk, input logic d, output logic [2:0] y);
+  initial y = 3'd0;
+  always @(posedge clk) begin
+)sv";
+        if (withTopMonitor) sv += "    assume (1'b1);\n";
+        sv += R"sv(    y <= y + {2'b0, d};
+  end
+`ifdef VERILATOR
+  ver_only_child u_ver(.clk(clk));
+`endif
+endmodule
+)sv";
+        writeFile(srcPath, sv);
+        smart::frontend::ModuleInfo info;
+        info.top = "ver_if_top";
+        info.ports = {{"input", 1, "clk"}, {"input", 1, "d"}, {"output", 3, "y"}};
+        info.variables = {{"y", 3, true}};
+        HarnessOptions opts;
+        opts.simulator = Simulator::Verilator;
+        opts.policy = TracePolicy::Fuzz;
+        opts.fuzzIterations = 4;
+        opts.cycles = 4;
+        opts.traces = 1;
+        opts.clock = "clk";
+        opts.monitorImmediateAssumes = true;
+
+        const auto sim = smart::simgen::runSimulations(
+            info, {srcPath.string()}, (dir / "work").string(), (dir / "out").string(), opts);
+        Trace tr(TraceType::SIM, sim.vcdPaths.front(), "", "", "clk", "ver_if_top");
+        check(sim.fuzz.maxValidCycles == 0 && tr.getValidCycles() == 0 && tr.hadAssumeViolation(),
+              std::string("v2-P1 `ifdef VERILATOR child monitor (") +
+                  (withTopMonitor ? "with passing top monitor" : "without top monitor") +
+                  "): Fuzz & Trace both agree on 0 valid cycles");
     }
 
     // P2-5: End-to-end cycle-0 violation through `smart` binary -> clean
