@@ -1,0 +1,806 @@
+// Tests for the separating-automaton learner, and with --bench its timing
+// against MALT's cvc5 SyGuS on the same separation problems.
+//
+// The protocols below exist only here, as reference models that label traces.
+// The learner sees signal names, widths and values.
+
+#include "AutomatonToSva.h"
+#include "SatAutomatonLearner.h"
+
+#include "Ebmc.h"
+#include "SyGuSGenerater.h"
+#include "VCDValue.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+
+#include <unistd.h>
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace smart::automaton;
+using Trace = std::vector<Step>;
+using Signals = std::vector<InterfaceSignal>;
+using Strings = std::vector<std::string>;
+
+int failures = 0;
+
+void check(bool condition, const std::string& what) {
+    std::cout << (condition ? "ok  " : "FAIL ") << what << "\n";
+    if (!condition) ++failures;
+}
+
+std::string joined(const Strings& lines) {
+    std::string text;
+    for (const auto& line : lines) text += (text.empty() ? "" : "; ") + line;
+    return text;
+}
+
+// std::mt19937_64 is specified bit for bit, the distributions are not.
+struct Random {
+    std::mt19937_64 engine;
+    explicit Random(std::uint64_t seed) : engine(seed) {}
+    std::uint64_t below(std::uint64_t n) { return engine() % n; }
+    bool chance(int percent) { return below(100) < static_cast<std::uint64_t>(percent); }
+};
+
+struct Problem {
+    std::string name;
+    Signals signals;
+    std::vector<Trace> positives, negatives;
+};
+
+LearnResult learn(const Problem& problem, LearnerOptions options = {}) {
+    SatAutomatonLearner learner(problem.signals, options);
+    for (const auto& trace : problem.positives) learner.addPositiveTrace(trace);
+    for (const auto& trace : problem.negatives) learner.addNegativeTrace(trace);
+    return learner.learn();
+}
+
+bool rejects(const Signals& signals, const SafetyAutomaton& automaton, const Trace& trace) {
+    return automaton.firstViolation(TraceSet(signals), trace).has_value();
+}
+
+// --- reference models -------------------------------------------------------
+
+Problem mutex() {
+    Problem p{"mutex", {{"req0"}, {"req1"}, {"gnt0"}, {"gnt1"}}, {}, {}};
+    Random random(1);
+    for (int i = 0; i < 24; ++i) {
+        Trace trace;
+        for (int t = 0; t < 12; ++t) {
+            const std::uint64_t r0 = random.below(2), r1 = random.below(2), turn = random.below(2);
+            const std::uint64_t g0 = r0 && (!r1 || turn), g1 = r1 && !g0;
+            trace.push_back({r0, r1, g0, g1});
+        }
+        if (i % 3 != 0) {
+            p.positives.push_back(trace);
+        } else {
+            trace[random.below(12)] = {1, 1, 1, 1};
+            p.negatives.push_back(trace);
+        }
+    }
+    return p;
+}
+
+// A producer that holds a stalled beat; negative traces drop it or change it,
+// and end there, as a model checker's counterexample does.
+Problem handshake(int dataBits, int count = 60) {
+    Problem p{"handshake, " + std::to_string(dataBits) + "-bit data",
+              {{"valid"}, {"ready"}, {"data", dataBits}}, {}, {}};
+    Random random(2);
+    const auto word = [&] { return random.engine() >> (64 - dataBits); };
+    for (int i = 0; i < count; ++i) {
+        Trace trace;
+        const int fault = i % 3;  // 0: none, 1: valid drops, 2: data changes
+        bool injected = false;
+        for (int t = 0; t < 20; ++t) {
+            Step step{random.below(2), random.below(2), word()};
+            if (!trace.empty() && trace.back()[0] && !trace.back()[1]) {
+                step[0] = 1;
+                step[2] = trace.back()[2];
+                if (fault != 0 && !injected && t > 5) {
+                    injected = true;
+                    if (fault == 1) step[0] = 0;
+                    while (fault == 2 && step[2] == trace.back()[2]) step[2] = word();
+                }
+            }
+            trace.push_back(step);
+            if (injected) break;
+        }
+        if (fault == 0) p.positives.push_back(trace);
+        else if (injected) p.negatives.push_back(trace);
+    }
+    return p;
+}
+
+// Only the handshake's control bits, which SyGuS can express too.
+Problem handshakeControl() {
+    const auto full = handshake(4);
+    Problem p{"handshake, control only", {{"valid"}, {"ready"}}, {}, {}};
+    const auto project = [](Trace trace) {
+        for (auto& step : trace) step.pop_back();
+        return trace;
+    };
+    for (const auto& trace : full.positives) p.positives.push_back(project(trace));
+    for (const auto& trace : full.negatives)
+        if (!trace.back()[0]) p.negatives.push_back(project(trace));
+    return p;
+}
+
+Problem addressBelowLimit() {
+    Problem p{"valid -> addr < limit", {{"valid"}, {"addr", 8}, {"limit", 8}}, {}, {}};
+    Random random(3);
+    for (int i = 0; i < 40; ++i) {
+        Trace trace;
+        for (int t = 0; t < 10; ++t) {
+            Step step{random.below(2), random.below(256), random.below(256)};
+            if (step[0] && step[1] >= step[2])
+                step = {1, step[2], step[1] == step[2] ? step[1] + 1 : step[1]};
+            trace.push_back(step);
+        }
+        if (i % 2 != 0) {
+            const std::uint64_t limit = random.below(200);
+            trace[random.below(10)] = {1, limit + random.below(3) * 20, limit};
+        }
+        (i % 2 == 0 ? p.positives : p.negatives).push_back(trace);
+    }
+    return p;
+}
+
+Problem addressBound() {
+    Problem p{"valid -> addr <= 99", {{"valid"}, {"addr", 8}}, {}, {}};
+    Random random(4);
+    for (int i = 0; i < 40; ++i) {
+        Trace trace;
+        for (int t = 0; t < 10; ++t) {
+            const std::uint64_t valid = random.below(2);
+            trace.push_back({valid, valid ? random.below(100) : random.below(256)});
+        }
+        if (i == 0) trace[3] = {1, 99};
+        if (i % 2 != 0) trace[random.below(10)] = {1, i == 1 ? 100 : 100 + random.below(156)};
+        (i % 2 == 0 ? p.positives : p.negatives).push_back(trace);
+    }
+    return p;
+}
+
+Problem sumBound() {
+    Problem p{"used + reserved <= 40", {{"used", 6}, {"reserved", 6}}, {}, {}};
+    Random random(5);
+    for (int i = 0; i < 60; ++i) {
+        Trace trace;
+        for (int t = 0; t < 10; ++t) {
+            const std::uint64_t used = random.below(41);
+            trace.push_back({used, random.below(41 - used)});
+        }
+        if (i == 0) trace[5] = {17, 23};
+        if (i % 2 != 0) {
+            const std::uint64_t used = random.below(41);
+            trace[random.below(10)] = {used, 41 - used + (i == 1 ? 0 : random.below(20))};
+        }
+        (i % 2 == 0 ? p.positives : p.negatives).push_back(trace);
+    }
+    return p;
+}
+
+// Models over single bits, as a function from a state and a cycle to the next
+// state, or -1 to reject. They label every word, so nothing is left to chance.
+struct BitModel {
+    std::string name;
+    Signals signals;
+    std::function<int(int, const Step&)> next;
+    bool accepts(const Trace& trace) const {
+        int state = 0;
+        for (const auto& step : trace)
+            if ((state = next(state, step)) < 0) return false;
+        return true;
+    }
+};
+
+// `ack` answers a request two cycles later; it is free in the other cycles.
+BitModel twoCycleLatency() {
+    return {"ack 2 cycles after req", {{"req"}, {"ack"}}, [](int state, const Step& s) {
+                if (state == 0) return s[0] ? 1 : 0;
+                return state == 1 ? 2 : (s[1] ? 0 : -1);
+            }};
+}
+
+// Events in the order req, ack, release, with idle cycles anywhere.
+BitModel reqAckRelease() {
+    return {"req, ack, release", {{"req"}, {"ack"}, {"rel"}}, [](int state, const Step& s) {
+                const auto events = s[0] + s[1] + s[2];
+                if (events == 0) return state;
+                return events == 1 && s[state] ? (state + 1) % 3 : -1;
+            }};
+}
+
+void forEachWord(const Signals& signals, int length, const std::function<bool(const Trace&)>& visit) {
+    const int bits = static_cast<int>(signals.size());
+    for (std::uint64_t word = 0; word >> (bits * length) == 0; ++word) {
+        Trace trace(length, Step(bits));
+        for (int i = 0; i < bits * length; ++i) trace[i / bits][i % bits] = word >> i & 1;
+        if (!visit(trace)) return;
+    }
+}
+
+Problem allWords(const BitModel& model, int length) {
+    Problem p{model.name, model.signals, {}, {}};
+    forEachWord(model.signals, length, [&](const Trace& trace) {
+        (model.accepts(trace) ? p.positives : p.negatives).push_back(trace);
+        return true;
+    });
+    return p;
+}
+
+// A shortest word on which the automaton and the model disagree, or empty.
+Trace disagreement(const BitModel& model, const SafetyAutomaton& automaton, int maxLength) {
+    const TraceSet layout(model.signals);
+    Trace found;
+    for (int length = 1; length <= maxLength && found.empty(); ++length)
+        forEachWord(model.signals, length, [&](const Trace& trace) {
+            if (automaton.firstViolation(layout, trace).has_value() == model.accepts(trace))
+                found = trace;
+            return found.empty();
+        });
+    return found;
+}
+
+// Whether each pair of consecutive cycles in a negative trace, and each cycle,
+// also occurs in a positive one. Then no property of two consecutive cycles
+// holds on the positive traces and fails on a negative one.
+bool negativesLookFineTwoCyclesAtATime(const Problem& p) {
+    std::set<std::pair<Step, Step>> seen;
+    const auto window = [](const Trace& trace, std::size_t t) {
+        return std::make_pair(t == 0 ? Step{} : trace[t - 1], trace[t]);
+    };
+    for (const auto& trace : p.positives)
+        for (std::size_t t = 0; t < trace.size(); ++t) seen.insert(window(trace, t));
+    return std::any_of(p.negatives.begin(), p.negatives.end(), [&](const Trace& trace) {
+        for (std::size_t t = 0; t < trace.size(); ++t)
+            if (seen.count(window(trace, t)) == 0) return false;
+        return true;
+    });
+}
+
+// --- tests ------------------------------------------------------------------
+
+void expect(const Problem& problem, int states, const Strings& properties) {
+    const auto result = learn(problem);
+    const auto sva = toSva(problem.signals, result.automaton);
+    check(result.status == LearnStatus::Separated && result.automaton.states == states,
+          problem.name + ": separated by " + std::to_string(states) + " state(s)");
+    check(sva.properties == properties && sva.monitor.empty(),
+          problem.name + ": " + joined(sva.properties));
+}
+
+void testStateless() {
+    expect(mutex(), 1, {"!(gnt0 && gnt1)"});
+    expect(addressBelowLimit(), 1, {"(valid) |-> (addr < limit)"});
+    expect(addressBound(), 1, {"(valid) |-> (addr <= 8'd99)"});
+    // More invariants than one state has cubes for: still one state.
+    Problem three{"a, b and c stay low", {{"a"}, {"b"}, {"c"}}, {}, {}};
+    for (std::uint64_t word = 0; word < 8; ++word)
+        (word == 0 ? three.positives : three.negatives).push_back({{word & 1, word >> 1 & 1, word >> 2}});
+    const auto result = learn(three);
+    check(result.status == LearnStatus::Separated && result.automaton.states == 1 &&
+              result.automaton.always.size() == 3 && result.cost == 6,
+          three.name + ": " + joined(toSva(three.signals, result.automaton).properties));
+    expect(sumBound(), 1, {"{1'd0, used} + {1'd0, reserved} <= 7'd40"});
+}
+
+void testHandshake() {
+    expect(handshakeControl(), 2, {"(valid && !ready) |=> (valid)"});
+    const auto problem = handshake(4);
+    std::set<std::pair<std::uint64_t, std::uint64_t>> reached;
+    for (const auto& trace : problem.positives)
+        for (const auto& step : trace) reached.insert({step[0], step[1]});
+    check(reached.size() == 4, "handshake: all four valid/ready states are reachable");
+    expect(problem, 2,
+           {"(valid && !ready) |=> (valid)", "(valid && !ready) |=> ($stable(data))"});
+
+    LearnerOptions options;
+    options.predicates.stableBits = true;
+    const auto result = learn(problem, options);
+    check(result.status == LearnStatus::Separated && result.automaton.states <= 2,
+          "handshake: stable predicates on single bits are accepted too");
+}
+
+void testThreeStates() {
+    for (const auto& model : {twoCycleLatency(), reqAckRelease()}) {
+        const auto problem = allWords(model, model.signals.size() == 2 ? 5 : 4);
+        check(negativesLookFineTwoCyclesAtATime(problem),
+              model.name + ": some negative trace looks fine two cycles at a time");
+        LearnerOptions two;
+        two.maxStates = 2;
+        two.cubesPerGuard = 4;
+        check(learn(problem, two).status == LearnStatus::BoundExceeded,
+              model.name + ": refuted for one and two states, with twice the cubes");
+        const auto result = learn(problem);
+        check(result.status == LearnStatus::Separated && result.automaton.states == 3,
+              model.name + ": separated by three states");
+        check(disagreement(model, result.automaton, model.signals.size() == 2 ? 8 : 6).empty(),
+              model.name + ": the automaton is the protocol, also on longer words");
+        std::cout << toModuleItems(toSva(model.signals, result.automaton));
+    }
+}
+
+void testCegis() {
+    for (const auto& model : {twoCycleLatency(), reqAckRelease()}) {
+        SatAutomatonLearner learner(model.signals);
+        Problem seen{model.name, model.signals, {}, {}};
+        LearnResult result;
+        int rounds = 0;
+        bool sameAsFresh = true;
+        for (Trace next = {Step(model.signals.size(), 0)}; !next.empty() && rounds < 200;
+             ++rounds) {
+            const bool positive = model.accepts(next);
+            (positive ? seen.positives : seen.negatives).push_back(next);
+            if (positive) learner.addPositiveTrace(next);
+            else learner.addNegativeTrace(next);
+            result = learner.learn();
+            const auto fresh = learn(seen);
+            sameAsFresh = sameAsFresh && result.status == LearnStatus::Separated &&
+                          fresh.automaton.states == result.automaton.states &&
+                          fresh.cost == result.cost;
+            next = disagreement(model, result.automaton, 7);
+        }
+        check(rounds < 200 && result.automaton.states == 3,
+              "CEGIS, " + model.name + ": converges to three states after " +
+                  std::to_string(rounds) + " traces");
+        check(sameAsFresh,
+              "CEGIS, " + model.name + ": the live solver is as good as a new one every round");
+    }
+}
+
+// Every counterexample brings values never seen before, and so predicates the
+// live solver has to take in.
+void testCegisWithNewValues() {
+    const Signals signals{{"valid"}, {"addr", 8}};
+    SatAutomatonLearner learner(signals);
+    Problem seen{"", signals, {}, {}};
+    LearnResult result;
+    int rounds = 0, firstPredicates = 0;
+    bool sameAsFresh = true;
+    Trace next{{0, 200}, {1, 7}};
+    for (; !next.empty() && rounds < 300; ++rounds) {
+        const bool positive = std::none_of(next.begin(), next.end(),
+                                           [](const Step& s) { return s[0] && s[1] > 99; });
+        (positive ? seen.positives : seen.negatives).push_back(next);
+        if (positive) learner.addPositiveTrace(next);
+        else learner.addNegativeTrace(next);
+        result = learner.learn();
+        const auto fresh = learn(seen);
+        sameAsFresh = sameAsFresh && fresh.automaton.states == result.automaton.states &&
+                      fresh.cost == result.cost;
+        if (rounds == 2) firstPredicates = result.predicates;
+        next.clear();
+        // The oracle's choice of counterexample is arbitrary: walk by 37.
+        for (std::uint64_t i = 0; i < 512 && next.empty(); ++i) {
+            const Step step{i / 256, i * 37 % 256};
+            const bool legal = !(step[0] && step[1] > 99);
+            if (rejects(signals, result.automaton, {step}) == legal) next = {step};
+        }
+    }
+    check(joined(toSva(signals, result.automaton).properties) == "(valid) |-> (addr <= 8'd99)",
+          "CEGIS with new values: finds the exact bound after " + std::to_string(rounds) +
+              " traces");
+    check(result.predicates > firstPredicates && sameAsFresh,
+          "CEGIS with new values: predicates join the live solver, and none is lost");
+}
+
+// Exactness against brute force: all automata of up to two states with one
+// cube per guard over two bits, on random labellings.
+void testMinimalityByBruteForce() {
+    const Signals signals{{"a"}, {"b"}};
+    // A guard matters by the letters 2a+b it holds on: keep a cheapest one for
+    // each such set. The atoms are those the learner has: a, b and a == b.
+    const TraceSet layout(signals);
+    const std::vector<Atom> atoms{{Atom::Kind::True, 0, -1, {}},
+                                  {Atom::Kind::True, 1, -1, {}},
+                                  {Atom::Kind::Equal, 0, 1, {}}};
+    std::map<int, int> cheapest{{0, 0}};  // letters, cost
+    for (int code = 0; code < 27; ++code) {
+        Cube cube;
+        for (int i = 0, rest = code; i < 3; ++i, rest /= 3)
+            if (rest % 3 != 0) cube.push_back({atoms[i], rest % 3 == 1});
+        int letters = 0;
+        for (std::uint64_t letter = 0; letter < 4; ++letter)
+            letters |= holds({cube}, layout, {letter >> 1, letter & 1}, nullptr) << letter;
+        const int cost = 1 + static_cast<int>(cube.size());
+        const auto entry = cheapest.emplace(letters, cost).first;
+        entry->second = std::min(entry->second, cost);
+    }
+    const std::vector<std::pair<int, int>> guards(cheapest.begin(), cheapest.end());
+
+    LearnerOptions options;
+    options.maxStates = 2;
+    options.cubesPerGuard = 1;
+    Random random(6);
+    int agreed = 0, separated = 0, twoStates = 0;
+    const int rounds = 60;
+    for (int round = 0; round < rounds; ++round) {
+        Problem p{"", signals, {}, {}};
+        std::vector<std::pair<bool, std::vector<int>>> words;
+        for (int i = 0; i < 5; ++i) {
+            const bool positive = i < 3;
+            std::vector<int> word;
+            Trace trace;
+            for (int t = 0; t < 4; ++t) {
+                word.push_back(static_cast<int>(random.below(4)));
+                trace.push_back({static_cast<std::uint64_t>(word[t] >> 1),
+                                 static_cast<std::uint64_t>(word[t] & 1)});
+            }
+            words.push_back({positive, word});
+            (positive ? p.positives : p.negatives).push_back(trace);
+        }
+        std::pair<int, int> best{3, 0};  // states, cost
+        const auto attempt = [&](int states, int always, const int* v, const int* e) {
+            const int total = guards[always].second + guards[v[0]].second + guards[v[1]].second +
+                              guards[e[0]].second + guards[e[1]].second;
+            if (std::make_pair(states, total) >= best) return;
+            for (const auto& [positive, word] : words) {
+                int state = 0;
+                bool dead = false;
+                for (const int letter : word) {
+                    if ((guards[always].first | guards[v[state]].first) >> letter & 1) { dead = true; break; }
+                    if (guards[e[state]].first >> letter & 1) state = 1 - state;
+                }
+                if (dead == positive) return;
+            }
+            best = {states, total};
+        };
+        const int none[2] = {0, 0};
+        const int n = static_cast<int>(guards.size());
+        for (int a = 0; a < n; ++a) attempt(1, a, none, none);
+        for (int code = 0; best.first > 1 && code < n * n * n * n * n; ++code) {
+            const int v[2] = {code / n % n, code / (n * n) % n};
+            const int e[2] = {code / (n * n * n) % n, code / (n * n * n * n)};
+            attempt(2, code % n, v, e);
+        }
+        const auto result = learn(p, options);
+        const bool found = result.status == LearnStatus::Separated;
+        // Two invariants need the room of two states and are given back as one.
+        const bool folded = found && best.first == 2 && result.automaton.always.size() == 2;
+        agreed += found ? best == std::make_pair(result.automaton.states + folded, result.cost)
+                        : best.first == 3;
+        separated += found;
+        twoStates += found && result.automaton.states == 2;
+    }
+    check(agreed == rounds && separated > 0 && separated < rounds && twoStates > 0,
+          "brute force finds the same minimum on " + std::to_string(agreed) + " of " +
+              std::to_string(rounds) + " random problems (" + std::to_string(separated) +
+              " separable, " + std::to_string(twoStates) + " with two states)");
+}
+
+void testEdges() {
+    const auto throws = [](const std::function<void()>& action) {
+        try { action(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    TraceSet set({{"x", 4}, {"w", 100}});
+    check(throws([&] { set.add(true, {}); }) && throws([&] { set.add(true, {{1, 2}}); }) &&
+              throws([&] { set.add(true, {{16, 0, 0}}); }) &&
+              throws([&] { set.add(true, {{1, 0, std::uint64_t{1} << 36}}); }) &&
+              throws([] { TraceSet bad({{"z", 0}}); }),
+          "traces that do not fit their signals are refused");
+
+    Problem same{"", {{"a"}}, {{{0}, {1}, {0}}}, {{{0}, {1}}}};
+    const auto result = learn(same);
+    check(result.status == LearnStatus::Indistinguishable &&
+              result.conflict == std::make_pair(std::size_t{0}, std::size_t{1}),
+          "a negative trace that starts a positive one is reported with that trace");
+    Problem positives{"", {{"a"}}, {{{0}, {1}}}, {}};
+    check(learn(positives).status == LearnStatus::Separated && learn(positives).cost == 0,
+          "positive traces alone need no guard");
+
+    // 100-bit words, told apart by their low or by their high limb only.
+    Problem wide{"100-bit words", {{"hold"}, {"w", 100}}, {}, {}};
+    Random random(8);
+    for (int i = 0; i < 40; ++i) {
+        Trace trace;
+        for (int t = 0; t < 12; ++t) {
+            Step step{random.below(2), random.below(2), random.below(2) << 35};
+            const bool held = t > 0 && trace.back()[0];
+            if (held && (i % 2 == 0 || t < 6)) step = {step[0], trace.back()[1], trace.back()[2]};
+            const bool broken = held && !std::equal(step.begin() + 1, step.end(), trace.back().begin() + 1);
+            trace.push_back(step);
+            if (!broken) continue;
+            wide.negatives.push_back(trace);
+            break;
+        }
+        if (i % 2 == 0) wide.positives.push_back(trace);
+    }
+    const auto wideResult = learn(wide);
+    check(joined(toSva(wide.signals, wideResult.automaton).properties) ==
+              "(hold) |=> ($stable(w))",
+          "words wider than 64 bits compare on all their limbs: " +
+              joined(toSva(wide.signals, wideResult.automaton).properties));
+    SafetyAutomaton constant;
+    constant.violations.resize(1);
+    constant.edges.assign(1, std::vector<Guard>(1));
+    constant.always = {{{{Atom::Kind::AtMostConst, 1, -1, {5, 3}}, false}}};
+    check(joined(toSva(wide.signals, constant).properties) == "w <= 100'h30000000000000005",
+          "a wide constant is written in full");
+
+    LearnerOptions hurried;
+    hurried.timeoutMs = 1;
+    const auto hard = allWords(reqAckRelease(), 5);
+    SatAutomatonLearner learner(hard.signals, hurried);
+    learner.addPositiveTrace({{0, 0, 0}});
+    const auto easy = learner.learn();
+    for (const auto& trace : hard.positives) learner.addPositiveTrace(trace);
+    for (const auto& trace : hard.negatives) learner.addNegativeTrace(trace);
+    check(easy.status == LearnStatus::Separated &&
+              learner.learn().status == LearnStatus::TimedOut &&
+              learner.learn().status == LearnStatus::TimedOut,
+          "a search over its time limit says so, and can be asked again");
+}
+
+// The emitted SVA against the automaton: EBMC replays random traces, each from
+// a ROM in its own module, and must refute exactly those that are rejected.
+void testSvaWithEbmc(const fs::path& scratch) {
+    using smart::helper::ebmcExecutable;
+    constexpr int kLength = 9, kTraces = 24;
+    const auto run = [&](const std::string& name, const Signals& signals,
+                         const SafetyAutomaton& automaton, const SvaOptions& options,
+                         const std::function<Step(Random&, const Trace&)>& draw) {
+        Random random(7);
+        std::ostringstream design, top;
+        const auto items = toModuleItems(toSva(signals, automaton, options), options);
+        std::vector<bool> rejected;
+        for (int i = 0; i < kTraces; ++i) {
+            Trace trace;
+            for (int t = 0; t < kLength; ++t) trace.push_back(draw(random, trace));
+            // With a reset, the automaton sees the cycles after it.
+            const int resetCycles = options.reset.empty() ? 0 : 2;
+            rejected.push_back(rejects(signals, automaton, Trace(trace.begin() + resetCycles, trace.end())));
+            design << "module t" << i << "(input clk);\n  reg [3:0] t = 0;\n"
+                   << "  always @(posedge clk) t <= t + 1;\n  wire rst = t < " << resetCycles << ";\n";
+            for (std::size_t s = 0; s < signals.size(); ++s) {
+                design << "  wire [" << signals[s].width - 1 << ":0] " << signals[s].name << " = ";
+                for (int t = 0; t < kLength; ++t)
+                    design << "t == " << t << " ? " << signals[s].width << "'d" << trace[t][s] << " : ";
+                design << "0;\n";
+            }
+            design << items << "endmodule\n";
+            top << "  t" << i << " u" << i << "(clk);\n";
+        }
+        design << "module top(input clk);\n" << top.str() << "endmodule\n";
+        const auto path = scratch / (name + ".sv");
+        std::ofstream(path) << design.str();
+        const std::string command = "timeout 60 '" + ebmcExecutable() + "' --top top --bound " +
+                                    std::to_string(kLength - 1) + " '" + path.string() + "' 2>&1";
+        std::vector<bool> refuted(kTraces, false);
+        int verdicts = 0;
+        std::string line, unexpected;
+        FILE* pipe = popen(command.c_str(), "r");
+        for (int c; (c = std::fgetc(pipe)) != EOF;) {
+            if (c != '\n') { line += static_cast<char>(c); continue; }
+            const auto at = line.find(".u");
+            if (line.rfind("[top.u", 0) == 0 && at != std::string::npos) {
+                const auto verdict = line.substr(line.rfind(": ") + 2);
+                ++verdicts;
+                if (verdict == "REFUTED") refuted[std::stoi(line.substr(at + 2))] = true;
+                else if (verdict.rfind("PROVED", 0) != 0) unexpected = line;
+            }
+            line.clear();
+        }
+        pclose(pipe);
+        const auto count = std::count(rejected.begin(), rejected.end(), true);
+        check(unexpected.empty() && verdicts > 0 && refuted == rejected && count > 0 && count < kTraces,
+              "EBMC agrees with the automaton on every trace: " + name + " (" +
+                  std::to_string(count) + " of " + std::to_string(kTraces) + " rejected)" +
+                  unexpected);
+    };
+
+    SvaOptions temporal, plain;
+    plain.plain = true;
+    SvaOptions reset = temporal, plainReset = plain;
+    reset.reset = plainReset.reset = "rst";
+
+    const auto stalls = [](Random& random, const Trace& before) {
+        Step step{random.chance(70), random.below(2), random.below(4)};
+        if (!before.empty() && before.back()[0] && !before.back()[1] && random.chance(85))
+            step = {1, step[1], before.back()[2]};
+        return step;
+    };
+    const auto stream = learn(handshake(2));
+    run("handshake", handshake(2).signals, stream.automaton, temporal, stalls);
+    run("handshake_plain", handshake(2).signals, stream.automaton, plain, stalls);
+    run("handshake_reset", handshake(2).signals, stream.automaton, reset, stalls);
+    run("handshake_plain_reset", handshake(2).signals, stream.automaton, plainReset, stalls);
+
+    const auto latency = twoCycleLatency();
+    const auto three = learn(allWords(latency, 5));
+    const auto pulses = [](Random& random, const Trace&) {
+        return Step{random.chance(30), random.chance(85)};
+    };
+    run("latency", latency.signals, three.automaton, temporal, pulses);
+    run("latency_reset", latency.signals, three.automaton, reset, pulses);
+
+    const Signals pair{{"a", 3}, {"b", 3}};
+    const auto numbers = [](Random& random, const Trace& before) {
+        Step step{random.below(8), random.below(8)};
+        if (!before.empty() && random.chance(60)) step[0] = before.back()[0];
+        return step;
+    };
+    using Kind = Atom::Kind;
+    const Literal stable{{Kind::Stable, 0, -1, {}}, true}, moved{{Kind::Stable, 0, -1, {}}, false};
+    SafetyAutomaton sum;
+    sum.violations.resize(1);
+    sum.edges.assign(1, std::vector<Guard>(1));
+    sum.always = {{{{Kind::SumAtMostConst, 0, 1, {11}}, false}}, {moved, {{Kind::Less, 0, 1, {}}, true}, {{Kind::EqualConst, 1, -1, {7}}, true}}};
+    run("sum_and_history", pair, sum, temporal, numbers);
+    run("sum_and_history_plain", pair, sum, plain, numbers);
+
+    // History literals in guards read in state 0, where a first cycle has none.
+    SafetyAutomaton history;
+    history.states = 2;
+    history.violations = {{{moved, {{Kind::AtMostConst, 1, -1, {0}}, true}}}, {{{{Kind::Equal, 0, 1, {}}, true}}}};
+    history.edges = {{{}, {{stable}}}, {{{moved}}, {}}};
+    run("history_in_state_0", pair, history, temporal, numbers);
+    run("history_in_state_0_reset", pair, history, reset, numbers);
+    history.violations[0].clear();
+    check(toSva(pair, history).monitor.empty(), "a history trigger needs no monitor");
+    run("history_trigger", pair, history, temporal, numbers);
+}
+
+// --- benchmark --------------------------------------------------------------
+
+double milliseconds(const std::function<void()>& work, int repeats) {
+    std::vector<double> times;
+    for (int i = 0; i < repeats; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        work();
+        times.push_back(std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - start).count());
+    }
+    std::sort(times.begin(), times.end());
+    return times[times.size() / 2];
+}
+
+// The same separation as MALT poses it to cvc5: one state, or two consecutive
+// ones with `latency` 1. SyGuS has no notion of a trace that is wrong
+// somewhere, so it is told the offending cycle, which the learner has to find.
+std::string sygus(const Problem& problem, int latency, const SafetyAutomaton& automaton,
+                  const fs::path& scratch, double& time) {
+    std::vector<Signal> signals;
+    for (const auto& s : problem.signals)
+        signals.push_back({s.name, "top", s.width == 1 ? SignalType::BOOLEAN : SignalType::BITS,
+                           s.width - 1, 0});
+    std::vector<std::unique_ptr<Value>> owned;
+    const auto columns = [&](const Trace& trace) {
+        std::vector<std::vector<Value*>> values(signals.size());
+        for (const auto& step : trace) {
+            for (std::size_t s = 0; s < signals.size(); ++s) {
+                const int width = problem.signals[s].width;
+                auto* bits = new VCDBitVector;
+                for (int b = width - 1; b >= 0; --b)
+                    bits->push_back(step[s] >> b & 1 ? VCDBit::VCD_1 : VCDBit::VCD_0);
+                VCDValue vector(bits), scalar(bits->back());
+                owned.emplace_back(new Value(width == 1 ? &scalar : &vector, width));
+                values[s].push_back(owned.back().get());
+            }
+        }
+        return values;
+    };
+    SyGuSGenerater generator;
+    generator.setSignals(&signals);
+    generator.setBvPredicateMode("unsigned");
+    for (const auto& trace : problem.negatives) {
+        const auto at = automaton.firstViolation(TraceSet(problem.signals), trace);
+        if (!at || (latency == 1 && *at == 0)) continue;
+        // The generator pairs the i-th negative state with the i-th positive
+        // one, so the cycle before goes in as a one-cycle positive trace.
+        if (latency == 1) generator.addConstraints(columns({trace[*at - 1]}), true);
+        generator.addConstraints(columns({trace[*at]}), false);
+    }
+    for (const auto& trace : problem.positives) generator.addConstraints(columns(trace), true);
+
+    std::string answer, reason;
+    const auto path = (scratch / "bench.sl").string();
+    time = milliseconds([&] {
+        reason = latency == 0 ? generator.printSysgusPath(path) : generator.printLTLSygusPath(path, latency);
+        answer = reason.empty() ? generator.runCVC5Sygus(path) : "";
+    }, 3);
+    if (!reason.empty()) return "not expressible: " + reason;
+    const auto body = answer.find(" Bool ");
+    answer.erase(std::remove(answer.begin(), answer.end(), '\n'), answer.end());
+    const auto begin = answer.rfind(") Bool ");
+    if (body == std::string::npos || begin == std::string::npos)
+        return answer.empty() ? "no answer" : answer;
+    answer = answer.substr(begin + 7);
+    return answer.substr(0, answer.find_last_of(')', answer.find_last_of(')') - 1));
+}
+
+void bench(const fs::path& scratch) {
+    std::cout << "| problem | traces x longest | predicates (candidates) | states | learner ms | "
+                 "learned SVA | cvc5 SyGuS ms | cvc5 SyGuS answer |\n"
+                 "|---|---|---|---|---|---|---|---|\n"
+              << std::fixed << std::setprecision(1);
+    const std::vector<std::pair<Problem, int>> problems = {
+        {mutex(), 0}, {addressBelowLimit(), 0}, {addressBound(), 0}, {sumBound(), 0},
+        {handshakeControl(), 1}, {handshake(4), 1}, {handshake(32), 1}, {handshake(32, 300), 1},
+        {allWords(twoCycleLatency(), 5), 1}, {allWords(reqAckRelease(), 4), 1}};
+    for (const auto& [problem, latency] : problems) {
+        LearnResult result;
+        const double time = milliseconds([&, &p = problem] { result = learn(p); }, 3);
+        double sygusTime = 0;
+        const auto answer = sygus(problem, latency, result.automaton, scratch, sygusTime);
+        const auto sva = toSva(problem.signals, result.automaton);
+        std::cout << "| " << problem.name << " | "
+                  << problem.positives.size() + problem.negatives.size() << " x "
+                  << problem.positives.front().size() << " | " << result.predicates << " ("
+                  << result.candidates << ") | " << result.automaton.states << " | " << time << " | `"
+                  << joined(sva.properties) << (sva.monitor.empty() ? "" : "` + state register `")
+                  << "` | " << sygusTime << " | `" << answer << "` |" << std::endl;
+    }
+
+    // One CEGIS run, each round solved by the live solver and by a new one.
+    for (const auto& model : {twoCycleLatency(), reqAckRelease()}) {
+        SatAutomatonLearner learner(model.signals);
+        Problem seen{"", model.signals, {}, {}};
+        double live = 0, fresh = 0;
+        int rounds = 0;
+        for (Trace next = {Step(model.signals.size(), 0)}; !next.empty(); ++rounds) {
+            const bool positive = model.accepts(next);
+            (positive ? seen.positives : seen.negatives).push_back(next);
+            if (positive) learner.addPositiveTrace(next);
+            else learner.addNegativeTrace(next);
+            LearnResult result;
+            live += milliseconds([&] { result = learner.learn(); }, 1);
+            fresh += milliseconds([&] { learn(seen); }, 1);
+            next = disagreement(model, result.automaton, 7);
+        }
+        std::cout << "\nCEGIS, " << model.name << ": " << rounds << " rounds, live solver " << live
+                  << " ms in all, a new solver each round " << fresh << " ms\n";
+    }
+}
+
+}  // namespace
+
+// Usage: test_automaton [--bench | test name...]; without a name, all of them.
+int main(int argc, char** argv) {
+    const std::set<std::string> chosen(argv + 1, argv + argc);
+    const auto scratch = fs::temp_directory_path() /
+                         ("smart-automaton-" + std::to_string(static_cast<long>(::getpid())));
+    fs::create_directories(scratch);
+    const std::vector<std::pair<std::string, std::function<void()>>> tests = {
+        {"stateless", testStateless},
+        {"handshake", testHandshake},
+        {"three_states", testThreeStates},
+        {"cegis", testCegis},
+        {"cegis_new_values", testCegisWithNewValues},
+        {"brute_force", testMinimalityByBruteForce},
+        {"edges", testEdges},
+        {"ebmc", [&] { testSvaWithEbmc(scratch); }},
+        {"--bench", [&] { bench(scratch); }}};
+    std::size_t ran = 0;
+    for (const auto& [name, test] : tests) {
+        if (chosen.empty() ? name == "--bench" : chosen.count(name) == 0) continue;
+        test();
+        ++ran;
+    }
+    check(ran > 0 && (chosen.empty() || ran == chosen.size()), "every test asked for exists");
+    std::error_code error;
+    if (failures == 0) {
+        fs::remove_all(scratch, error);
+        std::cout << "all automaton tests passed\n";
+        return 0;
+    }
+    std::cout << failures << " automaton test(s) failed (kept " << scratch.string() << ")\n";
+    return 1;
+}

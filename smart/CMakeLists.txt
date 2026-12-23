@@ -228,6 +228,20 @@ target_link_libraries(test_mus PRIVATE smart_mus)
 add_executable(mus_bench ${SMART_SRC}/mus/mus_bench.cpp)
 target_link_libraries(mus_bench PRIVATE smart_mus)
 
+# --- automaton: smallest separating safety automata, on CaDiCaL ------------
+# cvc5's static dependencies already bring libcadical.a; nothing else is new.
+add_library(smart_automaton STATIC
+    ${SMART_SRC}/automaton/AutomatonToSva.cpp
+    ${SMART_SRC}/automaton/ObsEquivPredicates.cpp
+    ${SMART_SRC}/automaton/SafetyAutomaton.cpp
+    ${SMART_SRC}/automaton/SatAutomatonLearner.cpp
+    ${SMART_SRC}/automaton/TraceSet.cpp)
+target_include_directories(smart_automaton PUBLIC ${SMART_SRC}/automaton)
+target_link_libraries(smart_automaton PRIVATE cvc5_api)
+
+add_executable(test_automaton ${SMART_SRC}/automaton/test_automaton.cpp)
+target_link_libraries(test_automaton PRIVATE smart_automaton smart_core)
+
 add_executable(test_emit ${SMART_SRC}/emit/test_emit.cpp)
 target_link_libraries(test_emit PRIVATE smart_emit)
 
@@ -279,6 +293,7 @@ add_test(NAME options COMMAND test_options
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 add_test(NAME emit COMMAND test_emit)
 add_test(NAME mus COMMAND test_mus)
+add_test(NAME automaton COMMAND test_automaton)
 add_test(NAME trace COMMAND test_trace)
 add_test(NAME blocks COMMAND test_blocks)
 add_test(NAME smt_parser COMMAND test_smt_parser)
