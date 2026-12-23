@@ -134,7 +134,10 @@ private:
     // Words joined by one operator, or `~`, computed in the width of the context.
     Text plain(const Term& term, int context, bool full) const {
         if (term.op == BitNot) {
-            const Text inner = write(*term.children.front(), context, full);
+            // EBMC 6.3 takes `~` of a single bit for `!`, whatever the context, so a
+            // bit is extended before.
+            const Term& bits = *term.children.front();
+            const Text inner = write(bits, context, full || writtenWidth(bits) == 1);
             return {"~" + inner.operand(Primary), inner.width, Unary};
         }
         const auto parts = operands(term);

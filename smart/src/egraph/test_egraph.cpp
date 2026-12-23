@@ -806,14 +806,21 @@ void testPrintingWithEbmc() {
         }
         return text + std::to_string(width) + "'d0;\n";
     };
-    for (int s = 0; s < 6; ++s)
-        design << "  wire " << (signals[static_cast<std::size_t>(s)].isSigned ? "signed " : "") << "["
-               << signals[static_cast<std::size_t>(s)].width - 1 << ":0] " << signals[static_cast<std::size_t>(s)].name
-               << " = " << wave(signals[static_cast<std::size_t>(s)].width, values.at(s), false);
+    for (std::size_t s = 0; s < 6; ++s) {  // no range for a bit: EBMC takes one with a range for a word
+        const auto& [name, width, isSigned, isHistory] = signals[s];
+        design << "  wire " << (isSigned ? "signed " : "")
+               << (width == 1 ? "" : "[" + std::to_string(width - 1) + ":0] ") << name << " = "
+               << wave(width, values.at(static_cast<int>(s)), false);
+    }
     // The last one is given a wrong value, which EBMC must notice.
     std::vector<std::string> texts;
     for (int i = 0; i <= kTerms; ++i) {
-        const auto term = randomTerm(signals, 1 + i % 4, true, random);
+        auto term = randomTerm(signals, 1 + i % 4, true, random);
+        if (i == 0) {  // an 8-bit ~p, as the rules make from ~(a & p)
+            auto inverted = std::make_shared<Term>(*unary(BitNot, var(4, 1)));
+            inverted->data = {8};
+            term = binary(BitAnd, inverted, constant(6));
+        }
         if (lookBack(*term) > 1 || term->op == Const) {
             --i;
             continue;
