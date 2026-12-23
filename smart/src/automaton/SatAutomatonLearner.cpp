@@ -529,14 +529,25 @@ SatAutomatonLearner::~SatAutomatonLearner() = default;
 
 void SatAutomatonLearner::absorbTraces() {
     if (absorbedSteps_ == traces_.stepCount()) return;
-    absorbedSteps_ = traces_.stepCount();
-    if (predicates_.refresh()) {  // smaller automata may exist after all
-        states_ = 1;
-        minCost_ = 0;
-        encoding_.reset();
-        last_.reset();
+    if (options_.rebuild) {
+        predicates_.clear();
+        letters_.clear();
+        nodes_.clear();
+        active_.clear();
+        restart();
     }
+    if (predicates_.refresh()) restart();  // smaller automata may exist after all
+    project();
+}
 
+void SatAutomatonLearner::restart() {
+    states_ = 1;
+    minCost_ = 0;
+    encoding_.reset();
+    last_.reset();
+}
+
+void SatAutomatonLearner::project() {
     bool history = false;
     for (int p = 0; p < predicates_.size(); ++p)
         history = history || predicates_.atom(p).isHistory();
@@ -567,6 +578,7 @@ void SatAutomatonLearner::absorbTraces() {
         }
         ends_.push_back(node);
     }
+    absorbedSteps_ = traces_.stepCount();
 }
 
 LearnResult SatAutomatonLearner::learn() {
@@ -576,23 +588,39 @@ LearnResult SatAutomatonLearner::learn() {
     absorbTraces();
 
     LearnResult result;
-    result.candidates = predicates_.candidates();
-    result.predicates = predicates_.size();
-    result.letters = static_cast<int>(letters_.size());
-    result.boundsDropped = predicates_.boundsDropped();
-
-    // The positive trace through each node, if any.
-    std::vector<int> positiveThrough(nodes_.size(), -1);
-    for (std::size_t t = 0; t < ends_.size(); ++t)
-        if (traces_.traces()[t].positive)
-            for (int n = ends_[t]; n >= 0 && positiveThrough[n] < 0; n = nodes_[n].parent)
-                positiveThrough[n] = static_cast<int>(t);
-    for (std::size_t t = 0; t < ends_.size(); ++t) {
-        if (traces_.traces()[t].positive || positiveThrough[ends_[t]] < 0) continue;
-        result.status = LearnStatus::Indistinguishable;
-        result.conflict = {static_cast<std::size_t>(positiveThrough[ends_[t]]), t};
-        return result;
+    const auto describe = [&] {
+        result.candidates = predicates_.candidates();
+        result.predicates = predicates_.size();
+        result.letters = static_cast<int>(letters_.size());
+        result.boundsDropped = predicates_.boundsDropped();
+    };
+    // Negative traces that look like the start of a positive one. If they are
+    // not, a bound was left out that tells the two apart: put it back. Each
+    // round does so for good for at least one pair.
+    for (bool again = true; again;) {
+        again = false;
+        // The positive trace through each node, if any.
+        std::vector<int> positiveThrough(nodes_.size(), -1);
+        for (std::size_t t = 0; t < ends_.size(); ++t)
+            if (traces_.traces()[t].positive)
+                for (int n = ends_[t]; n >= 0 && positiveThrough[n] < 0; n = nodes_[n].parent)
+                    positiveThrough[n] = static_cast<int>(t);
+        for (std::size_t t = 0; t < ends_.size(); ++t) {
+            if (traces_.traces()[t].positive || positiveThrough[ends_[t]] < 0) continue;
+            const auto positive = static_cast<std::size_t>(positiveThrough[ends_[t]]);
+            if (!predicates_.separate(traces_.traces()[positive], traces_.traces()[t])) {
+                result.status = LearnStatus::Indistinguishable;
+                result.conflict = {positive, t};
+                describe();
+                return result;
+            }
+            again = true;
+        }
+        if (!again) break;
+        restart();
+        project();
     }
+    describe();
 
     // Replays every trace, on the traces' own values rather than on letters,
     // and activates the shortest positive and negative one the automaton gets

@@ -25,12 +25,12 @@ struct PredicateOptions {
     // signals always have it.
     bool stableBits = false;
     bool sums = true;  // offer a + b <= constant
-    // A signal with at most this many observed values gets a constant at each
-    // of them. One with more gets a bound only where positive and negative
-    // cycles meet, which loses no single bound that separates the two.
+    // A signal with at most this many observed values may be compared for
+    // equality with each of them. Bounds do not depend on this.
     std::size_t exhaustiveValues = 16;
-    // At most this many bounds per signal or sum, evenly spread; see
-    // boundsDropped().
+    // At most this many bounds per signal or sum. Beyond it, those where
+    // positive and negative cycles meet come first, then the others, each
+    // evenly spread; see boundsDropped() and separate().
     std::size_t maxBounds = 256;
 };
 
@@ -43,14 +43,25 @@ public:
     // append new ones. Returns true when a new predicate also distinguishes
     // OLD cycles in a way no earlier one did, so that conclusions drawn from
     // the earlier set, such as "no automaton this small", no longer hold.
+    //
+    // The candidates are those of all cycles so far, but the predicates pile
+    // up: one stays when a new enumeration would no longer offer it, because a
+    // signal by now has too many values, or would prefer an equivalent. What
+    // is learned may so depend on how the traces were split over the calls.
+    // After clear(), refresh() starts from the traces alone.
     bool refresh();
+    void clear();
+
+    // Offer every bound that tells the two traces apart in a cycle both have,
+    // whatever maxBounds left out. False if they agree in all of those.
+    bool separate(const TraceSet::Trace& x, const TraceSet::Trace& y);
 
     int size() const { return static_cast<int>(atoms_.size()); }
     const Atom& atom(int index) const { return atoms_[index]; }
     bool value(int index, std::size_t step) const {
         return bits_[index][step / 64] >> (step % 64) & 1;
     }
-    std::size_t candidates() const { return candidates_; }  // at the last refresh
+    std::size_t candidates() const { return candidates_; }  // since the last refresh
     bool boundsDropped() const { return boundsDropped_; }   // at any refresh
 
 private:
@@ -58,7 +69,18 @@ private:
 
     struct Hash { std::size_t operator()(const Bits& bits) const; };
 
+    // A word, or the sum of two, that is compared with constants.
+    struct Quantity {
+        Atom::Kind bound;
+        int a, b;
+    };
+    std::vector<Quantity> quantities() const;
+    // Its limbs in one cycle, HIGH limb first, so that they order as numbers.
+    Bits valueOf(const Quantity& quantity, std::size_t step) const;
+
     std::vector<Atom> enumerate();  // simplest kinds first
+    // Add the atom, unless it is of no use or like an earlier one.
+    bool offer(const Atom& atom);
     Bits evaluate(const Atom& atom) const;
     // The class key over the first `steps` cycles: where the atom's literals
     // hold, up to swapping the two, then whether it is a history predicate.

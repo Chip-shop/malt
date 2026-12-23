@@ -2,14 +2,17 @@
 // every positive trace and rejects every negative one, by incremental SAT.
 //
 // "Smallest" is lexicographic and exact within the guard shape LearnerOptions
-// allows: fewest states first, then fewest cubes plus literals, then the
-// simplest kinds of predicate. Every smaller state count was refuted by the
-// solver, not skipped.
+// allows and the predicates offered: fewest states first, then fewest cubes
+// plus literals. Every smaller state count was refuted by the solver, not
+// skipped. Among equals, the simplest kinds of predicate are preferred.
 //
 // The solver stays alive between calls to learn(). A new trace only adds
 // clauses, also when it introduces new predicates, so a CEGIS loop keeps what
 // the solver has learned. Within a call the learner adds traces the same way,
 // one it gets wrong at a time, and so mostly solves for a small part of them.
+// The price is that predicates pile up over the calls, see
+// ObsEquivPredicates::refresh(), and with them what "smallest" ranges over.
+// LearnerOptions::rebuild makes the result one of the traces alone.
 
 #ifndef SMART_AUTOMATON_SATAUTOMATONLEARNER_H
 #define SMART_AUTOMATON_SATAUTOMATONLEARNER_H
@@ -30,14 +33,18 @@ struct LearnerOptions {
     int cubesPerGuard = 2;
     int literalsPerCube = 4;
     int timeoutMs = 0;  // for one learn(); 0 = no limit
+    // Start over when there are new traces, as a new learner given all of them
+    // in the same order would. Slower, but it does not matter which of them
+    // came before an earlier learn().
+    bool rebuild = false;
     PredicateOptions predicates;
 };
 
 enum class LearnStatus {
     Separated,
-    // A negative trace is a prefix of a positive one as far as the predicates
-    // can see, so no automaton of any size separates them: the interface needs
-    // another signal. `conflict` names the two traces.
+    // A negative trace is a prefix of a positive one, value for value, so no
+    // automaton of any size separates them: the interface needs another
+    // signal, or a label is wrong. `conflict` names the two traces.
     Indistinguishable,
     BoundExceeded,  // refuted for every allowed state count
     TimedOut,
@@ -49,13 +56,13 @@ struct LearnResult {
     int cost = 0;               // cubes plus literals of all guards
     std::pair<std::size_t, std::size_t> conflict{};  // positive, negative trace
 
-    std::size_t candidates = 0;  // predicates before deduplication
-    int predicates = 0;          // after
+    std::size_t candidates = 0;  // predicates considered for the latest traces
+    int predicates = 0;          // distinct ones on offer, with those of earlier calls
     int letters = 0;             // distinct predicate valuations of a cycle
     int solverCalls = 0;         // made by this learn()
     std::size_t activeTraces = 0;  // traces the solver needed to see
-    // maxBounds left out some constants. "Smallest" is then relative to the
-    // predicates that were offered.
+    // maxBounds left out some bounds, so that a smaller automaton, or one at
+    // all, may exist with more of them.
     bool boundsDropped = false;
 };
 
@@ -75,6 +82,8 @@ private:
     class Encoding;
 
     void absorbTraces();
+    void project();  // the traces onto letters and nodes
+    void restart();  // forget conclusions drawn from fewer predicates
 
     TraceSet traces_;
     LearnerOptions options_;
