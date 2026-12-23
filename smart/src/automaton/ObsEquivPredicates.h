@@ -12,11 +12,28 @@
 
 #include "SafetyAutomaton.h"
 
+#include <chrono>
 #include <unordered_map>
 #include <vector>
 
 namespace smart {
 namespace automaton {
+
+// When to give up. Whatever may take long calls check() now and then.
+struct Timeout {};
+class Deadline {
+public:
+    Deadline() = default;  // never
+    explicit Deadline(std::chrono::milliseconds fromNow) : at_(Clock::now() + fromNow) {}
+    bool passed() const { return at_ != Clock::time_point::max() && Clock::now() >= at_; }
+    void check() const {
+        if (passed()) throw Timeout{};
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point at_ = Clock::time_point::max();
+};
 
 struct PredicateOptions {
     // Offer `x == previous x` for 1-bit signals too. Off by default: the
@@ -49,12 +66,16 @@ public:
     // signal by now has too many values, or would prefer an equivalent. What
     // is learned may so depend on how the traces were split over the calls.
     // After clear(), refresh() starts from the traces alone.
-    bool refresh();
+    //
+    // A Timeout leaves everything as it was before the call.
+    bool refresh(const Deadline& deadline = {});
     void clear();
 
     // Offer every bound that tells the two traces apart in a cycle both have,
-    // whatever maxBounds left out. False if they agree in all of those.
-    bool separate(const TraceSet::Trace& x, const TraceSet::Trace& y);
+    // whatever maxBounds left out. False if they agree in all of those. After
+    // a Timeout, some have been offered.
+    bool separate(const TraceSet::Trace& x, const TraceSet::Trace& y,
+                  const Deadline& deadline = {});
 
     int size() const { return static_cast<int>(atoms_.size()); }
     const Atom& atom(int index) const { return atoms_[index]; }
@@ -78,7 +99,7 @@ private:
     // Its limbs in one cycle, HIGH limb first, so that they order as numbers.
     Bits valueOf(const Quantity& quantity, std::size_t step) const;
 
-    std::vector<Atom> enumerate();  // simplest kinds first
+    std::vector<Atom> enumerate(const Deadline& deadline);  // simplest kinds first
     // Add the atom, unless it is of no use or like an earlier one.
     bool offer(const Atom& atom);
     Bits evaluate(const Atom& atom) const;

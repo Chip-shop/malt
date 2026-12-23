@@ -19,10 +19,12 @@ struct Constants {
 Limbs constant(const Limbs& high) { return Limbs(high.rbegin(), high.rend()); }
 
 template <typename ValueOf>
-Constants observe(const TraceSet& traces, const PredicateOptions& options, ValueOf valueOf) {
+Constants observe(const TraceSet& traces, const PredicateOptions& options,
+                  const Deadline& deadline, ValueOf valueOf) {
     struct Seen { bool positive = false, negative = false; };
     std::map<Limbs, Seen> seen;
     for (std::size_t step = 0; step < traces.stepCount(); ++step) {
+        if (step % 1024 == 0) deadline.check();
         auto& entry = seen[valueOf(step)];
         (traces.isPositive(step) ? entry.positive : entry.negative) = true;
     }
@@ -94,7 +96,7 @@ ObsEquivPredicates::Bits ObsEquivPredicates::valueOf(const Quantity& quantity,
     return value;
 }
 
-std::vector<Atom> ObsEquivPredicates::enumerate() {
+std::vector<Atom> ObsEquivPredicates::enumerate(const Deadline& deadline) {
     const auto& signals = traces_.signals();
     const int count = static_cast<int>(signals.size());
     const auto isWord = [&](int s) { return signals[s].width > 1; };
@@ -113,7 +115,7 @@ std::vector<Atom> ObsEquivPredicates::enumerate() {
             if (a != b && isWord(a) && isWord(b)) atoms.push_back({Kind::Less, a, b, {}});
     for (const auto& q : quantities()) {
         const auto constants =
-            observe(traces_, options_, [&](std::size_t step) { return valueOf(q, step); });
+            observe(traces_, options_, deadline, [&](std::size_t step) { return valueOf(q, step); });
         boundsDropped_ = boundsDropped_ || constants.dropped;
         const bool sum = q.bound == Kind::SumAtMostConst;
         for (const auto& bound : constants.bounds)
@@ -232,12 +234,14 @@ bool ObsEquivPredicates::offer(const Atom& atom) {
     return true;
 }
 
-bool ObsEquivPredicates::separate(const TraceSet::Trace& x, const TraceSet::Trace& y) {
+bool ObsEquivPredicates::separate(const TraceSet::Trace& x, const TraceSet::Trace& y,
+                                  const Deadline& deadline) {
     bool differ = false;
     for (std::size_t t = 0; x.begin + t < x.end && y.begin + t < y.end; ++t) {
         for (const auto& q : quantities()) {
             const auto u = valueOf(q, x.begin + t), v = valueOf(q, y.begin + t);
             if (u == v) continue;
+            deadline.check();
             differ = true;
             offer({q.bound, q.a, q.b, constant(std::min(u, v))});
         }
@@ -245,24 +249,30 @@ bool ObsEquivPredicates::separate(const TraceSet::Trace& x, const TraceSet::Trac
     return differ;
 }
 
-bool ObsEquivPredicates::refresh() {
-    const std::size_t oldSteps = steps_;
-    if (traces_.stepCount() == oldSteps) return false;
-    const auto oldClasses = std::move(classes_);
-    steps_ = traces_.stepCount();
-    classes_.clear();
-    for (int i = 0; i < size(); ++i) {
-        bits_[i] = evaluate(atoms_[i]);
-        classes_.emplace(key(atoms_[i], bits_[i], steps_), i);
+bool ObsEquivPredicates::refresh(const Deadline& deadline) {
+    if (traces_.stepCount() == steps_) return false;
+    // Built aside and swapped in when complete.
+    ObsEquivPredicates next(traces_, options_);
+    next.steps_ = traces_.stepCount();
+    next.boundsDropped_ = boundsDropped_;
+    for (const auto& atom : atoms_) {
+        deadline.check();
+        next.offer(atom);
     }
-
+    next.candidates_ = 0;
     bool refinesOld = false;
-    candidates_ = 0;
-    for (const auto& atom : enumerate()) {
-        if (!offer(atom) || oldSteps == 0 || refinesOld) continue;
-        const auto before = key(atom, bits_.back(), oldSteps);
-        refinesOld = !before.empty() && oldClasses.count(before) == 0;
+    for (const auto& atom : next.enumerate(deadline)) {
+        deadline.check();
+        if (!next.offer(atom) || steps_ == 0 || refinesOld) continue;
+        const auto before = key(atom, next.bits_.back(), steps_);
+        refinesOld = !before.empty() && classes_.count(before) == 0;
     }
+    std::swap(atoms_, next.atoms_);
+    std::swap(bits_, next.bits_);
+    std::swap(classes_, next.classes_);
+    steps_ = next.steps_;
+    candidates_ = next.candidates_;
+    boundsDropped_ = next.boundsDropped_;
     return refinesOld;
 }
 
