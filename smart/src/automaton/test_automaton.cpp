@@ -75,6 +75,14 @@ bool rejects(const Signals& signals, const SafetyAutomaton& automaton, const Tra
     return automaton.firstViolation(TraceSet(signals), trace).has_value();
 }
 
+SafetyAutomaton invariant(Guard rejects) {
+    SafetyAutomaton automaton;
+    automaton.always = std::move(rejects);
+    automaton.violations.resize(1);
+    automaton.edges.assign(1, std::vector<Guard>(1));
+    return automaton;
+}
+
 // --- reference models -------------------------------------------------------
 
 Problem mutex() {
@@ -543,10 +551,7 @@ void testEdges() {
               "(hold) |=> ($stable(w))",
           "words wider than 64 bits compare on all their limbs: " +
               joined(toSva(wide.signals, wideResult.automaton).properties));
-    SafetyAutomaton constant;
-    constant.violations.resize(1);
-    constant.edges.assign(1, std::vector<Guard>(1));
-    constant.always = {{{{Atom::Kind::AtMostConst, 1, -1, {5, 3}}, false}}};
+    const auto constant = invariant({{{{Atom::Kind::AtMostConst, 1, -1, {5, 3}}, false}}});
     check(joined(toSva(wide.signals, constant).properties) == "w <= 100'h30000000000000005",
           "a wide constant is written in full");
 
@@ -562,6 +567,30 @@ void testEdges() {
               learner.learn().status == LearnStatus::TimedOut &&
               learner.learn().status == LearnStatus::TimedOut,
           "a search over its time limit says so, and can be asked again");
+}
+
+// Expressions as signals, in every place a literal puts them.
+void testExpressionSignals() {
+    using Kind = Atom::Kind;
+    const Signals signals{{"a || b"}, {"x + y", 4}, {"u.v[i + 1]", 6}, {"s", 4, true}};
+    const auto forbids = [&](const Atom& atom, bool positive = true) {
+        return joined(toSva(signals, invariant({{{atom, positive}}})).properties);
+    };
+    const Strings printed{forbids({Kind::True, 0, -1, {}}),
+                          forbids({Kind::True, 0, -1, {}}, false),
+                          forbids({Kind::Stable, 1, -1, {}}, false),
+                          forbids({Kind::Equal, 1, 2, {}}),
+                          forbids({Kind::Less, 1, 2, {}}),
+                          forbids({Kind::Less, 2, 3, {}}, false),
+                          forbids({Kind::AtMostConst, 1, -1, {3}}),
+                          forbids({Kind::EqualConst, 1, -1, {3}}),
+                          forbids({Kind::SumAtMostConst, 1, 2, {3}})};
+    check(printed == Strings{"!(a || b)", "(a || b)", "##1 ($stable({x + y}))",
+                             "{x + y} != u.v[i + 1]", "{x + y} >= u.v[i + 1]",
+                             "u.v[i + 1] < {s}", "{x + y} > 4'd3", "{x + y} != 4'd3",
+                             "{3'd0, {x + y}} + {1'd0, u.v[i + 1]} > 7'd3"},
+          "expressions are protected operands: " + joined(printed));
+    expect({"a0 && a1 stays low", {{"a0 && a1"}}, {{{0}}}, {{{1}}}}, 1, {"!(a0 && a1)"});
 }
 
 // The emitted SVA against the automaton: EBMC replays random traces, each from
@@ -691,10 +720,7 @@ void testSvaWithEbmc(const fs::path& scratch) {
     };
     using Kind = Atom::Kind;
     const Literal stable{{Kind::Stable, 0, -1, {}}, true}, moved{{Kind::Stable, 0, -1, {}}, false};
-    SafetyAutomaton sum;
-    sum.violations.resize(1);
-    sum.edges.assign(1, std::vector<Guard>(1));
-    sum.always = {{{{Kind::SumAtMostConst, 0, 1, {11}}, false}}, {moved, {{Kind::Less, 0, 1, {}}, true}, {{Kind::EqualConst, 1, -1, {7}}, true}}};
+    const auto sum = invariant({{{{Kind::SumAtMostConst, 0, 1, {11}}, false}}, {moved, {{Kind::Less, 0, 1, {}}, true}, {{Kind::EqualConst, 1, -1, {7}}, true}}});
     run("sum_and_history", pair, sum, temporal, numbers);
     run("sum_and_history_plain", pair, sum, plain, numbers);
 
@@ -734,6 +760,44 @@ void testSvaWithEbmc(const fs::path& scratch) {
     };
     run("wide", wide, held, temporal, words);
     run("wide_plain_reset", wide, held, plainReset, words);
+
+    // Expressions as signals. Where a0 && a1 is false, a1 still changes.
+    const Signals both{{"a0 && a1"}};
+    const std::string parts = "  wire a0 = raw0, a1 = raw0 | t[0];\n";
+    const auto rarely = [](Random& random, const Trace&) { return Step{random.chance(7)}; };
+    const auto neverBoth = learn({"", both, {{{0}}}, {{{1}}}});
+    run("conjunction", both, neverBoth.automaton, temporal, rarely, parts);
+    run("conjunction_plain", both, neverBoth.automaton, plain, rarely, parts);
+    // 4 bits that wrap, against 6; and signed words.
+    const Signals sums{{"x + y", 4}, {"z", 6}};
+    const auto nibbles = [](Random& random, const Trace&) {
+        return Step{random.below(16), 8 + random.below(56)};
+    };
+    const std::string addends =
+        "  wire [3:0] x = 4'd9, y = raw0 - 4'd9;\n  wire [5:0] z = raw1;\n";
+    run("wrapping", sums, invariant({{{{Kind::Less, 1, 0, {}}, true}}, {{{Kind::SumAtMostConst, 0, 1, {12}}, true}}}),
+        temporal, nibbles, addends);
+    const Signals twos{{"x", 2, true}, {"y", 3, true}};
+    const auto rarelyBelow = [](Random& random, const Trace&) {
+        const std::uint64_t y = random.below(8);
+        return Step{y > 2 || random.chance(90) ? 3 : random.below(4), random.chance(85) ? random.below(4) : y};
+    };
+    run("signed", twos, invariant({{{{Kind::Less, 0, 1, {}}, true}}}), temporal, rarelyBelow,
+        "  wire signed [1:0] x = raw0;\n  wire signed [2:0] y = raw1;\n");
+
+    // Sums that need more than 64 bits.
+    const std::uint64_t most = ~std::uint64_t{0};
+    const Signals limbs{{"a", 64}, {"b", 64}};
+    const Literal none{{Kind::SumAtMostConst, 0, 1, {0}}, true};
+    check(!rejects(limbs, invariant({{none}}), {{most, 1}}) &&
+              rejects(limbs, invariant({{none}}), {{0, 0}}) &&
+              !rejects(limbs, invariant({{{{Kind::SumAtMostConst, 0, 1, {0, 1}}, false}}}), {{most, 1}}) &&
+              rejects(limbs, invariant({{{{Kind::SumAtMostConst, 0, 1, {0, 1}}, false}}}), {{most, 2}}),
+          "a 64-bit sum does not wrap");
+    const auto extremes = [most](Random& random, const Trace&) {
+        return Step{random.chance(75) ? most : 0, random.below(2)};
+    };
+    run("carry", limbs, invariant({{none}}), temporal, extremes);
 }
 
 // --- benchmark --------------------------------------------------------------
@@ -864,6 +928,7 @@ int main(int argc, char** argv) {
         {"cegis_new_values", testCegisWithNewValues},
         {"brute_force", testMinimalityByBruteForce},
         {"edges", testEdges},
+        {"expression_signals", testExpressionSignals},
         {"ebmc", [&] { testSvaWithEbmc(scratch); }},
         {"--bench", [&] { bench(scratch); }}};
     std::size_t ran = 0;

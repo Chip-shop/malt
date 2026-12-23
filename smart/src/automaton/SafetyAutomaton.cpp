@@ -34,8 +34,23 @@ bool Atom::holds(const TraceSet& layout, const Step& current, const Step* previo
         case Kind::Less: return against(value(current, b), limbs(b)) < 0;
         case Kind::EqualConst: return against(constant.data(), constantLimbs) == 0;
         case Kind::AtMostConst: return against(constant.data(), constantLimbs) <= 0;
-        case Kind::SumAtMostConst:  // only built where the sum fits one limb
-            return *value(current, a) + *value(current, b) <= constant.front();
+        case Kind::SumAtMostConst: {
+            // From the lowest limb up: a higher one that differs decides. The
+            // one past the end holds the last carry.
+            const auto limb = [](const std::uint64_t* from, int count, int i) {
+                return i < count ? from[i] : 0;
+            };
+            std::uint64_t carry = 0;
+            bool atMost = true;
+            for (int i = 0; i <= std::max({limbs(a), limbs(b), constantLimbs}); ++i) {
+                const std::uint64_t x = limb(value(current, a), limbs(a), i) + carry;
+                const std::uint64_t sum = x + limb(value(current, b), limbs(b), i);
+                carry = x < carry || sum < x;
+                const std::uint64_t bound = limb(constant.data(), constantLimbs, i);
+                if (sum != bound) atMost = sum < bound;
+            }
+            return atMost;
+        }
     }
     return false;
 }
