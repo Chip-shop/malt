@@ -18,15 +18,19 @@
 
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Compilation.h"
+#include "slang/ast/expressions/AssignmentExpressions.h"
+#include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/AttributeSymbol.h"
 #include "slang/ast/symbols/BlockSymbols.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
+#include "slang/ast/symbols/MemberSymbols.h"
 #include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/ast/symbols/PortSymbols.h"
 #include "slang/ast/symbols/ValueSymbol.h"
 #include "slang/ast/symbols/VariableSymbols.h"
+#include "slang/ast/types/AllTypes.h"
 #include "slang/ast/types/Type.h"
 #include "slang/diagnostics/DiagnosticEngine.h"
 #include "slang/parsing/Lexer.h"
@@ -190,51 +194,158 @@ std::string joinPath(const std::string& prefix, const std::string& seg) {
     return prefix.empty() ? seg : prefix + "." + seg;
 }
 
+void appendSlices(const Type& type, const std::string& select, int lsb,
+                  std::vector<PortSlice>& slices) {
+    const auto& canonical = type.getCanonicalType();
+    const int width = static_cast<int>(canonical.getBitWidth());
+    if (canonical.kind == SymbolKind::PackedArrayType) {
+        const auto& array = canonical.as<PackedArrayType>();
+        const auto& element = array.elementType.getCanonicalType();
+        if (element.kind == SymbolKind::PackedArrayType || element.kind == SymbolKind::PackedStructType ||
+            width == 2) {
+            const int part = static_cast<int>(element.getBitWidth());
+            const int step = array.range.left >= array.range.right ? 1 : -1;
+            for (int i = 0; i * part < width; ++i)
+                appendSlices(element, select + "[" + std::to_string(array.range.right + step * i) + "]",
+                             lsb + i * part, slices);
+            return;
+        }
+    }
+    if (canonical.kind == SymbolKind::PackedStructType) {
+        std::vector<PortSlice> fields;
+        for (const auto& field : canonical.as<PackedStructType>().membersOfType<FieldSymbol>())
+            appendSlices(field.getType(), select + "." + std::string(field.name),
+                         lsb + static_cast<int>(field.bitOffset), fields);
+        std::sort(fields.begin(), fields.end(),
+                  [](const PortSlice& x, const PortSlice& y) { return x.lsb < y.lsb; });
+        slices.insert(slices.end(), fields.begin(), fields.end());
+        return;
+    }
+    slices.push_back({select, width, lsb});
+}
+
+// Which values of a module body feed which others, and which instances drive
+// them. Branch conditions count, so a source may be listed that has no effect,
+// but none is left out.
+struct NetGraph {
+    std::unordered_map<const Symbol*, std::unordered_set<const Symbol*>> sources;
+    std::unordered_map<const Symbol*, std::set<std::string>> instances;
+
+    std::vector<std::string> driversOf(std::vector<const Symbol*> pending) const {
+        std::set<std::string> found;
+        std::unordered_set<const Symbol*> seen(pending.begin(), pending.end());
+        while (!pending.empty()) {
+            const auto* symbol = pending.back();
+            pending.pop_back();
+            if (const auto it = instances.find(symbol); it != instances.end())
+                found.insert(it->second.begin(), it->second.end());
+            if (const auto it = sources.find(symbol); it != sources.end())
+                for (const auto* source : it->second)
+                    if (seen.insert(source).second) pending.push_back(source);
+        }
+        return {found.begin(), found.end()};
+    }
+};
+
+struct ValueCollector : ASTVisitor<ValueCollector, VisitFlags::AllGood> {
+    std::vector<const Symbol*> all, written;
+
+    void handle(const ValueExpressionBase& value) { all.push_back(&value.symbol); }
+    void handle(const AssignmentExpression& assignment) {
+        ValueCollector left;
+        assignment.left().visit(left);
+        written.insert(written.end(), left.all.begin(), left.all.end());
+        visitDefault(assignment);
+    }
+};
+
+std::string instanceName(const InstanceSymbol& inst, bool escaped) {
+    const auto spell = [&](std::string name) { return escaped ? escapedIdentifier(name) : name; };
+    if (inst.arrayPath.empty()) return spell(std::string(inst.name));
+    SmallVector<ConstantRange, 8> dims;
+    inst.getArrayDimensions(dims);
+    std::string name = spell(std::string(inst.getArrayName()));
+    for (std::size_t i = 0; i < dims.size() && i < inst.arrayPath.size(); ++i)
+        name += "[" + std::to_string(static_cast<int32_t>(inst.arrayPath[i]) + dims[i].lower()) + "]";
+    return name;
+}
+
+std::vector<InstancePort> collectPorts(const InstanceSymbol& inst, const std::string& path,
+                                       NetGraph& graph,
+                                       std::vector<std::vector<const Symbol*>>& connected) {
+    std::vector<InstancePort> ports;
+    for (const auto* connection : inst.getPortConnections()) {
+        if (!connection || connection->port.kind != SymbolKind::Port) continue;
+        const auto& port = connection->port.as<PortSymbol>();
+        const bool isInput = port.direction == ArgumentDirection::In;
+        if (!isInput && port.direction != ArgumentDirection::Out) continue;
+        const auto& type = port.getType();
+        InstancePort entry{std::string(port.name), isInput, 0, {}, {}};
+        if (!type.isError() && type.isIntegral()) {
+            entry.width = static_cast<int>(type.getBitWidth());
+            appendSlices(type, "", 0, entry.slices);
+        }
+        ValueCollector values;
+        if (const auto* expression = connection->getExpression()) expression->visit(values);
+        if (!isInput)
+            for (const auto* symbol : values.all) graph.instances[symbol].insert(path);
+        ports.push_back(std::move(entry));
+        connected.push_back(std::move(values.all));
+    }
+    return ports;
+}
+
+// The instances of one module body, whose driver paths can only be known once
+// all of the body has been seen.
+struct Unresolved {
+    std::size_t instance;
+    std::vector<std::vector<const Symbol*>> connected;  // by port
+};
+
 void collectInstances(const Compilation& comp, const Scope& scope,
                       const std::string& pathPrefix, const std::string& refPrefix,
+                      NetGraph& graph, std::vector<Unresolved>& unresolved,
                       std::vector<ElaboratedInstance>& out);
+
+void collectBody(const Compilation& comp, const InstanceBodySymbol& body, const std::string& path,
+                 const std::string& reference, std::vector<ElaboratedInstance>& out) {
+    NetGraph graph;
+    std::vector<Unresolved> unresolved;
+    collectInstances(comp, body, path, reference, graph, unresolved, out);
+    for (const auto& entry : unresolved) {
+        auto& ports = out[entry.instance].ports;
+        for (std::size_t i = 0; i < ports.size(); ++i)
+            if (ports[i].isInput) ports[i].drivers = graph.driversOf(entry.connected[i]);
+    }
+}
 
 void visitInstanceMember(const Compilation& comp, const Symbol& member,
                          const std::string& pathPrefix, const std::string& refPrefix,
+                         NetGraph& graph, std::vector<Unresolved>& unresolved,
                          std::vector<ElaboratedInstance>& out) {
     switch (member.kind) {
         case SymbolKind::Instance: {
             const auto& inst = member.as<InstanceSymbol>();
             if (!inst.isModule()) return;
 
-            std::string segPath;
-            std::string segRef;
-            if (!inst.arrayPath.empty()) {
-                SmallVector<ConstantRange, 8> dims;
-                inst.getArrayDimensions(dims);
-                const std::string baseName(inst.getArrayName());
-                std::string idxSuffix;
-                for (std::size_t i = 0; i < dims.size() && i < inst.arrayPath.size(); ++i) {
-                    const int32_t svIdx =
-                        static_cast<int32_t>(inst.arrayPath[i]) + dims[i].lower();
-                    idxSuffix += "[" + std::to_string(svIdx) + "]";
-                }
-                segPath = baseName + idxSuffix;
-                segRef = escapedIdentifier(baseName) + idxSuffix;
-            } else {
-                const std::string name(inst.name);
-                segPath = name;
-                segRef = escapedIdentifier(name);
-            }
+            const std::string fullPath = joinPath(pathPrefix, instanceName(inst, false));
+            const std::string fullRef = joinPath(refPrefix, instanceName(inst, true));
 
-            const std::string fullPath = joinPath(pathPrefix, segPath);
-            const std::string fullRef = joinPath(refPrefix, segRef);
-
+            Unresolved entry{out.size(), {}};
+            auto ports = collectPorts(inst, fullPath, graph, entry.connected);
             out.push_back({fullPath, fullRef, std::string(inst.getDefinition().name),
-                           collectFreeRegs(comp, inst.body), collectInputPortNames(inst.body)});
+                           collectFreeRegs(comp, inst.body), collectInputPortNames(inst.body),
+                           std::move(ports)});
+            unresolved.push_back(std::move(entry));
 
-            collectInstances(comp, inst.body, fullPath, fullRef, out);
+            collectBody(comp, inst.body, fullPath, fullRef, out);
             break;
         }
         case SymbolKind::InstanceArray: {
             const auto& arr = member.as<InstanceArraySymbol>();
             for (const auto* elem : arr.elements) {
-                if (elem) visitInstanceMember(comp, *elem, pathPrefix, refPrefix, out);
+                if (elem)
+                    visitInstanceMember(comp, *elem, pathPrefix, refPrefix, graph, unresolved, out);
             }
             break;
         }
@@ -249,7 +360,7 @@ void visitInstanceMember(const Compilation& comp, const Symbol& member,
                 const std::string segPath = extName + "[" + idxStr + "]";
                 const std::string segRef = escapedIdentifier(extName) + "[" + idxStr + "]";
                 collectInstances(comp, *entry, joinPath(pathPrefix, segPath),
-                                 joinPath(refPrefix, segRef), out);
+                                 joinPath(refPrefix, segRef), graph, unresolved, out);
             }
             break;
         }
@@ -258,7 +369,28 @@ void visitInstanceMember(const Compilation& comp, const Symbol& member,
             if (genBlk.isUninstantiated) return;
             const std::string extName = genBlk.getExternalName();
             collectInstances(comp, genBlk, joinPath(pathPrefix, extName),
-                             joinPath(refPrefix, escapedIdentifier(extName)), out);
+                             joinPath(refPrefix, escapedIdentifier(extName)), graph, unresolved,
+                             out);
+            break;
+        }
+        case SymbolKind::ContinuousAssign:
+        case SymbolKind::ProceduralBlock: {
+            ValueCollector values;
+            if (member.kind == SymbolKind::ContinuousAssign)
+                member.as<ContinuousAssignSymbol>().getAssignment().visit(values);
+            else
+                member.as<ProceduralBlockSymbol>().getBody().visit(values);
+            for (const auto* target : values.written)
+                graph.sources[target].insert(values.all.begin(), values.all.end());
+            break;
+        }
+        case SymbolKind::Net:
+        case SymbolKind::Variable: {
+            const auto* initializer = member.as<ValueSymbol>().getInitializer();
+            if (initializer == nullptr) break;
+            ValueCollector values;
+            initializer->visit(values);
+            graph.sources[&member].insert(values.all.begin(), values.all.end());
             break;
         }
         default:
@@ -268,9 +400,10 @@ void visitInstanceMember(const Compilation& comp, const Symbol& member,
 
 void collectInstances(const Compilation& comp, const Scope& scope,
                       const std::string& pathPrefix, const std::string& refPrefix,
+                      NetGraph& graph, std::vector<Unresolved>& unresolved,
                       std::vector<ElaboratedInstance>& out) {
     for (const auto& member : scope.members())
-        visitInstanceMember(comp, member, pathPrefix, refPrefix, out);
+        visitInstanceMember(comp, member, pathPrefix, refPrefix, graph, unresolved, out);
 }
 
 ModuleInfo extractModuleInfo(const Compilation& comp, const InstanceSymbol& topInst) {
@@ -518,7 +651,7 @@ ModuleInfo parseModuleFile(const std::string& path, const std::string& top,
 
     const auto& topInst = *topModules.front();
     if (instances != nullptr) {
-        collectInstances(compilation, topInst.body, "", "", *instances);
+        collectBody(compilation, topInst.body, "", "", *instances);
         std::sort(instances->begin(), instances->end(),
                   [](const ElaboratedInstance& a, const ElaboratedInstance& b) {
                       if (a.path != b.path) return a.path < b.path;

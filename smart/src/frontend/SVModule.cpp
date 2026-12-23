@@ -637,6 +637,17 @@ std::optional<ResetInfo> guessReset(const ModuleInfo& info,
     return std::nullopt;
 }
 
+std::optional<ResetInfo> parseReset(const std::string& text) {
+    if (text.empty()) return std::nullopt;
+    ResetInfo reset;
+    const auto colon = text.find(':');
+    reset.signal = text.substr(0, colon);
+    reset.active = 1;
+    reset.cycles = 2;
+    if (colon != std::string::npos) reset.active = std::stoi(text.substr(colon + 1));
+    return reset;
+}
+
 std::string dumpJson(const ModuleInfo& info) {
     std::ostringstream os;
     os << "{";
