@@ -104,8 +104,9 @@ public:
         }
         for (int q = 0; q < states; ++q)
             for (const int c : cubesOf(edge(q, q))) solver_.add({-cubes_[c].enabled});
-        if (states == 1)  // violations[0] would only double `always`
-            for (const int c : cubesOf(violation(0))) solver_.add({-cubes_[c].enabled});
+        if (states == 1)  // violations[0] only takes what `always` has no room for
+            solver_.add({-cubes_[cubesOf(violation(0)).front()].enabled,
+                         cubes_[cubesOf(0).back()].enabled});
         for (auto& off : kindOff_) off = solver_.newVariable();
     }
 
@@ -123,6 +124,7 @@ public:
             const int dead = at_[learner.ends_[t]][states_];
             demands_.push_back(learner.traces_.traces()[t].positive ? -dead : dead);
         }
+        if (states_ == 1) orderCubes(learner);
         std::sort(demands_.begin(), demands_.end());
         demands_.erase(std::unique(demands_.begin(), demands_.end()), demands_.end());
     }
@@ -184,16 +186,6 @@ public:
         for (int q = 0; q < states_; ++q) {
             result.violations[q] = guard(violation(q));
             for (int r = 0; r < states_; ++r) result.edges[q][r] = guard(edge(q, r));
-        }
-        // An automaton that never leaves state 0 used the others' room for
-        // invariants only: it has one state.
-        const auto& leaves = result.edges[0];
-        if (std::all_of(leaves.begin(), leaves.end(), [](const Guard& g) { return g.empty(); })) {
-            auto& more = result.violations[0];
-            result.always.insert(result.always.end(), more.begin(), more.end());
-            result.states = 1;
-            result.violations.assign(1, {});
-            result.edges.assign(1, std::vector<Guard>(1));
         }
         return result;
     }
@@ -394,6 +386,24 @@ private:
             for (int r = 0; r <= states_; ++r) solver_.add({-before[q], -next[q][r], after[r]});
         solver_.add({-before[states_], after[states_]});
         at_[index] = after;
+    }
+
+    // One state's cubes are interchangeable, across its two guards too: any
+    // automaton has its like in which the first negative trace is rejected by
+    // the first cube, the second by one of the first two, and so on. Without
+    // this, the solver refutes every order of the cubes by itself.
+    void orderCubes(const SatAutomatonLearner& learner) {
+        std::size_t allowed = 0;
+        for (const std::size_t t : learner.active_) {
+            if (learner.traces_.traces()[t].positive) continue;
+            if (++allowed == cubesOf(0).size() * 2) return;
+            Clause some{-solver_.newVariable()};
+            demands_.push_back(-some.front());
+            for (int n = learner.ends_[t]; n >= 0; n = learner.nodes_[n].parent)
+                for (std::size_t c = 0; c < allowed; ++c)
+                    some.push_back(cubes_[c].fires[slots_[learner.nodes_[n].letter]]);
+            solver_.add(some);
+        }
     }
 
     // Fresh variables of which exactly one holds.

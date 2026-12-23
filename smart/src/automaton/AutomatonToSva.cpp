@@ -169,7 +169,11 @@ Sva toSva(const std::vector<InterfaceSignal>& signals, const SafetyAutomaton& au
         return condition ? started : std::string();
     };
 
-    for (const auto& cube : automaton.always) {
+    Guard invariants = automaton.always;
+    if (automaton.states == 1)  // what a single state rejects is one as well
+        for (const auto& guard : automaton.violations)
+            invariants.insert(invariants.end(), guard.begin(), guard.end());
+    for (const auto& cube : invariants) {
         if (isHistory(cube) && !options.plain)
             sva.properties.push_back(writer.property("##1 " + writer.forbidBoolean(cube)));
         else
