@@ -75,6 +75,77 @@ private:
 
 }  // namespace
 
+class SatAutomatonLearner::Tier {
+public:
+    // Counts its solver calls in `solverCalls`. `previous`: the last kind of
+    // predicate the tier before this one has.
+    Tier(const TraceSet& traces, const LearnerOptions& options, Atom::Kind previous,
+         Atom::Kind last, int& solverCalls)
+        : traces_(traces), options_(options), previous_(previous),
+          predicates_(traces, upTo(options.predicates, last)), solverCalls_(solverCalls) {}
+
+    using Conflict = std::optional<std::pair<std::size_t, std::size_t>>;
+    // Take in the traces added since the last call. If a negative trace is now
+    // the start of a positive one, as far as this tier's predicates can see
+    // whatever bounds are offered, the result names the two, positive first, and
+    // solve() must not be called.
+    Conflict absorbTraces(const Deadline& deadline);
+
+    // Whether it has predicates that the tier before does not.
+    bool addsPredicates() const {
+        for (int p = 0; p < predicates_.size(); ++p)
+            if (predicates_.atom(p).kind > previous_) return true;
+        return false;
+    }
+
+    // Whether an automaton with exactly this many states separates the traces,
+    // fewer being refuted. If so, `result` has a cheapest one.
+    bool solve(int states, const Deadline& deadline, LearnResult& result);
+
+    void describe(LearnResult& result) const {
+        result.candidates = predicates_.candidates();
+        result.predicates = predicates_.size();
+        result.letters = static_cast<int>(letters_.size());
+        result.boundsDropped = predicates_.boundsDropped();
+    }
+
+private:
+    class Encoding;
+
+    static PredicateOptions upTo(PredicateOptions options, Atom::Kind last) {
+        options.maxKind = std::min(options.maxKind, last);
+        return options;
+    }
+    void project(const Deadline& deadline);  // the traces onto letters and nodes
+    void restart();  // forget conclusions drawn from fewer predicates
+    bool activateWrong(const SafetyAutomaton& automaton, const Deadline& deadline);
+
+    const TraceSet& traces_;
+    const LearnerOptions& options_;
+    const Atom::Kind previous_;
+    ObsEquivPredicates predicates_;
+
+    // A letter is a class of cycles no predicate tells apart, stood for by one
+    // of them. The runs over letters form a prefix tree. Letters and nodes are
+    // never removed; a trace whose cycles get split just moves to a new path.
+    struct Node { int parent, letter; };
+    std::vector<std::size_t> letters_;  // a representative cycle each
+    std::vector<Node> nodes_;
+    std::vector<int> ends_;  // each trace's last node
+    std::size_t absorbedSteps_ = 0;
+    Conflict conflict_;  // among the absorbed traces
+    // The traces given to the solver: those some smallest automaton for the
+    // others got wrong.
+    std::vector<std::size_t> active_;
+
+    int states_ = 1;  // fewer are refuted
+    int minCost_ = 0;  // with states_ states; cheaper is refuted
+    int& solverCalls_;
+    std::unique_ptr<Encoding> encoding_;  // for states_
+    // A smallest one for all traces of the last call, if that found one.
+    std::unique_ptr<SafetyAutomaton> last_;
+};
+
 // The SAT problem "is there a separating automaton with this many states?".
 //
 // Every guard has a fixed number of cubes, and a cube a selection variable for
@@ -87,7 +158,7 @@ private:
 // later. What the traces demand is assumed, not asserted: that a positive
 // trace's last node is not dead, and that a negative one's is. Only the active
 // traces are encoded.
-class SatAutomatonLearner::Encoding {
+class SatAutomatonLearner::Tier::Encoding {
 public:
     // Counts its solver calls in `solverCalls`.
     Encoding(int states, const LearnerOptions& options, int& solverCalls)
@@ -110,23 +181,23 @@ public:
 
     // Take in the new predicates, and what the active traces run through. Of
     // no more use after a Timeout.
-    void extend(const SatAutomatonLearner& learner, const Deadline& deadline) {
-        addAtoms(learner, deadline);
-        slots_.resize(learner.letters_.size(), -1);
-        at_.resize(learner.nodes_.size());
+    void extend(const Tier& tier, const Deadline& deadline) {
+        addAtoms(tier, deadline);
+        slots_.resize(tier.letters_.size(), -1);
+        at_.resize(tier.nodes_.size());
         demands_.clear();
-        for (const std::size_t t : learner.active_) {
+        for (const std::size_t t : tier.active_) {
             std::vector<int> path;
-            for (int n = learner.ends_[t]; n >= 0 && at_[n].empty(); n = learner.nodes_[n].parent)
+            for (int n = tier.ends_[t]; n >= 0 && at_[n].empty(); n = tier.nodes_[n].parent)
                 path.push_back(n);
             for (auto n = path.rbegin(); n != path.rend(); ++n) {
                 deadline.check();
-                addNode(learner, *n);
+                addNode(tier, *n);
             }
-            const int dead = at_[learner.ends_[t]][states_];
-            demands_.push_back(learner.traces_.traces()[t].positive ? -dead : dead);
+            const int dead = at_[tier.ends_[t]][states_];
+            demands_.push_back(tier.traces_.traces()[t].positive ? -dead : dead);
         }
-        if (states_ == 1) orderCubes(learner);
+        if (states_ == 1) orderCubes(tier);
         std::sort(demands_.begin(), demands_.end());
         demands_.erase(std::unique(demands_.begin(), demands_.end()), demands_.end());
     }
@@ -229,14 +300,14 @@ private:
     // The literals from atom `from` on that keep a cube from firing on the
     // letter. A history atom in a first cycle does so in either polarity. Of a
     // family, the loosest bound the letter breaks stands for the tighter ones.
-    Literals falseLiterals(const SatAutomatonLearner& learner, std::size_t letter,
+    Literals falseLiterals(const Tier& tier, std::size_t letter,
                            int from) const {
-        const auto step = learner.letters_[letter];
-        const auto value = [&](int p) { return learner.predicates_.value(p, step); };
+        const auto step = tier.letters_[letter];
+        const auto value = [&](int p) { return tier.predicates_.value(p, step); };
         Literals result;
         for (int p = from; p < static_cast<int>(atoms_.size()); ++p) {
             if (isBound(atoms_[p])) continue;
-            const bool undefined = atoms_[p].isHistory() && learner.traces_.isFirst(step);
+            const bool undefined = atoms_[p].isHistory() && tier.traces_.isFirst(step);
             if (value(p) || undefined) result.emplace_back(p, 0);
             if (!value(p) || undefined) result.emplace_back(p, 1);
         }
@@ -267,21 +338,21 @@ private:
         return f;
     }
 
-    void addAtoms(const SatAutomatonLearner& learner, const Deadline& deadline) {
+    void addAtoms(const Tier& tier, const Deadline& deadline) {
         const int oldCount = static_cast<int>(atoms_.size());
-        const int count = learner.predicates_.size();
+        const int count = tier.predicates_.size();
         if (count == oldCount && complete_ != 0) return;
         const std::size_t oldFamilies = families_.size();
         std::vector<std::size_t> familyOf(count);
         for (int p = oldCount; p < count; ++p) {
-            atoms_.push_back(learner.predicates_.atom(p));
+            atoms_.push_back(tier.predicates_.atom(p));
             if (isBound(atoms_[p])) familyOf[p] = place(p);
         }
         complete_ = solver_.newVariable();
         std::vector<Literals> reasons;
         for (const int letter : letters_) {
             deadline.check();
-            reasons.push_back(falseLiterals(learner, letter, oldCount));
+            reasons.push_back(falseLiterals(tier, letter, oldCount));
         }
 
         for (auto& cube : cubes_) {
@@ -339,11 +410,11 @@ private:
         solver_.add({-cube.later[slot], -complete_});
     }
 
-    void addLetter(const SatAutomatonLearner& learner, int letter) {
+    void addLetter(const Tier& tier, int letter) {
         const std::size_t slot = letters_.size();
         slots_[letter] = static_cast<int>(slot);
         letters_.push_back(letter);
-        const auto reasons = falseLiterals(learner, letter, 0);
+        const auto reasons = falseLiterals(tier, letter, 0);
         for (auto& cube : cubes_) {
             cube.fires.push_back(solver_.newVariable());
             cube.later.push_back(0);
@@ -378,9 +449,9 @@ private:
         }
     }
 
-    void addNode(const SatAutomatonLearner& learner, int index) {
-        const Node node = learner.nodes_[index];
-        if (slots_[node.letter] < 0) addLetter(learner, node.letter);
+    void addNode(const Tier& tier, int index) {
+        const Node node = tier.nodes_[index];
+        if (slots_[node.letter] < 0) addLetter(tier, node.letter);
         const auto* next = &next_[slots_[node.letter] * states_];
         if (node.parent < 0) {  // the first cycle, read in state 0
             at_[index] = next[0];
@@ -398,16 +469,16 @@ private:
     // automaton has its like in which the first negative trace is rejected by
     // the first cube, the second by one of the first two, and so on. Without
     // this, the solver refutes every order of the cubes by itself.
-    void orderCubes(const SatAutomatonLearner& learner) {
+    void orderCubes(const Tier& tier) {
         std::size_t allowed = 0;
-        for (const std::size_t t : learner.active_) {
-            if (learner.traces_.traces()[t].positive) continue;
+        for (const std::size_t t : tier.active_) {
+            if (tier.traces_.traces()[t].positive) continue;
             if (++allowed == cubesOf(0).size() * 2) return;
             Clause some{-solver_.newVariable()};
             demands_.push_back(-some.front());
-            for (int n = learner.ends_[t]; n >= 0; n = learner.nodes_[n].parent)
+            for (int n = tier.ends_[t]; n >= 0; n = tier.nodes_[n].parent)
                 for (std::size_t c = 0; c < allowed; ++c)
-                    some.push_back(cubes_[c].fires[slots_[learner.nodes_[n].letter]]);
+                    some.push_back(cubes_[c].fires[slots_[tier.nodes_[n].letter]]);
             solver_.add(some);
         }
     }
@@ -524,17 +595,8 @@ private:
     int& solverCalls_;
 };
 
-SatAutomatonLearner::SatAutomatonLearner(std::vector<InterfaceSignal> signals,
-                                         LearnerOptions options)
-    : traces_(std::move(signals)), options_(options), predicates_(traces_, options.predicates) {
-    if (options.maxStates < 1 || options.cubesPerGuard < 1 || options.literalsPerCube < 1)
-        throw std::invalid_argument("the learner needs at least one state, cube and literal");
-}
-
-SatAutomatonLearner::~SatAutomatonLearner() = default;
-
-void SatAutomatonLearner::absorbTraces(const Deadline& deadline) {
-    if (absorbedSteps_ == traces_.stepCount()) return;
+SatAutomatonLearner::Tier::Conflict SatAutomatonLearner::Tier::absorbTraces(const Deadline& deadline) {
+    if (absorbedSteps_ == traces_.stepCount()) return conflict_;
     if (options_.rebuild) {
         predicates_.clear();
         letters_.clear();
@@ -544,16 +606,45 @@ void SatAutomatonLearner::absorbTraces(const Deadline& deadline) {
     }
     if (predicates_.refresh(deadline)) restart();  // smaller automata may exist after all
     project(deadline);
+
+    // Negative traces that look like the start of a positive one. If they are
+    // not, a bound was left out that tells the two apart: put it back. Each
+    // round does so for good for at least one pair.
+    const std::size_t absorbed = absorbedSteps_;
+    absorbedSteps_ = 0;  // until it is done
+    conflict_.reset();
+    for (bool again = true; again;) {
+        again = false;
+        // The positive trace through each node, if any.
+        std::vector<int> positiveThrough(nodes_.size(), -1);
+        for (std::size_t t = 0; t < ends_.size(); ++t)
+            if (traces_.traces()[t].positive)
+                for (int n = ends_[t]; n >= 0 && positiveThrough[n] < 0; n = nodes_[n].parent)
+                    positiveThrough[n] = static_cast<int>(t);
+        for (std::size_t t = 0; t < ends_.size() && !conflict_; ++t) {
+            if (traces_.traces()[t].positive || positiveThrough[ends_[t]] < 0) continue;
+            const auto positive = static_cast<std::size_t>(positiveThrough[ends_[t]]);
+            restart();
+            if (predicates_.separate(traces_.traces()[positive], traces_.traces()[t], deadline))
+                again = true;
+            else
+                conflict_ = std::make_pair(positive, t);
+        }
+        if (conflict_) break;
+        if (again) project(deadline);
+    }
+    absorbedSteps_ = absorbed;
+    return conflict_;
 }
 
-void SatAutomatonLearner::restart() {
+void SatAutomatonLearner::Tier::restart() {
     states_ = 1;
     minCost_ = 0;
     encoding_.reset();
     last_.reset();
 }
 
-void SatAutomatonLearner::project(const Deadline& deadline) {
+void SatAutomatonLearner::Tier::project(const Deadline& deadline) {
     absorbedSteps_ = 0;  // until it is done
     bool history = false;
     for (int p = 0; p < predicates_.size(); ++p)
@@ -589,78 +680,33 @@ void SatAutomatonLearner::project(const Deadline& deadline) {
     absorbedSteps_ = traces_.stepCount();
 }
 
-LearnResult SatAutomatonLearner::learn() {
-    solverCalls_ = 0;
-    LearnResult result;
-    try {
-        result = search(options_.timeoutMs > 0
-                            ? Deadline(std::chrono::milliseconds(options_.timeoutMs))
-                            : Deadline());
-    } catch (const Timeout&) {
-        result.status = LearnStatus::TimedOut;
+// Replays every trace, on the traces' own values rather than on letters, and
+// activates the shortest positive and negative one the automaton gets wrong.
+// False if there is none.
+bool SatAutomatonLearner::Tier::activateWrong(const SafetyAutomaton& automaton,
+                                              const Deadline& deadline) {
+    std::array<std::optional<std::size_t>, 2> wrong;
+    const auto length = [&](std::size_t t) {
+        return traces_.traces()[t].end - traces_.traces()[t].begin;
+    };
+    for (std::size_t t = 0; t < ends_.size(); ++t) {
+        deadline.check();
+        const auto& trace = traces_.traces()[t];
+        auto& shortest = wrong[trace.positive];
+        if (shortest && length(*shortest) <= length(t)) continue;
+        if (automaton.firstViolation(traces_, traces_.steps(trace)).has_value() == trace.positive)
+            shortest = t;
     }
-    result.candidates = predicates_.candidates();
-    result.predicates = predicates_.size();
-    result.letters = static_cast<int>(letters_.size());
-    result.solverCalls = solverCalls_;
-    result.boundsDropped = predicates_.boundsDropped();
-    return result;
+    for (const auto& t : wrong) {
+        if (!t) continue;
+        if (std::find(active_.begin(), active_.end(), *t) != active_.end())
+            throw std::logic_error("the learned automaton fails a trace it was learned from");
+        active_.push_back(*t);
+    }
+    return wrong[0] || wrong[1];
 }
 
-LearnResult SatAutomatonLearner::search(const Deadline& deadline) {
-    absorbTraces(deadline);
-
-    LearnResult result;
-    // Negative traces that look like the start of a positive one. If they are
-    // not, a bound was left out that tells the two apart: put it back. Each
-    // round does so for good for at least one pair.
-    for (bool again = true; again;) {
-        again = false;
-        // The positive trace through each node, if any.
-        std::vector<int> positiveThrough(nodes_.size(), -1);
-        for (std::size_t t = 0; t < ends_.size(); ++t)
-            if (traces_.traces()[t].positive)
-                for (int n = ends_[t]; n >= 0 && positiveThrough[n] < 0; n = nodes_[n].parent)
-                    positiveThrough[n] = static_cast<int>(t);
-        for (std::size_t t = 0; t < ends_.size(); ++t) {
-            if (traces_.traces()[t].positive || positiveThrough[ends_[t]] < 0) continue;
-            const auto positive = static_cast<std::size_t>(positiveThrough[ends_[t]]);
-            restart();
-            if (!predicates_.separate(traces_.traces()[positive], traces_.traces()[t], deadline)) {
-                result.status = LearnStatus::Indistinguishable;
-                result.conflict = {positive, t};
-                return result;
-            }
-            again = true;
-        }
-        if (again) project(deadline);
-    }
-
-    // Replays every trace, on the traces' own values rather than on letters,
-    // and activates the shortest positive and negative one the automaton gets
-    // wrong. False if there is none.
-    const auto activateWrong = [&](const SafetyAutomaton& automaton) {
-        std::array<std::optional<std::size_t>, 2> wrong;
-        const auto length = [&](std::size_t t) {
-            return traces_.traces()[t].end - traces_.traces()[t].begin;
-        };
-        for (std::size_t t = 0; t < ends_.size(); ++t) {
-            deadline.check();
-            const auto& trace = traces_.traces()[t];
-            auto& shortest = wrong[trace.positive];
-            if (shortest && length(*shortest) <= length(t)) continue;
-            if (automaton.firstViolation(traces_, traces_.steps(trace)).has_value() == trace.positive)
-                shortest = t;
-        }
-        for (const auto& t : wrong) {
-            if (!t) continue;
-            if (std::find(active_.begin(), active_.end(), *t) != active_.end())
-                throw std::logic_error("the learned automaton fails a trace it was learned from");
-            active_.push_back(*t);
-        }
-        return wrong[0] || wrong[1];
-    };
-
+bool SatAutomatonLearner::Tier::solve(int states, const Deadline& deadline, LearnResult& result) {
     // Traces only ever raise the minimum, so a smallest automaton for some of
     // them that agrees with all of them is a smallest one for all, and one
     // from an earlier call that still agrees is still a smallest one.
@@ -669,11 +715,12 @@ LearnResult SatAutomatonLearner::search(const Deadline& deadline) {
         result.automaton = automaton;
         result.cost = minCost_;
         result.activeTraces = active_.size();
-        return result;
+        return true;
     };
-    if (last_ && !activateWrong(*last_)) return separated(*last_);
+    if (states_ > states) return false;
+    if (last_ && !activateWrong(*last_, deadline)) return separated(*last_);
     last_.reset();
-    while (states_ <= options_.maxStates) {
+    while (states_ == states) {
         // A Timeout in extend() leaves an encoding half built, so that one is
         // dropped; in minimise() it only ends a solver call.
         auto encoding = encoding_ ? std::move(encoding_)
@@ -684,16 +731,77 @@ LearnResult SatAutomatonLearner::search(const Deadline& deadline) {
             ++states_;
             minCost_ = 0;
             encoding_.reset();
-            continue;
+            return false;
         }
         minCost_ = encoding_->minCost();
         auto automaton = encoding_->automaton();
-        if (activateWrong(automaton)) continue;
+        if (activateWrong(automaton, deadline)) continue;
         last_ = std::make_unique<SafetyAutomaton>(std::move(automaton));
         return separated(*last_);
     }
-    result.status = LearnStatus::BoundExceeded;
+    return false;
+}
+
+SatAutomatonLearner::SatAutomatonLearner(std::vector<InterfaceSignal> signals,
+                                         LearnerOptions options)
+    : traces_(std::move(signals)), options_(options) {
+    if (options.maxStates < 1 || options.cubesPerGuard < 1 || options.literalsPerCube < 1)
+        throw std::invalid_argument("the learner needs at least one state, cube and literal");
+    using Kind = Atom::Kind;
+    Kind previous = Kind::True;
+    const auto add = [&](Kind last) {
+        tiers_.push_back(std::make_unique<Tier>(traces_, options_, previous, last, solverCalls_));
+        previous = last;
+    };
+    if (options.tiers) {
+        add(Kind::Less);
+        add(Kind::EqualConst);
+    }
+    add(Kind::SumAtMostConst);
+}
+
+SatAutomatonLearner::~SatAutomatonLearner() = default;
+
+LearnResult SatAutomatonLearner::learn() {
+    solverCalls_ = 0;
+    LearnResult result;
+    try {
+        search(options_.timeoutMs > 0 ? Deadline(std::chrono::milliseconds(options_.timeoutMs))
+                                      : Deadline(),
+               result);
+    } catch (const Timeout&) {
+        result.status = LearnStatus::TimedOut;
+    }
+    result.solverCalls = solverCalls_;
     return result;
+}
+
+void SatAutomatonLearner::search(const Deadline& deadline, LearnResult& result) {
+    // A tier takes in the traces when it is first asked, as most searches end
+    // before the last one. It is of use if it tells the traces apart, and by
+    // more than the tier before has.
+    const int count = static_cast<int>(tiers_.size());
+    std::vector<std::optional<bool>> useful(tiers_.size());
+    for (int states = 1; states <= options_.maxStates; ++states) {
+        for (int t = 0; t < count; ++t) {
+            auto& tier = *tiers_[t];
+            if (!useful[t]) {
+                const auto conflict = tier.absorbTraces(deadline);
+                tier.describe(result);
+                if (conflict && t + 1 == count) {
+                    result.status = LearnStatus::Indistinguishable;
+                    result.conflict = *conflict;
+                    return;
+                }
+                useful[t] = !conflict && (t == 0 || tier.addsPredicates());
+            }
+            if (!*useful[t] || !tier.solve(states, deadline, result)) continue;
+            result.tier = t;
+            tier.describe(result);
+            return;
+        }
+    }
+    result.status = LearnStatus::BoundExceeded;
 }
 
 }  // namespace automaton

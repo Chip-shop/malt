@@ -2,9 +2,17 @@
 // every positive trace and rejects every negative one, by incremental SAT.
 //
 // "Smallest" is lexicographic and exact within the guard shape LearnerOptions
-// allows and the predicates offered: fewest states first, then fewest cubes
-// plus literals. Every smaller state count was refuted by the solver, not
-// skipped. Among equals, the simplest kinds of predicate are preferred.
+// allows and the predicates offered: fewest states first, then the lowest
+// predicate tier, then fewest cubes plus literals. Every smaller state count was
+// refuted by the solver, not skipped. Among equals, the simplest kinds of
+// predicate are preferred.
+//
+// The tiers are the predicates without constants, those that compare one
+// signal with a constant, and those that do so with a sum. Each includes the
+// ones before. Proving that no cheaper automaton exists is what takes the
+// solver long, and wide data brings hundreds of constants, so the search
+// starts without them. An automaton without constants is therefore preferred
+// to a cheaper one, of as many states, that needs some.
 //
 // The solver stays alive between calls to learn(). A new trace only adds
 // clauses, also when it introduces new predicates, so a CEGIS loop keeps what
@@ -37,6 +45,9 @@ struct LearnerOptions {
     // in the same order would. Slower, but it does not matter which of them
     // came before an earlier learn().
     bool rebuild = false;
+    // False: one tier of all predicates, so that cost alone decides between
+    // automata with as many states.
+    bool tiers = true;
     PredicateOptions predicates;
 };
 
@@ -54,6 +65,7 @@ struct LearnResult {
     LearnStatus status = LearnStatus::BoundExceeded;
     SafetyAutomaton automaton;  // valid when Separated
     int cost = 0;               // cubes plus literals of all guards
+    int tier = 0;               // the predicate tier that separated the traces
     std::pair<std::size_t, std::size_t> conflict{};  // positive, negative trace
 
     std::size_t candidates = 0;  // predicates considered for the latest traces
@@ -79,35 +91,15 @@ public:
     LearnResult learn();
 
 private:
-    class Encoding;
+    // The search over one tier's predicates, with a solver of its own.
+    class Tier;
 
-    LearnResult search(const Deadline& deadline);
-    void absorbTraces(const Deadline& deadline);
-    void project(const Deadline& deadline);  // the traces onto letters and nodes
-    void restart();  // forget conclusions drawn from fewer predicates
+    void search(const Deadline& deadline, LearnResult& result);
 
     TraceSet traces_;
     LearnerOptions options_;
-    ObsEquivPredicates predicates_;
-
-    // A letter is a class of cycles no predicate tells apart, stood for by one
-    // of them. The runs over letters form a prefix tree. Letters and nodes are
-    // never removed; a trace whose cycles get split just moves to a new path.
-    struct Node { int parent, letter; };
-    std::vector<std::size_t> letters_;  // a representative cycle each
-    std::vector<Node> nodes_;
-    std::vector<int> ends_;  // each trace's last node
-    std::size_t absorbedSteps_ = 0;
-    // The traces given to the solver: those some smallest automaton for the
-    // others got wrong.
-    std::vector<std::size_t> active_;
-
-    int states_ = 1;  // fewer are refuted
-    int minCost_ = 0;  // with states_ states; cheaper is refuted
     int solverCalls_ = 0;  // in this learn()
-    std::unique_ptr<Encoding> encoding_;  // for states_
-    // A smallest one for all traces of the last call, if that found one.
-    std::unique_ptr<SafetyAutomaton> last_;
+    std::vector<std::unique_ptr<Tier>> tiers_;
 };
 
 }  // namespace automaton

@@ -75,11 +75,12 @@ std::vector<ObsEquivPredicates::Quantity> ObsEquivPredicates::quantities() const
     const auto& signals = traces_.signals();
     const int count = static_cast<int>(signals.size());
     std::vector<Quantity> result;
-    for (int a = 0; a < count; ++a)
+    for (int a = 0; options_.maxKind >= Atom::Kind::AtMostConst && a < count; ++a)
         if (signals[a].width > 1) result.push_back({Atom::Kind::AtMostConst, a, -1});
     // At most 63 bits each, so that the sum fits a limb.
     const auto summand = [&](int s) { return signals[s].width > 1 && signals[s].width <= 63; };
-    for (int a = 0; options_.sums && a < count; ++a)
+    const bool sums = options_.sums && options_.maxKind >= Atom::Kind::SumAtMostConst;
+    for (int a = 0; sums && a < count; ++a)
         for (int b = a + 1; b < count; ++b)
             if (summand(a) && summand(b)) result.push_back({Atom::Kind::SumAtMostConst, a, b});
     return result;

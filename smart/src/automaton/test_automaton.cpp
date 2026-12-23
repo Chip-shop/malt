@@ -790,6 +790,15 @@ void testSvaWithEbmc(const fs::path& scratch) {
         return step;
     };
     const auto stream = learn(handshake(2));
+    // The same automaton, started in the state that remembers the stall.
+    auto swapped = stream.automaton;
+    std::swap(swapped.violations[0], swapped.violations[1]);
+    std::swap(swapped.edges[0][1], swapped.edges[1][0]);
+    const bool idle = stream.automaton.violations[0].empty();
+    check(!idle || !toSva(handshake(2).signals, swapped).monitor.empty(),
+          "starting in a state that rejects without history needs the monitor");
+    run("handshake_swapped", handshake(2).signals, swapped, temporal, stalls);
+
     run("handshake", handshake(2).signals, stream.automaton, temporal, stalls);
     run("handshake_plain", handshake(2).signals, stream.automaton, plain, stalls);
     run("handshake_reset", handshake(2).signals, stream.automaton, reset, stalls);
@@ -800,6 +809,20 @@ void testSvaWithEbmc(const fs::path& scratch) {
     const auto pulses = [](Random& random, const Trace&) {
         return Step{random.chance(30), random.chance(85)};
     };
+    const Signals held{{"hold"}, {"w", 3}};
+    SafetyAutomaton remembering;  // state 0: w is held, unless in a first cycle
+    remembering.states = 2;
+    remembering.violations = {{{{{Atom::Kind::Stable, 1, -1, {}}, false}}}, {}};
+    remembering.edges = {{{}, {{{{Atom::Kind::True, 0, -1, {}}, false}}}},
+                         {{{{{Atom::Kind::True, 0, -1, {}}, true}}}, {}}};
+    check(joined(toSva(held, remembering).properties) == "(hold) |=> ($stable(w))",
+          "a state that rejects by history only needs no monitor to start in");
+    run("started_remembering", held, remembering, temporal, [](Random& random, const Trace& before) {
+        Step step{random.below(2), random.below(8)};
+        if (!before.empty() && before.back()[0] && random.chance(75)) step[1] = before.back()[1];
+        return step;
+    });
+
     run("latency", latency.signals, three.automaton, temporal, pulses);
     run("latency_reset", latency.signals, three.automaton, reset, pulses);
 
@@ -907,6 +930,36 @@ void testSvaWithEbmc(const fs::path& scratch) {
     run("carry", limbs, invariant({{none}}), temporal, extremes);
 }
 
+// Predicates come in tiers: constants are offered only once the relations
+// between signals do not separate with as many states.
+void testTiers() {
+    LearnerOptions single;
+    single.tiers = false;
+    const std::vector<std::pair<Problem, int>> problems = {
+        {mutex(), 0}, {addressBelowLimit(), 0}, {handshake(32), 0}, {addressBound(), 1}, {sumBound(), 2}};
+    for (const auto& [problem, tier] : problems) {
+        const auto tiered = learn(problem), exact = learn(problem, single);
+        const auto sva = joined(toSva(problem.signals, tiered.automaton).properties);
+        check(tiered.status == LearnStatus::Separated && tiered.tier == tier &&
+                  tiered.automaton.states == exact.automaton.states && tiered.cost == exact.cost &&
+                  sva == joined(toSva(problem.signals, exact.automaton).properties),
+              "tier " + std::to_string(tiered.tier) + " finds what all predicates at once find: " + sva);
+    }
+
+    // x <= 3 separates with one state, and so does x < y in the first traces.
+    // A later trace breaks the relation, and only then is the constant used.
+    SatAutomatonLearner learner({{"x", 8}, {"y", 8}});
+    learner.addPositiveTrace({{1, 9}, {3, 200}, {2, 7}});
+    learner.addNegativeTrace({{1, 9}, {4, 3}});
+    const auto before = learner.learn();
+    learner.addPositiveTrace({{3, 0}, {0, 0}});
+    learner.addNegativeTrace({{0, 5}, {9, 200}});
+    const auto after = learner.learn();
+    check(before.tier == 0 && after.tier == 1 && after.automaton.states == 1 &&
+              joined(toSva({{"x", 8}, {"y", 8}}, after.automaton).properties) == "x <= 8'd3",
+          "a later trace brings in the constants");
+}
+
 // --- benchmark --------------------------------------------------------------
 
 double milliseconds(const std::function<void()>& work, int repeats) {
@@ -976,9 +1029,9 @@ std::string sygus(const Problem& problem, int latency, const SafetyAutomaton& au
 }
 
 void bench(const fs::path& scratch) {
-    std::cout << "| problem | traces x longest | predicates (candidates) | states | learner ms | "
+    std::cout << "| problem | traces x longest | predicates (candidates) | tier | states | one tier ms | tiers ms | speedup | "
                  "learned SVA | cvc5 SyGuS ms | cvc5 SyGuS answer |\n"
-                 "|---|---|---|---|---|---|---|---|\n"
+                 "|---|---|---|---|---|---|---|---|---|---|---|\n"
               << std::fixed << std::setprecision(1);
     const std::vector<std::pair<Problem, int>> problems = {
         {mutex(), 0}, {addressBelowLimit(), 0}, {addressBound(), 0}, {sumBound(), 0},
@@ -987,13 +1040,17 @@ void bench(const fs::path& scratch) {
     for (const auto& [problem, latency] : problems) {
         LearnResult result;
         const double time = milliseconds([&, &p = problem] { result = learn(p); }, 3);
+        LearnerOptions single;
+        single.tiers = false;
+        const double singleTime = milliseconds([&, &p = problem] { learn(p, single); }, 3);
         double sygusTime = 0;
         const auto answer = sygus(problem, latency, result.automaton, scratch, sygusTime);
         const auto sva = toSva(problem.signals, result.automaton);
         std::cout << "| " << problem.name << " | "
                   << problem.positives.size() + problem.negatives.size() << " x "
                   << problem.positives.front().size() << " | " << result.predicates << " ("
-                  << result.candidates << ") | " << result.automaton.states << " | " << time << " | `"
+                  << result.candidates << ") | " << result.tier << " | " << result.automaton.states << " | "
+                  << singleTime << " | " << time << " | " << singleTime / time << "x | `"
                   << joined(sva.properties) << (sva.monitor.empty() ? "" : "` + state register `")
                   << "` | " << sygusTime << " | `" << answer << "` |" << std::endl;
     }
@@ -1036,6 +1093,7 @@ int main(int argc, char** argv) {
         {"brute_force", testMinimalityByBruteForce},
         {"vocabulary", testVocabulary},
         {"batches", testBatches},
+        {"tiers", testTiers},
         {"edges", testEdges},
         {"expression_signals", testExpressionSignals},
         {"ebmc", [&] { testSvaWithEbmc(scratch); }},

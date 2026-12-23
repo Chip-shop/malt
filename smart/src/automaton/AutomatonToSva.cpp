@@ -150,9 +150,10 @@ private:
 
 // Whether the second state says no more than "edges[0][1] held in the previous
 // cycle": wherever state 1 does not reject, it stays in state 1 exactly when
-// state 0 would enter it. Decided over all valuations of the predicates, as if
-// they were independent, so a yes is always right.
-bool remembersOneCycle(const SafetyAutomaton& automaton) {
+// state 0 would enter it. With `everywhere`, also where it does. Decided over
+// all valuations of the predicates, as if they were independent, so a yes is
+// always right.
+bool remembersOneCycle(const SafetyAutomaton& automaton, bool everywhere = false) {
     if (automaton.states != 2 || !automaton.violations[0].empty()) return false;
     const auto key = [](const Atom& a) { return std::tie(a.kind, a.a, a.b, a.constant); };
     std::map<decltype(key(Atom{})), int> index;
@@ -170,11 +171,27 @@ bool remembersOneCycle(const SafetyAutomaton& automaton) {
                 });
             });
         };
-        if (!holds(automaton.always) && !holds(automaton.violations[1]) &&
-            holds(enter) == holds(leave))
-            return false;
+        const bool rejects = holds(automaton.always) || holds(automaton.violations[1]);
+        if ((everywhere || !rejects) && holds(enter) == holds(leave)) return false;
     }
     return true;
+}
+
+// The learner may as well start in the state that remembers the condition, if
+// that state rejects by history only and so never in the first cycle. The same
+// automaton with its states exchanged then has the form above.
+SafetyAutomaton startIdle(const SafetyAutomaton& automaton) {
+    if (automaton.states != 2 || automaton.violations[0].empty()) return automaton;
+    const auto plainEdge = [](const Guard& guard) {
+        return std::none_of(guard.begin(), guard.end(), isHistory);
+    };
+    if (!std::all_of(automaton.violations[0].begin(), automaton.violations[0].end(), isHistory) ||
+        !plainEdge(automaton.edges[0][1]) || !plainEdge(automaton.edges[1][0]))
+        return automaton;
+    auto swapped = automaton;
+    std::swap(swapped.violations[0], swapped.violations[1]);
+    std::swap(swapped.edges[0][1], swapped.edges[1][0]);
+    return remembersOneCycle(swapped, true) ? swapped : automaton;
 }
 
 }  // namespace
@@ -184,8 +201,9 @@ std::string numberText(int width, const std::vector<std::uint64_t>& limbs) {
 }
 std::string operandText(const InterfaceSignal& signal) { return Writer::operand(signal); }
 
-Sva toSva(const std::vector<InterfaceSignal>& signals, const SafetyAutomaton& automaton,
+Sva toSva(const std::vector<InterfaceSignal>& signals, const SafetyAutomaton& learned,
           const SvaOptions& options) {
+    const auto automaton = startIdle(learned);
     const Writer writer(signals, options);
     Sva sva;
     const std::string state = options.name + "_state", started = options.name + "_started";
