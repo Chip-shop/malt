@@ -6,6 +6,7 @@
 
 #include "AutomatonToSva.h"
 #include "SatAutomatonLearner.h"
+#include "VcdTraceReader.h"
 
 #include "Ebmc.h"
 #include "SyGuSGenerater.h"
@@ -684,6 +685,60 @@ void testExpressionSignals() {
     expect({"a0 && a1 stays low", {{"a0 && a1"}}, {{{0}}}, {{{1}}}}, 1, {"!(a0 && a1)"});
 }
 
+void testTraceReader(const fs::path& scratch) {
+    const auto write = [&](const std::string& name, const std::string& text) {
+        std::ofstream(scratch / name) << text;
+        return (scratch / name).string();
+    };
+    // As the harness dumps it: twice a cycle, before the edge and after.
+    const std::string wide = "1" + std::string(35, '0') + "1" + std::string(63, '0');  // bits 99, 63
+    const VcdTraceReader simulation(write("sim.vcd",
+        "$timescale 1ps $end\n$scope module TOP $end\n $var wire 1 c clk $end\n"
+        " $scope module top $end\n  $var wire 1 c clk $end\n  $var wire 1 r rst_n $end\n"
+        "  $scope module gen[1] $end\n   $scope module u $end\n"
+        "    $var wire 100 w w [99:0] $end\n    $var wire 1 v v $end\n"
+        "   $upscope $end\n  $upscope $end\n $upscope $end\n$upscope $end\n$enddefinitions $end\n"
+        "#0\n0c\n0r\n0v\nb1 w\n#5\n1c\n#10\n0c\n1r\n1v\nb" + wide + " w\n#15\n1c\n0v\n"
+        "#20\n0c\nb101 w\n#25\n1c\nb0 w\n#30\n0c\n1v\n#35\n1c\n#40\n0c\n0r\n#45\n1c\n"));
+    const std::vector<VcdSlice> slices{{"top.gen[1].u.v"}, {"top.gen[1].u.w", 100}, {"top.gen[1].u.w", 37, 63}};
+    const std::uint64_t high = std::uint64_t{1} << 35, low = std::uint64_t{1} << 63;
+    check(simulation.read(slices, {"top.clk", "top.rst_n"}) ==
+              Trace({{1, low, high, (std::uint64_t{1} << 36) | 1}, {0, 5, 0, 0}, {1, 0, 0, 0}}),
+          "a simulation is sampled before each edge, out of reset, with 100-bit words");
+    check(simulation.read({{"top.clk"}}).size() == 10 && simulation.has("top.rst_n") &&
+              !simulation.has("TOP.top.rst_n"),
+          "without a clock every time stamp is a cycle, and the wrapper is not in a name");
+    const auto throws = [&](const std::vector<VcdSlice>& bad) {
+        try { simulation.read(bad); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    check(throws({{"top.none"}}) && throws({{"top.gen[1].u.w", 2, 99}}),
+          "a net or a bit that is not in the trace is an error");
+
+    // As EBMC writes one: a time stamp a cycle, hierarchical identifiers.
+    const VcdTraceReader counterexample(write("cex.vcd",
+        "$timescale\n  1ns\n$end\n$scope module m $end\n  $var wire 1 m.rst rst $end\n"
+        "  $var wire 4 m.a a [3:0] $end\n$upscope $end\n$enddefinitions $end\n"
+        "#0\n1m.rst\nb0001 m.a\n#1\n0m.rst\n#2\nb1100 m.a\n#3\nb1x00 m.a\n#4\nb0000 m.a\n"));
+    check(counterexample.read({{"m.a", 4}, {"m.a", 2, 2}}, {"", "m.rst", true}) ==
+              Trace({{1, 0}, {12, 3}}),
+          "a counterexample ends before its first unknown value");
+    check(counterexample.read({{"m.a", 2}}, {"", "m.rst", true}).size() == 4,
+          "an unknown bit outside the slice does not matter");
+    // Indexed and numbered scopes, and packed arrays of any dimension.
+    const VcdTraceReader arrays(write("arrays.vcd",
+        "$scope module m $end\n$scope module 7 $end\n$upscope $end\n"
+        "$scope module g[0].h[2] $end\n$var wire 12 a d [0:1][0:1][2:0] $end\n$upscope $end\n"
+        "$var wire 4 b e [0:1] [1:0] $end\n$upscope $end\n$enddefinitions $end\n"
+        "#0\nb110000000001 a\nb1000 b\n"));
+    check(arrays.read({{"m.g[0].h[2].d", 3, 9}, {"m.e", 4}}) == Trace({{6, 8}}),
+          "indexed scopes and packed arrays are read by their full names");
+    std::ofstream(scratch / "bad.vcd") << "$scope module";
+    bool refused = false;
+    try { VcdTraceReader bad((scratch / "bad.vcd").string()); } catch (const std::runtime_error&) { refused = true; }
+    check(refused, "a file that is no waveform is an error");
+}
+
 // The emitted SVA against the automaton: EBMC replays random traces, each from
 // a ROM in its own module. At every bound it must refute exactly those that are
 // rejected by then, so also the cycle of the first violation is compared, and
@@ -1096,6 +1151,7 @@ int main(int argc, char** argv) {
         {"tiers", testTiers},
         {"edges", testEdges},
         {"expression_signals", testExpressionSignals},
+        {"trace_reader", [&] { testTraceReader(scratch); }},
         {"ebmc", [&] { testSvaWithEbmc(scratch); }},
         {"--bench", [&] { bench(scratch); }}};
     std::size_t ran = 0;

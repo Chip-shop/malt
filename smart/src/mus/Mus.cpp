@@ -422,6 +422,32 @@ std::set<std::string> difference(const std::set<std::string>& a,
 
 }  // namespace
 
+std::vector<int> minimalSubset(std::vector<int> order, const MonotonePredicate& holds) {
+    std::vector<int> kept = order;
+    std::sort(kept.begin(), kept.end());
+    for (const int element : order) {
+        auto without = kept;
+        without.erase(std::find(without.begin(), without.end(), element));
+        if (holds(without)) kept = std::move(without);
+    }
+    return kept;
+}
+
+std::optional<CausalCut> minimalCausalCut(const std::vector<int>& order,
+                                          const CutOracle& refute) {
+    CausalCut cut;
+    const auto violates = [&](const std::vector<int>& freed) {
+        auto counterexample = refute(freed);
+        if (counterexample) cut.counterexample = std::move(*counterexample);
+        return counterexample.has_value();
+    };
+    auto all = order;
+    std::sort(all.begin(), all.end());
+    if (!violates(all)) return std::nullopt;
+    cut.signals = minimalSubset(order, violates);
+    return cut;
+}
+
 MusResult getMus(const std::string& variablesFile, const std::string& sygusResultFile,
                  int timeoutSeconds) {
     MusResult result;
@@ -582,49 +608,46 @@ MinimiseResult minimiseAssertions(const std::string& inSl, const std::string& ou
 
     // PowerLattice: try to drop one assertion at a time, cheapest first, and
     // keep the drop when what remains still implies everything.
-    std::vector<std::size_t> order(keep.size());
+    std::vector<int> order(keep.size());
     std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
         return terms[a].getNumChildren() < terms[b].getNumChildren();
     });
 
-    std::vector<bool> kept(keep.size(), true);
     const auto deadline = Clock::now() + std::chrono::seconds(timeoutSeconds);
 
     cvc5::Solver solver(tm);
-    const auto impliesRest = [&](std::size_t dropped) {
-        std::vector<cvc5::Term> remaining;
-        for (std::size_t i = 0; i < kept.size(); ++i)
-            if (kept[i] && i != dropped) remaining.push_back(terms[i]);
-        if (remaining.empty()) return false;
+    const auto impliesAll = [&](const std::vector<int>& subset) {
+        if (Clock::now() >= deadline || subset.empty()) return false;
+        std::vector<cvc5::Term> dropped;
+        for (std::size_t i = 0; i < terms.size(); ++i)
+            if (!std::binary_search(subset.begin(), subset.end(), static_cast<int>(i)))
+                dropped.push_back(terms[i]);
+        if (dropped.empty()) return true;
 
-        if (timeoutSeconds > 0) {
-            const auto remainingMs = std::max<long long>(
-                1, std::chrono::duration_cast<std::chrono::milliseconds>(
-                       deadline - Clock::now()).count());
-            solver.setOption("tlimit-per", std::to_string(remainingMs));
+        try {
+            if (timeoutSeconds > 0) {
+                const auto remainingMs = std::max<long long>(
+                    1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                           deadline - Clock::now()).count());
+                solver.setOption("tlimit-per", std::to_string(remainingMs));
+            }
+
+            solver.push();
+            for (const int i : subset) solver.assertFormula(terms[i]);
+            solver.assertFormula(tm.mkTerm(
+                cvc5::Kind::NOT,
+                {dropped.size() == 1 ? dropped.front() : tm.mkTerm(cvc5::Kind::AND, dropped)}));
+            const cvc5::Result answer = solver.checkSat();
+            solver.pop();
+            return answer.isUnsat();
+        } catch (const std::exception&) {
+            return false;  // Keep anything the solver chokes on.
         }
-
-        solver.push();
-        for (const auto& term : remaining) solver.assertFormula(term);
-        solver.assertFormula(tm.mkTerm(cvc5::Kind::NOT, {terms[dropped]}));
-        const cvc5::Result answer = solver.checkSat();
-        solver.pop();
-        return answer.isUnsat();
     };
 
-    for (auto index : order) {
-        if (Clock::now() >= deadline) break;
-        if (!kept[index]) continue;
-        try {
-            if (impliesRest(index)) kept[index] = false;
-        } catch (const std::exception&) {
-            // Keep anything the solver chokes on.
-        }
-    }
-
-    for (std::size_t i = 0; i < kept.size(); ++i)
-        if (kept[i]) result.keptDefinitions.push_back(definitions[keep[i]].line);
+    for (const int index : minimalSubset(order, impliesAll))
+        result.keptDefinitions.push_back(definitions[keep[index]].line);
 
     result.after = result.keptDefinitions.size();
 

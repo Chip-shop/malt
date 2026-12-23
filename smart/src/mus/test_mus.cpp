@@ -2,10 +2,12 @@
 // variables an assertion set leaves free, and that the minimiser drops only
 // assertions the rest already imply.
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "Mus.h"
 
@@ -124,9 +126,66 @@ void testExpiredDeadlineSkipsGroups() {
     std::remove(out.c_str());
 }
 
+void testMinimalSubset() {
+    using Set = std::vector<int>;
+    int asked = 0;
+    // Has 1 and one of 4 and 5.
+    const auto holds = [&](const Set& s) {
+        ++asked;
+        const auto has = [&](int i) { return std::find(s.begin(), s.end(), i) != s.end(); };
+        return has(1) && (has(4) || has(5));
+    };
+    check(smart::mus::minimalSubset({0, 1, 2, 3, 4, 5}, holds) == Set({1, 5}) && asked == 6,
+          "a minimal subset is found with one question for each element");
+    check(smart::mus::minimalSubset({5, 3, 0, 1, 2, 4}, holds) == Set({1, 4}),
+          "the order decides between two minimal subsets");
+    check(smart::mus::minimalSubset({2, 0, 1}, [](const Set&) { return true; }).empty(),
+          "what always holds needs no element");
+    check(smart::mus::minimalSubset({2, 0, 1}, [](const Set& s) { return s.size() == 3; }) ==
+              Set({0, 1, 2}),
+          "nothing is given up when every element is needed");
+
+    // Exhaustively over 4 elements: every monotone property given by two sets
+    // of which it needs one.
+    bool minimal = true;
+    for (int a = 0; a < 16; ++a)
+        for (int b = 0; b < 16; ++b) {
+            const auto needs = [&](const Set& s) {
+                int bits = 0;
+                for (const int i : s) bits |= 1 << i;
+                return (bits & a) == a || (bits & b) == b;
+            };
+            const auto found = smart::mus::minimalSubset({3, 1, 0, 2}, needs);
+            minimal = minimal && needs(found);
+            for (std::size_t i = 0; i < found.size(); ++i) {
+                auto less = found;
+                less.erase(less.begin() + static_cast<std::ptrdiff_t>(i));
+                minimal = minimal && !needs(less);
+            }
+        }
+    check(minimal, "no result can do without one of its elements");
+}
+
 }  // namespace
 
+void testCausalCut() {
+    // Violated once signal 2 is free together with signal 0 or 3.
+    const auto refute = [](const std::vector<int>& freed) -> std::optional<std::string> {
+        const auto has = [&](int i) { return std::count(freed.begin(), freed.end(), i) != 0; };
+        if (!has(2) || !(has(0) || has(3))) return std::nullopt;
+        std::string trace;
+        for (const int i : freed) trace += std::to_string(i);
+        return trace;
+    };
+    const auto cut = smart::mus::minimalCausalCut({4, 3, 1, 0, 2}, refute);
+    check(cut && cut->signals == std::vector<int>({0, 2}) && cut->counterexample == "02",
+          "the causal cut is minimal and comes with its own counterexample");
+    check(!smart::mus::minimalCausalCut({0, 1, 3}, refute), "no violation, no causal cut");
+}
+
 int main() {
+    testMinimalSubset();
+    testCausalCut();
     testUnderspecified();
     testBitVectorBodies();
     testEmptyInputs();

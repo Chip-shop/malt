@@ -216,7 +216,9 @@ VERSION_TEXT        {COMMENT_TEXT}
     return VCDParser::parser::make_TOK_KW_TASK(VCD_SCOPE_TASK, loc);
 }
 
-<IN_SCOPE>{SCOPE_IDENTIFIER} {
+<IN_SCOPE>({SCOPE_IDENTIFIER}|{DECIMAL_NUM})(\[-?{DECIMAL_NUM}\][a-zA-Z_0-9\.\$]*)* {
+    // Generate blocks and instance arrays carry an index: gen[1], gen[0].u[2].
+    // EBMC names an unnamed block by a number alone.
     return VCDParser::parser::make_TOK_IDENTIFIER(std::string(yytext),loc);
 }
 
