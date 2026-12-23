@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -20,7 +21,7 @@ void ccadical_assume(CCaDiCaL*, int literal);
 int ccadical_solve(CCaDiCaL*);
 int ccadical_val(CCaDiCaL*, int literal);
 int ccadical_failed(CCaDiCaL*, int literal);
-int ccadical_limit(CCaDiCaL*, const char* name, int limit);
+void ccadical_limit(CCaDiCaL*, const char* name, int limit);
 void ccadical_set_terminate(CCaDiCaL*, void* state, int (*terminate)(void* state));
 }
 
@@ -140,11 +141,13 @@ public:
     bool minimise(int knownMin, Clock::time_point deadline) {
         using Answer = Solver::Answer;
         int upper = -1;  // the cost of some automaton, once one is known
-        for (int cost = knownMin, conflicts = 1000;; ++cost, conflicts += conflicts / 4) {
+        int conflicts = 1000;
+        for (int cost = knownMin;; ++cost) {
             if (upper < 0) {
                 const auto any = solve({}, deadline, conflicts);
                 if (any == Answer::No) return false;
                 if (any == Answer::Yes) upper = modelCost();
+                conflicts += std::min(conflicts / 4, std::numeric_limits<int>::max() - conflicts);
             }
             minCost_ = cost;
             if (cost == upper) break;
