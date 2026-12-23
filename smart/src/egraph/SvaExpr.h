@@ -7,8 +7,16 @@
 // and the `+` that wraps, have it as data. This is what lets equal expressions
 // of different widths be one class; toSva() puts the widths back.
 //
-// An expression may read the previous cycle too. Then it has no value in the
-// first cycle of a trace, and equal means equal in all others.
+// An expression may read the previous cycle too, see lookBack(). In the first
+// cycle of a trace, which has none before it, `$past` is 0, whatever it is of.
+// That is what EBMC and two-state simulators do; for a four-state signal,
+// IEEE 1800-2017, 16.9.3, has x. So `$past` moves over an operator there only if
+// that gives 0 for zeros:
+//   $past(a & b) == ($past(a) & $past(b))   in every cycle
+//   $past(!a) == !$past(a)                  not in the first: 0 and 1
+// The e-graph takes both for equal. Equal means equal in every cycle with
+// lookBack() others before it, and a user must not ask about earlier ones: a
+// predicate that looks back is an InterfaceSignal with isHistory.
 
 #ifndef SMART_EGRAPH_SVAEXPR_H
 #define SMART_EGRAPH_SVAEXPR_H
@@ -17,6 +25,7 @@
 #include "TraceSet.h"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace smart {
@@ -81,11 +90,28 @@ using Plane = std::vector<std::uint64_t>;
 using Planes = std::vector<Plane>;
 
 Planes constantPlanes(const Natural& value, std::size_t words);
-// One operator, not Var. The cycle before is the one before in the planes: what
-// an expression that reads it gives for a trace's first cycle means nothing.
-Planes apply(int op, const Data& data, const Planes& a, const Planes& b, std::size_t words);
+// One operator, not Var. The cycle before is the one before in the planes, and
+// `$past` is 0 where there is none: in cycle 0, and in those set in `first`.
+Planes apply(int op, const Data& data, const Planes& a, const Planes& b, std::size_t words,
+             const Plane& first = {});
 // A signal of the trace set in every cycle.
 Planes signalPlanes(const automaton::TraceSet& traces, int signal);
+
+// Values of terms in every cycle of a trace set. Terms from one extraction share
+// their parts, and each is computed once.
+class Evaluator {
+public:
+    explicit Evaluator(const automaton::TraceSet& traces);
+
+    const Planes& operator()(const TermPtr& term);
+    Plane truth(const TermPtr& term);  // of a truth value
+
+private:
+    const automaton::TraceSet& traces_;
+    std::size_t words_;
+    Plane first_;  // the cycles that open a trace
+    std::unordered_map<TermPtr, Planes> values_;  // references into it stay valid
+};
 
 // The constant this gives for constant operands.
 Natural fold(int op, const Data& data, const Natural& a, const Natural& b);

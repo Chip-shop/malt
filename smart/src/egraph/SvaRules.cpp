@@ -143,6 +143,12 @@ std::vector<Rule> makeRules() {
              return std::nullopt;
          }},
 
+        // What is known of one side: x && !$stable(x) is x && !$past(x)
+        rule("and-eq", a && (a == b), a && b, bits({1})),
+        rule("and-ne", a && (a != b), a && !b, bits({1})),
+        rule("and-not-eq", !a && (a == b), !a && !b, bits({1})),
+        rule("and-not-ne", !a && (a != b), !a && b, bits({1})),
+
         // Equality and order
         rule("eq-comm", a == b, b == a),
         rule("ne-comm", a != b, b != a),
@@ -303,8 +309,9 @@ std::vector<Rule> makeRules() {
         const auto over = [&](Pattern x, Pattern y) {
             return two ? op(each, {std::move(x), std::move(y)}) : op(each, {std::move(x)});
         };
-        rules.push_back(rule(("prev " + text).c_str(), op(Prev, {over(a, b)}),
-                             over(op(Prev, {a}), op(Prev, {b}))));
+        const Pattern outside = op(Prev, {over(a, b)}), inside = over(op(Prev, {a}), op(Prev, {b}));
+        rules.push_back(rule(("prev " + text).c_str(), outside, inside));
+        rules.push_back(rule((text + " of prev").c_str(), inside, outside));
         const auto folded = [o, two](EGraph& graph, const Match& match, const Values& k) -> Result {
             return add(graph, fold(o, match.data[0], k[0], two ? k[1] : Natural{}));
         };

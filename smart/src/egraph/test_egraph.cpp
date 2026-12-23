@@ -386,6 +386,52 @@ void testMeaning() {
     check(refused == 5, "what is no expression is refused");
 }
 
+// What `$past` is in a first cycle, and what that means for moving it.
+void testPast() {
+    const Signals signals{{"a", 9}, {"p"}};
+    const auto a = var(0, 9), p = var(1, 1);
+    Random random(8);
+    TraceSet traces(signals);
+    std::vector<Step> steps;  // of all traces, one after the other
+    for (int i = 0; i < 40; ++i) {
+        const auto trace = randomTrace(signals, 1 + random.below(9), random);
+        steps.insert(steps.end(), trace.begin(), trace.end());
+        traces.add(true, trace);
+    }
+    Evaluator evaluate(traces);
+    // The first cycles in which the two differ, and the later ones.
+    const auto differ = [&](const TermPtr& x, const TermPtr& y) {
+        std::pair<int, int> count;
+        for (std::size_t t = 0; t < steps.size(); ++t)
+            if (at(evaluate(x), t) != at(evaluate(y), t)) ++(traces.isFirst(t) ? count.first : count.second);
+        return count;
+    };
+    bool exact = true;
+    for (std::size_t t = 0; t < steps.size(); ++t) {
+        const auto before = traces.isFirst(t) ? 0 : steps[t - 1][0];
+        exact = exact && at(evaluate(unary(Prev, a)), t) == before &&
+                at(evaluate(unary(Stable, a)), t) == (steps[t][0] == before) &&
+                at(evaluate(unary(Prev, constant(5))), t) == (traces.isFirst(t) ? 0 : 5);
+    }
+    check(exact, "$past is 0 in the first cycle of every trace, and the cycle before in the others");
+
+    const auto past = [](TermPtr e) { return unary(Prev, std::move(e)); };
+    const std::pair<int, int> never{0, 0}, inFirst{40, 0};
+    check(differ(past(binary(BitAnd, a, p)), binary(BitAnd, past(a), past(p))) == never &&
+              differ(past(binary(Add, a, a)), binary(Add, past(a), past(a))) == never &&
+              differ(past(binary(Less, a, p)), binary(Less, past(a), past(p))) == never,
+          "$past moves over &, + and < in every cycle");
+    check(differ(past(unary(Not, p)), unary(Not, past(p))) == inFirst &&
+              differ(past(binary(Equal, a, a)), binary(Equal, past(a), past(a))) == inFirst &&
+              differ(past(unary(BitNot, a)), unary(BitNot, past(a))) == inFirst,
+          "over !, == and ~ in all but the first");
+    const SvaPredicatePool pool(signals);
+    check(std::all_of(pool.predicates().begin(), pool.predicates().end(),
+                      [](const auto& e) { return e.isHistory == (lookBack(*e.term) == 1) &&
+                                                 e.isHistory == (e.text.find("$past") + 1 || e.text.find("$stable") + 1); }),
+          "a predicate that looks back says so");
+}
+
 // All rules together on deep expressions, wide signals among them.
 void testRandomTerms() {
     Random random(2);
@@ -537,6 +583,23 @@ void testCanonicalForms() {
             unary(Not, binary(Differ, addr, unary(Prev, addr)))}, "1: $stable(addr)");
     const auto a = var(0, 8), b = var(1, 8), v = var(5, 1), r = var(6, 1);
     expect({unary(Prev, wide(a, b)), wide(unary(Prev, b), unary(Prev, a))}, "1: $past({1'd0, len0} + len1)");
+    const auto no = [](TermPtr x) { return unary(Not, std::move(x)); };
+    const auto past = [](TermPtr x) { return unary(Prev, std::move(x)); };
+    expect({past(binary(And, v, r)), binary(And, past(r), past(v)), no(binary(Or, no(past(v)), past(no(r)))),
+            binary(BitAnd, past(v), past(r))}, "1: $past(valid && ready)");
+    expect({past(binary(AtMost, a, b)), binary(AtMost, past(a), past(b)), no(binary(Less, past(b), past(a))),
+            no(past(binary(Less, b, a)))}, "1: $past(len0 <= len1)");
+    expect({binary(BitAnd, past(a), past(b)), past(binary(BitAnd, b, a))}, "1: $past(len0 & len1)");
+    // $rose, $fell and $changed as they are defined, and otherwise.
+    expect({binary(And, v, no(past(v))), binary(Less, past(v), v), no(binary(AtMost, v, past(v))),
+            binary(And, v, no(unary(Stable, v))), binary(And, binary(Differ, v, past(v)), v),
+            no(binary(Or, past(v), no(v)))}, "1: !$past(valid) && valid");
+    expect({binary(And, no(v), past(v)), binary(Less, v, past(v)), no(binary(AtMost, past(v), v)),
+            binary(And, no(v), no(unary(Stable, v))), binary(And, binary(Differ, v, past(v)), no(v)),
+            no(binary(Or, v, no(past(v))))}, "1: !valid && $past(valid)");
+    expect({binary(Differ, addr, past(addr)), no(unary(Stable, addr)), no(binary(Equal, past(addr), addr))},
+           "1: !$stable(addr)");
+    expect({past(v), v, unary(Stable, v), binary(And, v, past(v)), past(no(v))}, "5: $past(valid)");
     expect({unary(Not, binary(And, v, unary(Not, r))), binary(Or, r, unary(Not, v)), binary(AtMost, v, r),
             binary(Or, unary(Not, v), binary(And, r, binary(Or, r, v)))}, "1: !valid || ready");
     expect({unary(Stable, constant(5)), binary(AtMost, a, constant(255)), binary(Or, v, unary(Not, v)),
@@ -773,7 +836,8 @@ void testGrammar() {
 
 // --- the printed text ----------------------------------------------------------------------
 
-// EBMC computes each expression on a fixed trace; the values must be ours.
+// EBMC computes each expression on a fixed trace; the values must be ours, those
+// of `$past` in the first cycle too.
 void testPrintingWithEbmc() {
     constexpr int kTerms = 300;
     constexpr std::size_t kLength = 6;
@@ -829,7 +893,7 @@ void testPrintingWithEbmc() {
         texts.push_back(toSva(*term, signals));
         design << "  wire [" << width - 1 << ":0] e" << i << " = "
                << wave(width, valueOf(*term, values, 1), i == kTerms) << "  p" << i
-               << ": assert property (@(posedge clk) t == 0 || t >= " << kLength << " || {" << texts.back()
+               << ": assert property (@(posedge clk) t >= " << kLength << " || {" << texts.back()
                << "} == e" << i << ");\n";
     }
     design << "endmodule\n";
@@ -871,6 +935,7 @@ int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests = {
         {"engine", testEngine},
         {"meaning", testMeaning},
+        {"past", testPast},
         {"rules", testRules},
         {"random_terms", testRandomTerms},
         {"canonical_forms", testCanonicalForms},

@@ -11,36 +11,6 @@ namespace {
 
 using automaton::TraceSet;
 
-// Values of terms over all cycles of a trace set. Terms from one extraction
-// share their parts, and each is computed once.
-class Evaluator {
-public:
-    explicit Evaluator(const TraceSet& traces)
-        : traces_(traces), words_((traces.stepCount() + 63) / 64) {}
-
-    const Planes& operator()(const TermPtr& term) {
-        const auto known = values_.find(term);
-        if (known != values_.end()) return known->second;
-        const Planes none;
-        const auto child = [&](std::size_t i) -> const Planes& {
-            return i < term->children.size() ? (*this)(term->children[i]) : none;
-        };
-        const Planes &a = child(0), &b = child(1);
-        auto value = term->op == Var ? signalPlanes(traces_, static_cast<int>(term->data[0]))
-                                     : apply(term->op, term->data, a, b, words_);
-        return values_.emplace(term, std::move(value)).first->second;
-    }
-    Plane truth(const TermPtr& term) {
-        const Planes& value = (*this)(term);
-        return value.empty() ? Plane(words_) : value.front();
-    }
-
-private:
-    const TraceSet& traces_;
-    std::size_t words_;
-    std::unordered_map<TermPtr, Planes> values_;  // references into it stay valid
-};
-
 Plane cyclesWhere(const TraceSet& traces, bool (*holds)(const TraceSet&, std::size_t)) {
     Plane plane((traces.stepCount() + 63) / 64);
     for (std::size_t step = 0; step < traces.stepCount(); ++step)

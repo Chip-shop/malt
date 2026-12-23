@@ -1,10 +1,11 @@
 // SvaRules: equalities between SvaExpr expressions, as rewrite rules.
 //
 // Each holds for all values of its variables, in every cycle that has as many
-// before it as the two sides look back, and so whatever the traces are. A sum
-// that can wrap keeps its width, or is shown not to. The rules are not complete:
-// two expressions in different classes may still be equal, but those in one
-// class are.
+// before it as the two sides look back, and so whatever the traces are. In a
+// first cycle, where `$past` is 0, those that move `$past` over ==, <=, ! or ~,
+// or take it from a constant, do not. A sum that can wrap keeps its width, or is
+// shown not to. The rules are not complete: two expressions in different classes
+// may still be equal, but those in one class are.
 
 #ifndef SMART_EGRAPH_SVARULES_H
 #define SMART_EGRAPH_SVARULES_H

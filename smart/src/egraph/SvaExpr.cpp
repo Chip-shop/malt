@@ -290,7 +290,7 @@ Planes signalPlanes(const automaton::TraceSet& traces, int signal) {
     return planes;
 }
 
-Planes apply(int op, const Data& data, const Planes& a, const Planes& b, std::size_t words) {
+Planes apply(int op, const Data& data, const Planes& a, const Planes& b, std::size_t words, const Plane& first) {
     const std::size_t bits = std::max(a.size(), b.size());
     // Bit i of the result from bit i of the operands, a bit being 64 cycles.
     const auto bitwise = [&](std::size_t count, auto combine) {
@@ -325,12 +325,12 @@ Planes apply(int op, const Data& data, const Planes& a, const Planes& b, std::si
 
     switch (op) {
         case Const: return constantPlanes(data, words);
-        case Stable: return apply(Equal, {}, a, apply(Prev, {}, a, {}, words), words);
+        case Stable: return apply(Equal, {}, a, apply(Prev, {}, a, {}, words, first), words);
         case Prev: {
             Planes result = a;
             for (auto& plane : result)
                 for (std::size_t w = words; w-- > 0;)
-                    plane[w] = plane[w] << 1 | (w > 0 ? plane[w - 1] >> 63 : 0);
+                    plane[w] = (plane[w] << 1 | (w > 0 ? plane[w - 1] >> 63 : 0)) & (first.empty() ? all : ~first[w]);
             return result;
         }
         case Slice: {
@@ -367,6 +367,29 @@ Planes apply(int op, const Data& data, const Planes& a, const Planes& b, std::si
             return bitwise(static_cast<std::size_t>(data[0]), [](std::uint64_t x, std::uint64_t) { return ~x; });
         default: throw std::invalid_argument("a signal's value is not known here");
     }
+}
+
+Evaluator::Evaluator(const automaton::TraceSet& traces)
+    : traces_(traces), words_((traces.stepCount() + 63) / 64), first_(words_) {
+    for (const auto& trace : traces.traces()) first_[trace.begin / 64] |= std::uint64_t{1} << (trace.begin % 64);
+}
+
+const Planes& Evaluator::operator()(const TermPtr& term) {
+    const auto known = values_.find(term);
+    if (known != values_.end()) return known->second;
+    const Planes none;
+    const auto child = [&](std::size_t i) -> const Planes& {
+        return i < term->children.size() ? (*this)(term->children[i]) : none;
+    };
+    const Planes &a = child(0), &b = child(1);
+    auto value = term->op == Var ? signalPlanes(traces_, static_cast<int>(term->data[0]))
+                                 : apply(term->op, term->data, a, b, words_, first_);
+    return values_.emplace(term, std::move(value)).first->second;
+}
+
+Plane Evaluator::truth(const TermPtr& term) {
+    const Planes& value = (*this)(term);
+    return value.empty() ? Plane(words_) : value.front();
 }
 
 Natural fold(int op, const Data& data, const Natural& a, const Natural& b) {
