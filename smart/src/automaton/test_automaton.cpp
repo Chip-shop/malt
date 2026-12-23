@@ -524,6 +524,62 @@ void testVocabulary() {
     learner.learn();
     learner.addNegativeTrace({{0}, {0}});
     check(learner.learn().cost == 2, repeats.name + ": in a live solver too");
+
+    // One of 257 bounds has to go, and it is the only one of use.
+    Problem last{"x never exceeds 256", {{"x", 9}}, {{}}, {{}}};
+    for (std::uint64_t x = 0; x <= 256; ++x) last.positives[0].push_back({x});
+    last.negatives[0] = last.positives[0];
+    last.negatives[0].back() = {257};
+    expect(last, 1, {"x <= 9'd256"});
+    const auto recovered = learn(last);
+    check(recovered.cost == 2 && recovered.boundsDropped, last.name + ": found after a collision");
+    last.negatives.push_back({last.positives[0].begin(), last.positives[0].end() - 1});
+    const auto prefix = learn(last);
+    check(prefix.status == LearnStatus::Indistinguishable &&
+              prefix.conflict == std::make_pair(std::size_t{0}, std::size_t{2}),
+          "a true prefix is still reported, and that pair");
+
+    // The edge has to tell apart first values that occur in positive traces only.
+    Problem phases{"17 up to 7, 18 above", {{"x", 5}}, {}, {{{0}, {18}}, {{16}, {17}}}};
+    for (std::uint64_t x = 0; x <= 16; ++x) phases.positives.push_back({{x}, {x < 8 ? 17u : 18u}});
+    const auto two = learn(phases);
+    check(two.status == LearnStatus::Separated && two.automaton.states == 2 && two.cost == 6 &&
+              !two.boundsDropped,
+          phases.name + ": two states, cost " + std::to_string(two.cost));
+}
+
+// The same traces in one call and in two. The first of two learns `x == 1`,
+// which 17 values are too many for.
+void testBatches() {
+    for (const int literals : {4, 1}) {
+        LearnerOptions options;
+        options.literalsPerCube = literals;
+        const Signals signals{{"x", 5}};
+        const auto inTwo = [&](bool rebuild) {
+            options.rebuild = rebuild;
+            SatAutomatonLearner learner(signals, options);
+            learner.addPositiveTrace({{0}});
+            learner.addPositiveTrace({{2}});
+            learner.addNegativeTrace({{1}});
+            learner.learn();
+            for (std::uint64_t x = 3; x <= 16; ++x) learner.addPositiveTrace({{x}});
+            return learner.learn();
+        };
+        Problem all{"", signals, {{{0}}, {{2}}}, {{{1}}}};
+        for (std::uint64_t x = 3; x <= 16; ++x) all.positives.push_back({{x}});
+        const auto whole = learn(all, options), rebuilt = inTwo(true), live = inTwo(false);
+        const bool possible = literals > 1;  // it takes two bounds
+        check(whole.status == rebuilt.status && whole.cost == rebuilt.cost &&
+                  whole.predicates == rebuilt.predicates &&
+                  toSva(signals, whole.automaton).properties ==
+                      toSva(signals, rebuilt.automaton).properties &&
+                  whole.status == (possible ? LearnStatus::Separated : LearnStatus::BoundExceeded),
+              "rebuilding, two batches learn what one does, with " + std::to_string(literals) +
+                  " literal(s)");
+        check(live.status == LearnStatus::Separated && live.cost == 2 &&
+                  live.predicates == whole.predicates + 1,
+              "a live solver keeps an earlier batch's predicate, and says so");
+    }
 }
 
 void testEdges() {
@@ -946,6 +1002,7 @@ int main(int argc, char** argv) {
         {"cegis_new_values", testCegisWithNewValues},
         {"brute_force", testMinimalityByBruteForce},
         {"vocabulary", testVocabulary},
+        {"batches", testBatches},
         {"edges", testEdges},
         {"expression_signals", testExpressionSignals},
         {"ebmc", [&] { testSvaWithEbmc(scratch); }},

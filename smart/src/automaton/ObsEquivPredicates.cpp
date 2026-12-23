@@ -11,12 +11,13 @@ using Limbs = std::vector<std::uint64_t>;
 
 struct Constants {
     std::vector<Limbs> values;  // every observed value, if they are few
-    std::vector<Limbs> bounds;  // observed values worth comparing with
+    std::vector<Limbs> bounds;  // every one but the greatest, up to maxBounds
     bool dropped = false;       // there were more than maxBounds of those
 };
 
-// `valueOf(step)` is a value's limbs, HIGH limb first, so that they order as
-// numbers. The constants returned are low limb first, as Atom wants them.
+// An Atom's constant is low limb first.
+Limbs constant(const Limbs& high) { return Limbs(high.rbegin(), high.rend()); }
+
 template <typename ValueOf>
 Constants observe(const TraceSet& traces, const PredicateOptions& options, ValueOf valueOf) {
     struct Seen { bool positive = false, negative = false; };
@@ -25,28 +26,30 @@ Constants observe(const TraceSet& traces, const PredicateOptions& options, Value
         auto& entry = seen[valueOf(step)];
         (traces.isPositive(step) ? entry.positive : entry.negative) = true;
     }
-    const auto constant = [](const Limbs& high) { return Limbs(high.rbegin(), high.rend()); };
 
     Constants result;
-    const bool all = seen.size() <= options.exhaustiveValues;
+    std::vector<Limbs> pure;
     for (auto it = seen.begin(); it != seen.end(); ++it) {
-        if (all) result.values.push_back(constant(it->first));
+        if (seen.size() <= options.exhaustiveValues) result.values.push_back(constant(it->first));
         const auto next = std::next(it);
         if (next == seen.end()) break;  // everything is at most the maximum
         // Between two values seen only in positive cycles, or only in negative
-        // ones, a bound separates nothing its neighbours do not.
+        // ones, no single bound has to separate the two. An edge may still
+        // have to tell them apart.
         const Seen a = it->second, b = next->second;
-        const bool pure = a.positive != a.negative && a.positive == b.positive &&
+        const bool same = a.positive != a.negative && a.positive == b.positive &&
                           a.negative == b.negative;
-        if (all || !pure) result.bounds.push_back(constant(it->first));
+        (same ? pure : result.bounds).push_back(constant(it->first));
     }
-    if (result.bounds.size() > options.maxBounds) {
-        std::vector<Limbs> spread;
-        for (std::size_t i = 0; i < options.maxBounds; ++i)
-            spread.push_back(result.bounds[i * result.bounds.size() / options.maxBounds]);
-        result.bounds = std::move(spread);
-        result.dropped = true;
-    }
+    result.dropped = result.bounds.size() + pure.size() > options.maxBounds;
+    const auto thin = [](std::vector<Limbs>& bounds, std::size_t most) {
+        if (bounds.size() <= most) return;
+        for (std::size_t i = 0; i < most; ++i) bounds[i] = bounds[i * bounds.size() / most];
+        bounds.resize(most);
+    };
+    thin(result.bounds, options.maxBounds);
+    thin(pure, options.maxBounds - result.bounds.size());
+    result.bounds.insert(result.bounds.end(), pure.begin(), pure.end());
     return result;
 }
 
@@ -66,6 +69,31 @@ std::size_t ObsEquivPredicates::Hash::operator()(const Bits& bits) const {
     return static_cast<std::size_t>(hash);
 }
 
+std::vector<ObsEquivPredicates::Quantity> ObsEquivPredicates::quantities() const {
+    const auto& signals = traces_.signals();
+    const int count = static_cast<int>(signals.size());
+    std::vector<Quantity> result;
+    for (int a = 0; a < count; ++a)
+        if (signals[a].width > 1) result.push_back({Atom::Kind::AtMostConst, a, -1});
+    // At most 63 bits each, so that the sum fits a limb.
+    const auto summand = [&](int s) { return signals[s].width > 1 && signals[s].width <= 63; };
+    for (int a = 0; options_.sums && a < count; ++a)
+        for (int b = a + 1; b < count; ++b)
+            if (summand(a) && summand(b)) result.push_back({Atom::Kind::SumAtMostConst, a, b});
+    return result;
+}
+
+ObsEquivPredicates::Bits ObsEquivPredicates::valueOf(const Quantity& quantity,
+                                                     std::size_t step) const {
+    const int low = traces_.limbOffset(quantity.a);
+    if (quantity.bound == Atom::Kind::SumAtMostConst)
+        return {traces_.column(low)[step] + traces_.column(traces_.limbOffset(quantity.b))[step]};
+    Bits value;
+    for (int limb = limbCount(traces_.signals()[quantity.a].width) - 1; limb >= 0; --limb)
+        value.push_back(traces_.column(low + limb)[step]);
+    return value;
+}
+
 std::vector<Atom> ObsEquivPredicates::enumerate() {
     const auto& signals = traces_.signals();
     const int count = static_cast<int>(signals.size());
@@ -83,32 +111,15 @@ std::vector<Atom> ObsEquivPredicates::enumerate() {
     for (int a = 0; a < count; ++a)
         for (int b = 0; b < count; ++b)
             if (a != b && isWord(a) && isWord(b)) atoms.push_back({Kind::Less, a, b, {}});
-    for (int a = 0; a < count; ++a) {
-        if (!isWord(a)) continue;
-        const int low = traces_.limbOffset(a);
-        const auto constants = observe(traces_, options_, [&](std::size_t step) {
-            Limbs value;
-            for (int limb = limbCount(signals[a].width) - 1; limb >= 0; --limb)
-                value.push_back(traces_.column(low + limb)[step]);
-            return value;
-        });
+    for (const auto& q : quantities()) {
+        const auto constants =
+            observe(traces_, options_, [&](std::size_t step) { return valueOf(q, step); });
         boundsDropped_ = boundsDropped_ || constants.dropped;
-        for (const auto& bound : constants.bounds) atoms.push_back({Kind::AtMostConst, a, -1, bound});
-        for (const auto& value : constants.values) equalConst.push_back({Kind::EqualConst, a, -1, value});
-    }
-    for (int a = 0; options_.sums && a < count; ++a) {
-        for (int b = a + 1; b < count; ++b) {
-            // At most 63 bits each, so that the sum fits a limb.
-            if (!isWord(a) || !isWord(b) || signals[a].width > 63 || signals[b].width > 63) continue;
-            const auto& x = traces_.column(traces_.limbOffset(a));
-            const auto& y = traces_.column(traces_.limbOffset(b));
-            const auto constants = observe(traces_, options_, [&](std::size_t step) {
-                return Limbs{x[step] + y[step]};
-            });
-            boundsDropped_ = boundsDropped_ || constants.dropped;
-            for (const auto& bound : constants.bounds)
-                sums.push_back({Kind::SumAtMostConst, a, b, bound});
-        }
+        const bool sum = q.bound == Kind::SumAtMostConst;
+        for (const auto& bound : constants.bounds)
+            (sum ? sums : atoms).push_back({q.bound, q.a, q.b, bound});
+        for (const auto& value : constants.values)
+            if (!sum) equalConst.push_back({Kind::EqualConst, q.a, -1, value});
     }
     atoms.insert(atoms.end(), equalConst.begin(), equalConst.end());
     atoms.insert(atoms.end(), sums.begin(), sums.end());
@@ -203,6 +214,37 @@ ObsEquivPredicates::Bits ObsEquivPredicates::key(const Atom& atom, Bits bits,
     return bits;
 }
 
+void ObsEquivPredicates::clear() {
+    atoms_.clear();
+    bits_.clear();
+    classes_.clear();
+    steps_ = candidates_ = 0;
+    boundsDropped_ = false;
+}
+
+bool ObsEquivPredicates::offer(const Atom& atom) {
+    ++candidates_;
+    auto bits = evaluate(atom);
+    auto full = key(atom, bits, steps_);
+    if (full.empty() || !classes_.emplace(std::move(full), size()).second) return false;
+    atoms_.push_back(atom);
+    bits_.push_back(std::move(bits));
+    return true;
+}
+
+bool ObsEquivPredicates::separate(const TraceSet::Trace& x, const TraceSet::Trace& y) {
+    bool differ = false;
+    for (std::size_t t = 0; x.begin + t < x.end && y.begin + t < y.end; ++t) {
+        for (const auto& q : quantities()) {
+            const auto u = valueOf(q, x.begin + t), v = valueOf(q, y.begin + t);
+            if (u == v) continue;
+            differ = true;
+            offer({q.bound, q.a, q.b, constant(std::min(u, v))});
+        }
+    }
+    return differ;
+}
+
 bool ObsEquivPredicates::refresh() {
     const std::size_t oldSteps = steps_;
     if (traces_.stepCount() == oldSteps) return false;
@@ -215,18 +257,11 @@ bool ObsEquivPredicates::refresh() {
     }
 
     bool refinesOld = false;
-    const auto atoms = enumerate();
-    candidates_ = atoms.size();
-    for (const auto& atom : atoms) {
-        auto bits = evaluate(atom);
-        auto full = key(atom, bits, steps_);
-        if (full.empty() || !classes_.emplace(std::move(full), size()).second) continue;
-        if (oldSteps != 0 && !refinesOld) {
-            const auto before = key(atom, bits, oldSteps);
-            refinesOld = !before.empty() && oldClasses.count(before) == 0;
-        }
-        atoms_.push_back(atom);
-        bits_.push_back(std::move(bits));
+    candidates_ = 0;
+    for (const auto& atom : enumerate()) {
+        if (!offer(atom) || oldSteps == 0 || refinesOld) continue;
+        const auto before = key(atom, bits_.back(), oldSteps);
+        refinesOld = !before.empty() && oldClasses.count(before) == 0;
     }
     return refinesOld;
 }
