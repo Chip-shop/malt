@@ -61,7 +61,8 @@ public:
         const auto compare = [&](const std::string& x, const char* yes, const char* no,
                                  const std::string& y) { return x + (plain ? yes : no) + y; };
         switch (atom.kind) {
-            case Kind::True: return (plain ? "" : "!") + left;
+            case Kind::True:
+            case Kind::Past: return (plain ? "" : "!") + left;
             case Kind::Stable: return (plain ? "$stable(" : "!$stable(") + left + ")";
             case Kind::Equal: return compare(left, " == ", " != ", operand(signals_[atom.b]));
             case Kind::Less: return compare(left, " < ", " >= ", operand(signals_[atom.b]));
@@ -140,8 +141,7 @@ private:
         std::string text;
         for (const auto& part : cube) {
             if (!text.empty()) text += separator;
-            const bool compound = part.atom.kind != Atom::Kind::True &&
-                                  part.atom.kind != Atom::Kind::Stable && cube.size() > 1;
+            const bool compound = part.atom.kind > Atom::Kind::Stable && cube.size() > 1;
             text += compound ? "(" + literal(part, negate) + ")" : literal(part, negate);
         }
         return text.empty() ? "1'b1" : text;
