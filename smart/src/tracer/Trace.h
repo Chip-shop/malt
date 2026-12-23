@@ -17,6 +17,13 @@ enum    TraceType{
         UNKNOWN
 };
 
+// Which settled values stand for one clock cycle of a simulation trace.
+// PostEdge pairs a cycle's inputs with the state AFTER its rising edge.
+// PreEdge takes the last values before that edge: the state and inputs that
+// SVA samples and EBMC's counterexamples show, so that relations between
+// consecutive cycles that read inputs mean the same thing in all three.
+enum class SamplePoint { PostEdge, PreEdge };
+
 class   Trace{
     public:
         Trace();
@@ -28,7 +35,8 @@ class   Trace{
         Trace(TraceType type, std::string path, std::string hierarchyRoot = "",
               std::string exactScope = "", std::string clockName = "",
               std::string topScope = "",
-              std::set<std::string> declaredSignals = {});
+              std::set<std::string> declaredSignals = {},
+              SamplePoint samplePoint = SamplePoint::PostEdge);
 
         ~Trace();
         
@@ -77,6 +85,7 @@ class   Trace{
         std::string clockName;   // Explicit top-level harness sampling clock (empty = combinational).
         std::string topScope;    // Top-level DUT scope name for clock & unified monitor discovery.
         std::set<std::string> declaredSignals;  // Optional declared RTL signal names to preserve.
+        SamplePoint samplePoint = SamplePoint::PostEdge;
 
         int valueLength = 0;
         int validCycles = 0;

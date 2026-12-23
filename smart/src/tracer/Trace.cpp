@@ -157,13 +157,15 @@ Trace::Trace()
 }
 
 Trace::Trace(TraceType type, std::string path, std::string root, std::string scope,
-             std::string clock, std::string top, std::set<std::string> declared)
+             std::string clock, std::string top, std::set<std::string> declared,
+             SamplePoint sample)
     : traceType(type),
       hierarchyRoot(std::move(root)),
       exactScope(std::move(scope)),
       clockName(std::move(clock)),
       topScope(std::move(top)),
-      declaredSignals(std::move(declared))
+      declaredSignals(std::move(declared)),
+      samplePoint(sample)
 {
     if (type == TraceType::SIM) vcdPath = path;
     else if (type == TraceType::SMT) smtPath = path;
@@ -284,6 +286,7 @@ void Trace::readVCDFile(VCDFile* vcdFile){
     // Combinational tops (`clockName.empty()`), single-edge VCDs, and SMT
     // counterexample traces keep every timestamp.
     std::vector<VCDTime> sampledTimes;
+    std::vector<VCDTime> preEdgeTimes;  // PreEdge only: per tick, the time before it
     if (allTimestamps != nullptr) {
         if (traceType == TraceType::SIM && !clockName.empty()) {
             const VCDSignal* clkSig = findExactClockInScope(topDutScope, clockName);
@@ -302,8 +305,13 @@ void Trace::readVCDFile(VCDFile* vcdFile){
                         const VCDTime time = (*allTimestamps)[idx];
                         const bool curHigh =
                             isStrictlyOne(vcdFile->get_signal_value_at(clkSig->hash, time));
-                        if (curHigh && (idx == 0 || !prevHigh)) {
+                        // A trace that opens on a high clock has no values
+                        // from before that edge.
+                        const bool hasSample = samplePoint == SamplePoint::PostEdge || idx > 0;
+                        if (curHigh && !prevHigh && hasSample) {
                             sampledTimes.push_back(time);
+                            if (samplePoint == SamplePoint::PreEdge)
+                                preEdgeTimes.push_back((*allTimestamps)[idx - 1]);
                         }
                         prevHigh = curHigh;
                     }
@@ -358,6 +366,13 @@ void Trace::readVCDFile(VCDFile* vcdFile){
                 }
             }
         }
+    }
+
+    // An immediate assume reports a cycle's violation after that cycle's edge,
+    // so the cutoff above reads the ticks themselves in either mode.
+    if (!preEdgeTimes.empty()) {
+        preEdgeTimes.resize(sampledTimes.size());
+        sampledTimes = std::move(preEdgeTimes);
     }
 
     valueLength = static_cast<int>(sampledTimes.size());

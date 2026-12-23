@@ -189,7 +189,7 @@ add_executable(simgen_run ${SMART_SRC}/simgen/simgen_run.cpp)
 target_link_libraries(simgen_run PRIVATE smart_simgen smart_slang_frontend)
 
 add_executable(test_verilator_driver ${SMART_SRC}/simgen/test_verilator_driver.cpp)
-target_link_libraries(test_verilator_driver PRIVATE smart_simgen)
+target_link_libraries(test_verilator_driver PRIVATE smart_simgen smart_core)
 
 add_executable(test_simprep ${SMART_SRC}/simgen/test_simprep.cpp)
 target_link_libraries(test_simprep PRIVATE smart_simgen)
