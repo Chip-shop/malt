@@ -28,7 +28,8 @@ bool Atom::holds(const TraceSet& layout, const Step& current, const Step* previo
     };
     const int constantLimbs = static_cast<int>(constant.size());
     switch (kind) {
-        case Kind::True: return *value(current, a) != 0;
+        case Kind::True:
+        case Kind::Past: return *value(current, a) != 0;
         case Kind::Stable: return against(value(*previous, a), limbs(a)) == 0;
         case Kind::Equal: return against(value(current, b), limbs(b)) == 0;
         case Kind::Less: return against(value(current, b), limbs(b)) < 0;

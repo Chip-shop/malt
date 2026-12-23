@@ -22,6 +22,9 @@ struct InterfaceSignal {
     // Whether SystemVerilog takes the expression as signed. The values here
     // never are; toSva then makes the comparison unsigned too.
     bool isSigned = false;
+    // Whether the expression reads the previous cycle, e.g. "a == $past(b)". Only
+    // for 1-bit ones. Its value in the first cycle of a trace does not count.
+    bool isHistory = false;
 };
 
 // The values of one cycle: for each signal, in order, its 64-bit limbs, low

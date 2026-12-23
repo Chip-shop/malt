@@ -22,6 +22,7 @@ namespace automaton {
 struct Atom {
     enum class Kind {
         True,            // a          (1-bit)
+        Past,            // the same, for a signal that isHistory
         Stable,          // a equals its value in the previous cycle
         Equal,           // a == b
         Less,            // a < b
@@ -35,7 +36,7 @@ struct Atom {
     std::vector<std::uint64_t> constant;  // limbs, low first
 
     // Reads the previous cycle, so it has no value in the first one.
-    bool isHistory() const { return kind == Kind::Stable; }
+    bool isHistory() const { return kind == Kind::Stable || kind == Kind::Past; }
     // `previous` may be null unless isHistory().
     bool holds(const TraceSet& layout, const Step& current, const Step* previous) const;
 };

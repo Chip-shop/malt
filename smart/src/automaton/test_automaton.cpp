@@ -876,6 +876,22 @@ void testSvaWithEbmc(const fs::path& scratch) {
     run("signed", twos, invariant({{{{Kind::Less, 0, 1, {}}, true}}}), temporal, rarelyBelow,
         "  wire signed [1:0] x = raw0;\n  wire signed [2:0] y = raw1;\n");
 
+    // A signal that reads the previous cycle; its first value must not matter.
+    const Signals past{{"x", 3}, {"$past(x) < x", 1, false, true}};
+    const auto growing = [](Random& random, const Trace& before) {
+        const std::uint64_t x = random.below(8);
+        return Step{x, before.empty() ? random.below(2) : before.back()[0] < x};
+    };
+    const Literal grew{{Kind::Past, 1, -1, {}}, true}, fell{{Kind::Past, 1, -1, {}}, false};
+    const auto ends = invariant({{grew, {{Kind::EqualConst, 0, -1, {7}}, true}},
+                                 {fell, {{Kind::EqualConst, 0, -1, {0}}, true}}});
+    for (const auto& [name, options] : std::map<std::string, SvaOptions>{
+             {"past", temporal}, {"past_plain", plain}, {"past_reset", reset}})
+        run(name, past, ends, options, growing, "  wire [2:0] x = raw0;\n");
+    check(learn({"", past, {{{3, 0}, {4, 1}}, {{3, 1}, {5, 1}}}, {{{3, 0}, {2, 0}}, {{3, 1}, {3, 0}}}},
+                {}).status == LearnStatus::Separated,
+          "a history signal is learned from");
+
     // Sums that need more than 64 bits.
     const std::uint64_t most = ~std::uint64_t{0};
     const Signals limbs{{"a", 64}, {"b", 64}};
