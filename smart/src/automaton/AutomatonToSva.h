@@ -37,6 +37,13 @@ struct Sva {
 Sva toSva(const std::vector<InterfaceSignal>& signals, const SafetyAutomaton& automaton,
           const SvaOptions& options = {});
 
+// A constant of so many bits, from its limbs, low first and at least one.
+std::string numberText(int width, const std::vector<std::uint64_t>& limbs);
+// The signal's expression, safe next to any operator. Braces also keep a word's
+// width, which `x + y` would take from the other side of a comparison, and make
+// it unsigned.
+std::string operandText(const InterfaceSignal& signal);
+
 // The whole of it as module items, for the end of the module.
 std::string toModuleItems(const Sva& sva, const SvaOptions& options = {});
 

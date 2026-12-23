@@ -124,10 +124,6 @@ public:
         return options_.reset.empty() ? body : "disable iff (" + options_.reset + ") " + body;
     }
 
-private:
-    // The signal's expression, safe next to any operator. Braces also keep a
-    // word's width, which `x + y` would take from the other side of a
-    // comparison, and make it unsigned.
     static std::string operand(const InterfaceSignal& signal) {
         const bool reference = isReference(signal.name);
         if (reference && !signal.isSigned) return signal.name;
@@ -137,6 +133,7 @@ private:
         return signal.width == 1 && !signal.isSigned ? "(" + text + ")" : "{" + text + "}";
     }
 
+private:
     std::string join(const Cube& cube, const char* separator, bool negate) const {
         std::string text;
         for (const auto& part : cube) {
@@ -181,6 +178,11 @@ bool remembersOneCycle(const SafetyAutomaton& automaton) {
 }
 
 }  // namespace
+
+std::string numberText(int width, const std::vector<std::uint64_t>& limbs) {
+    return number(width, limbs);
+}
+std::string operandText(const InterfaceSignal& signal) { return Writer::operand(signal); }
 
 Sva toSva(const std::vector<InterfaceSignal>& signals, const SafetyAutomaton& automaton,
           const SvaOptions& options) {
