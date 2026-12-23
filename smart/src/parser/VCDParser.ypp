@@ -83,6 +83,7 @@ VCDTime current_time = 0;
 %type <std::string>     version_text 
 %type <std::string>     date_text
 %type <VCDSignal*>      reference
+%type <std::pair<int, int>> ranges
 %type <VCDScopeType>    scope_type
 
 %%
@@ -166,7 +167,6 @@ declaration_command :
             new_signal->lindex = new_signal -> size -1;
             new_signal->rindex = 0;
         }
-        assert((new_signal->lindex > 0));
         //assert((new_signal->lindex - new_signal->rindex + 1 == new_signal->size));
     }
     VCDScope * scope = driver.scopes.top();
@@ -295,53 +295,21 @@ vector_value_change:
 }
 
 reference:
-    TOK_IDENTIFIER {
+    TOK_IDENTIFIER ranges {
         $$  = new VCDSignal();
         $$ -> reference = $1;
-        $$ -> lindex = -1;
-        $$ -> rindex = -1;
+        $$ -> lindex = $2.first;
+        $$ -> rindex = $2.second;
     }
-|   TOK_IDENTIFIER TOK_BRACKET_O TOK_DECIMAL_NUM TOK_BRACKET_C {
-        $$  = new VCDSignal();
-        $$ -> reference = $1;
-        $$ -> lindex = $3;
-        $$ -> rindex = $3;
-    }
-|   TOK_IDENTIFIER TOK_BRACKET_O TOK_DECIMAL_NUM TOK_COLON TOK_DECIMAL_NUM TOK_BRACKET_C {
-        $$  = new VCDSignal();
-        $$ -> reference = $1;
-        if ($3 == 0 && $3 == $5) {
-            $$ -> lindex = -1;
-            $$ -> rindex = -1;
-        } else {
-            $$ -> lindex = $3;
-            $$ -> rindex = $5;
-        }
-    }
-|   TOK_IDENTIFIER TOK_BRACKET_O TOK_DECIMAL_NUM TOK_BRACKET_C
-                 TOK_BRACKET_O TOK_DECIMAL_NUM TOK_COLON TOK_DECIMAL_NUM TOK_BRACKET_C {
-    $$ = new VCDSignal();
-    $$->reference = $1;
-    if ($6 == 0 && $6 == $8) {
-        $$->lindex = -1;
-        $$->rindex = -1;
-    } else {
-        $$->lindex = $6;
-        $$->rindex = $8;
-    }
-}
-|   TOK_IDENTIFIER  
-    TOK_BRACKET_O TOK_DECIMAL_NUM TOK_COLON TOK_DECIMAL_NUM TOK_BRACKET_C
-    TOK_BRACKET_O TOK_DECIMAL_NUM TOK_COLON TOK_DECIMAL_NUM TOK_BRACKET_C {
-        $$ = new VCDSignal();
-        $$->reference = $1;
-        if ($8 == 0 && $8 == $10) {
-            $$->lindex = -1;
-            $$->rindex = -1;
-        } else {
-            $$->lindex = $8;
-            $$->rindex = $10;
-        }
+
+/* Any number of dimensions. The last one says how a bit is written; [0:0]
+   counts as none. */
+ranges:
+    %empty { $$ = {-1, -1}; }
+|   ranges TOK_BRACKET_O TOK_DECIMAL_NUM TOK_BRACKET_C { $$ = {$3, $3}; }
+|   ranges TOK_BRACKET_O TOK_DECIMAL_NUM TOK_COLON TOK_DECIMAL_NUM TOK_BRACKET_C {
+        $$ = {$3, $5};
+        if ($3 == 0 && $5 == 0) $$ = {-1, -1};
     }
 
 

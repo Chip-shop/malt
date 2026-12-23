@@ -235,9 +235,10 @@ add_library(smart_automaton STATIC
     ${SMART_SRC}/automaton/ObsEquivPredicates.cpp
     ${SMART_SRC}/automaton/SafetyAutomaton.cpp
     ${SMART_SRC}/automaton/SatAutomatonLearner.cpp
-    ${SMART_SRC}/automaton/TraceSet.cpp)
+    ${SMART_SRC}/automaton/TraceSet.cpp
+    ${SMART_SRC}/automaton/VcdTraceReader.cpp)
 target_include_directories(smart_automaton PUBLIC ${SMART_SRC}/automaton)
-target_link_libraries(smart_automaton PRIVATE cvc5_api)
+target_link_libraries(smart_automaton PRIVATE cvc5_api smart_core)
 
 add_executable(test_automaton ${SMART_SRC}/automaton/test_automaton.cpp)
 target_link_libraries(test_automaton PRIVATE smart_automaton smart_core)
