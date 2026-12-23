@@ -291,14 +291,27 @@ void testStateless() {
     expect(mutex(), 1, {"!(gnt0 && gnt1)"});
     expect(addressBelowLimit(), 1, {"(valid) |-> (addr < limit)"});
     expect(addressBound(), 1, {"(valid) |-> (addr <= 8'd99)"});
-    // More invariants than one state has cubes for: still one state.
+    // More invariants than `always` has cubes for: the state's own guard helps.
     Problem three{"a, b and c stay low", {{"a"}, {"b"}, {"c"}}, {}, {}};
     for (std::uint64_t word = 0; word < 8; ++word)
         (word == 0 ? three.positives : three.negatives).push_back({{word & 1, word >> 1 & 1, word >> 2}});
     const auto result = learn(three);
     check(result.status == LearnStatus::Separated && result.automaton.states == 1 &&
-              result.automaton.always.size() == 3 && result.cost == 6,
+              result.automaton.always.size() == 2 &&
+              result.automaton.violations[0].size() == 1 && result.cost == 6,
           three.name + ": " + joined(toSva(three.signals, result.automaton).properties));
+    // A second cycle in every negative trace must not tempt it to count cycles.
+    for (auto& trace : three.negatives) trace.insert(trace.begin(), {0, 0, 0});
+    LearnerOptions one;
+    one.maxStates = 1;
+    for (const auto& options : {LearnerOptions(), one}) {
+        const auto later = learn(three, options);
+        check(later.status == LearnStatus::Separated && later.automaton.states == 1 &&
+                  later.cost == 6 && !rejects(three.signals, later.automaton, {{0, 0, 0}, {0, 0, 0}}),
+              three.name + ", bad in the second cycle, up to " +
+                  std::to_string(options.maxStates) + " state(s): " +
+                  joined(toSva(three.signals, later.automaton).properties));
+    }
     expect(sumBound(), 1, {"{1'd0, used} + {1'd0, reserved} <= 7'd40"});
 }
 
@@ -403,7 +416,8 @@ void testCegisWithNewValues() {
 }
 
 // Exactness against brute force: all automata of up to two states with one
-// cube per guard over two bits, on random labellings.
+// cube per guard, `always` and each state's own, over two bits, on random
+// labellings.
 void testMinimalityByBruteForce() {
     const Signals signals{{"a"}, {"b"}};
     // A guard matters by the letters 2a+b it holds on: keep a cheapest one for
@@ -463,9 +477,11 @@ void testMinimalityByBruteForce() {
             }
             best = {states, total};
         };
-        const int none[2] = {0, 0};
         const int n = static_cast<int>(guards.size());
-        for (int a = 0; a < n; ++a) attempt(1, a, none, none);
+        for (int code = 0; code < n * n; ++code) {
+            const int v[2] = {code / n, 0}, none[2] = {0, 0};
+            attempt(1, code % n, v, none);
+        }
         for (int code = 0; best.first > 1 && code < n * n * n * n * n; ++code) {
             const int v[2] = {code / n % n, code / (n * n) % n};
             const int e[2] = {code / (n * n * n) % n, code / (n * n * n * n)};
@@ -473,9 +489,7 @@ void testMinimalityByBruteForce() {
         }
         const auto result = learn(p, options);
         const bool found = result.status == LearnStatus::Separated;
-        // Two invariants need the room of two states and are given back as one.
-        const bool folded = found && best.first == 2 && result.automaton.always.size() == 2;
-        agreed += found ? best == std::make_pair(result.automaton.states + folded, result.cost)
+        agreed += found ? best == std::make_pair(result.automaton.states, result.cost)
                         : best.first == 3;
         separated += found;
         twoStates += found && result.automaton.states == 2;
@@ -694,6 +708,18 @@ void testSvaWithEbmc(const fs::path& scratch) {
     history.violations[0].clear();
     check(toSva(pair, history).monitor.empty(), "a history trigger needs no monitor");
     run("history_trigger", pair, history, temporal, numbers);
+
+    // One state that rejects by its own guard, and not by `always`.
+    SafetyAutomaton single;
+    single.violations = {{{{{Kind::EqualConst, 1, -1, {7}}, true}}}};
+    single.edges.assign(1, std::vector<Guard>(1));
+    run("own_guard", pair, single, temporal, numbers);
+    run("own_guard_plain", pair, single, plain, numbers);
+    single.violations = {{{{{Kind::True, 0, -1, {}}, true}}}};
+    check(rejects({{"b"}}, single, {{1}}) &&
+              toSva({{"b"}}, single).properties == Strings{"!b"} &&
+              toSva({{"b"}}, single, plain).properties == Strings{"!b"},
+          "one state's own guard is exported like `always`");
 
     // 100-bit words that differ in their high limb only.
     const Signals wide{{"hold"}, {"w", 100}};
