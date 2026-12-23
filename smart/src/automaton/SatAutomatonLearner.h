@@ -32,7 +32,7 @@ struct LearnerOptions {
     int maxStates = 4;
     int cubesPerGuard = 2;
     int literalsPerCube = 4;
-    int timeoutMs = 0;  // for one learn(); 0 = no limit
+    int timeoutMs = 0;  // for one learn(), all of it; 0 = no limit
     // Start over when there are new traces, as a new learner given all of them
     // in the same order would. Slower, but it does not matter which of them
     // came before an earlier learn().
@@ -81,8 +81,9 @@ public:
 private:
     class Encoding;
 
-    void absorbTraces();
-    void project();  // the traces onto letters and nodes
+    LearnResult search(const Deadline& deadline);
+    void absorbTraces(const Deadline& deadline);
+    void project(const Deadline& deadline);  // the traces onto letters and nodes
     void restart();  // forget conclusions drawn from fewer predicates
 
     TraceSet traces_;
@@ -103,6 +104,7 @@ private:
 
     int states_ = 1;  // fewer are refuted
     int minCost_ = 0;  // with states_ states; cheaper is refuted
+    int solverCalls_ = 0;  // in this learn()
     std::unique_ptr<Encoding> encoding_;  // for states_
     // A smallest one for all traces of the last call, if that found one.
     std::unique_ptr<SafetyAutomaton> last_;

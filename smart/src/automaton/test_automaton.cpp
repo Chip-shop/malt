@@ -630,7 +630,7 @@ void testEdges() {
           "a wide constant is written in full");
 
     LearnerOptions hurried;
-    hurried.timeoutMs = 1;
+    hurried.timeoutMs = 5;
     const auto hard = allWords(reqAckRelease(), 5);
     SatAutomatonLearner learner(hard.signals, hurried);
     learner.addPositiveTrace({{0, 0, 0}});
@@ -641,6 +641,23 @@ void testEdges() {
               learner.learn().status == LearnStatus::TimedOut &&
               learner.learn().status == LearnStatus::TimedOut,
           "a search over its time limit says so, and can be asked again");
+
+    // Choosing predicates alone takes far longer than this.
+    Signals many;
+    for (int s = 0; s < 20; ++s) many.push_back({"d" + std::to_string(s), 32});
+    SatAutomatonLearner busy(many, hurried);
+    Trace trace;
+    for (int t = 0; t < 1000; ++t) {
+        trace.emplace_back();
+        for (int s = 0; s < 20; ++s) trace.back().push_back(random.below(std::uint64_t{1} << 32));
+    }
+    busy.addPositiveTrace(trace);
+    trace.back()[0] ^= 1;
+    busy.addNegativeTrace(trace);
+    const auto cut = busy.learn(), again = busy.learn();
+    check(cut.status == LearnStatus::TimedOut && cut.solverCalls == 0 &&
+              again.status == LearnStatus::TimedOut && again.solverCalls == 0,
+          "the time limit covers the work before the solver");
 }
 
 // Expressions as signals, in every place a literal puts them.
