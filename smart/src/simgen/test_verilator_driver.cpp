@@ -3,14 +3,17 @@
 // the harness never names Verilator's flattened members of the design.
 
 #include "Harness.h"
+#include "Trace.h"
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <unistd.h>
 
@@ -138,6 +141,116 @@ module top(input clk, output [3:0] a, output [3:0] b, output [3:0] c, output [7:
   end
 endmodule
 )sv";
+
+// Ports and free registers wider than 64 bits, around a registered stage that
+// holds `valid` and `held` until `ready`.
+const char* const kWideDesign = R"sv(
+module wide(input clk, input rst, input [129:0] data, input [69:0] fixed, input [95:0] ones,
+            input push, input ready, output reg valid, output reg [129:0] held,
+            output [69:0] fixed_o, output [95:0] ones_o, output [99:0] free_o);
+  (* anyseq *) reg [99:0] free;
+  assign free_o = free;
+  assign fixed_o = fixed;
+  assign ones_o = ones;
+  always @(posedge clk)
+    if (rst) valid <= 0;
+    else if (!valid || ready) begin
+      valid <= push;
+      if (push) held <= data;
+    end
+endmodule
+)sv";
+
+void testWideAndPreEdge(const fs::path& scratch) {
+    smart::frontend::ModuleInfo info;
+    info.top = "wide";
+    info.ports = {{"input", 1, "clk"},      {"input", 1, "rst"},     {"input", 130, "data"},
+                  {"input", 70, "fixed"},   {"input", 96, "ones"},   {"input", 1, "push"},
+                  {"input", 1, "ready"},    {"output", 1, "valid"},  {"output", 130, "held"},
+                  {"output", 70, "fixed_o"}, {"output", 96, "ones_o"}, {"output", 100, "free_o"}};
+    info.freeRegs = {{"anyseq", 100, "free"}};
+    HarnessOptions options;
+    options.cycles = 40;
+    options.traces = 1;
+    options.clock = "clk";
+    options.reset = smart::frontend::ResetInfo{"rst", 1, 2};
+    options.inputs["fixed"].constant = 5;
+    options.inputs["ones"].constant = -1;
+
+    check(smart::simgen::drivenWidths(info, options).perCycle ==
+              std::vector<int>({32, 32, 32, 32, 2, 32, 32, 6, 32, 32, 32, 1, 1, 32, 32, 32, 4}),
+          "a signal wider than 64 bits takes one stimulus entry per 32-bit word");
+    if (!onPath("verilator")) return;
+
+    const auto source = scratch / "wide.sv";
+    std::ofstream(source) << kWideDesign;
+    for (const auto policy : {TracePolicy::Random, TracePolicy::Fuzz}) {
+        const bool fuzz = policy == TracePolicy::Fuzz;
+        const std::string name = fuzz ? "fuzz" : "random";
+        options.policy = policy;
+        options.fuzzIterations = 6;
+        std::vector<std::string> vcds;
+        try {
+            vcds = smart::simgen::runSimulations(
+                info, {source.string()}, (scratch / name).string(),
+                (scratch / (name + "-out")).string(), options).vcdPaths;
+        } catch (const std::exception& e) {
+            check(false, name + ": a design with wide inputs simulates: " + e.what());
+            continue;
+        }
+
+        // Each signal's values, as printed, one per cycle.
+        const auto sample = [&](SamplePoint point) {
+            Trace trace(TraceType::SIM, vcds.front(), "", "", "clk", "wide", {}, point);
+            std::unique_ptr<std::vector<Signal>> signals(trace.getAllSignals("wide"));
+            std::map<std::string, std::vector<std::string>> values;
+            for (const auto& signal : *signals)
+                for (auto* value : *trace.getSignalValue(signal))
+                    values[signal.name].push_back(value->toSyGusString());
+            return values;
+        };
+        auto pre = sample(SamplePoint::PreEdge);
+        auto post = sample(SamplePoint::PostEdge);
+        const std::size_t cycles = pre["valid"].size();
+        check(cycles == 42 && post["valid"].size() == 42,
+              name + ": both sample points give one value per reset and driven cycle");
+
+        // A stalled beat is held. Only samples from before the edge show it:
+        // after the edge, `ready` belongs to the beat that has already gone.
+        const auto stalls = [](std::map<std::string, std::vector<std::string>>& v, bool& held) {
+            int count = 0;
+            held = true;
+            for (std::size_t t = 0; t + 1 < v["valid"].size(); ++t) {
+                if (v["rst"][t] == "true" || v["valid"][t] != "true" || v["ready"][t] == "true")
+                    continue;
+                ++count;
+                held = held && v["valid"][t + 1] == "true" && v["held"][t + 1] == v["held"][t];
+            }
+            return count;
+        };
+        bool preHeld = false, postHeld = false;
+        check(stalls(pre, preHeld) > 0 && preHeld,
+              name + ": pre-edge samples show a stalled beat held, as SVA would");
+
+        bool captured = true, wide = false, freeWide = false;
+        for (std::size_t t = 0; t + 1 < cycles; ++t) {
+            wide = wide || pre["data"][t].substr(2, 2) != "00";
+            freeWide = freeWide || pre["free_o"][t].substr(2, 4) != "0000";
+            if (pre["rst"][t] == "false" && pre["push"][t] == "true" &&
+                (pre["valid"][t] == "false" || pre["ready"][t] == "true"))
+                captured = captured && pre["held"][t + 1] == pre["data"][t];
+        }
+        check(captured && pre["data"][0].size() == 132,
+              name + ": the design captures all 130 bits it was driven with");
+        check(wide && freeWide, name + ": the bits above the last whole word are driven");
+        if (fuzz) continue;  // a stimulus file overrides configured inputs
+        check(stalls(post, postHeld) > 0 && !postHeld,
+              "post-edge samples pair a beat with the previous beat's ready");
+        check(pre["fixed_o"].back() == "#b" + std::string(67, '0') + "101" &&
+                  pre["ones_o"].back() == "#b" + std::string(96, '1'),
+              "a configured wide input is sign-extended to its width");
+    }
+}
 
 }  // namespace
 
@@ -288,6 +401,18 @@ int main() {
         }
         std::error_code error;
         if (failures == 0) fs::remove_all(scratch, error);
+        else std::cout << "kept " << scratch.string() << "\n";
+    }
+
+    {
+        const auto scratch =
+            fs::temp_directory_path() /
+            ("smart-verilator-wide-" + std::to_string(static_cast<long>(::getpid())));
+        fs::create_directories(scratch);
+        const int before = failures;
+        testWideAndPreEdge(scratch);
+        std::error_code error;
+        if (failures == before) fs::remove_all(scratch, error);
         else std::cout << "kept " << scratch.string() << "\n";
     }
 

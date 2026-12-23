@@ -165,8 +165,9 @@ std::string driverTagFor(const std::vector<std::string>& sources);
 
 // Bit widths of the values the generated harness consumes, in the order it
 // reads them: anyconst registers once, then per cycle the driven ports
-// followed by the anyseq registers. The fuzzer needs this to build stimulus
-// the harness will accept.
+// followed by the anyseq registers. A signal wider than 64 bits takes one entry
+// per 32-bit word, low word first. The fuzzer needs this to build stimulus the
+// harness will accept.
 struct DrivenWidths {
     std::vector<int> constant;
     std::vector<int> perCycle;

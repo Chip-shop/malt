@@ -129,6 +129,57 @@ std::string driveLine(const std::string& target, int width,
     return indent + target + " = " + randomDraw(width) + ";\n";
 }
 
+// Verilator holds a signal wider than 64 bits as VlWide, an array of 32-bit
+// words with no assignment from an integer. It is driven word by word, low word
+// first, and each word is one stimulus entry (see drivenWidths). A configured
+// value is a long long: sign-extended, as an assignment to a narrower signal is.
+std::string driveWide(const std::string& target, int width,
+                      const SignalSpec* spec, const std::string& indent) {
+    std::string value;
+    if (spec != nullptr && !spec->values.empty()) {
+        value = "std::vector<long long>{";
+        for (std::size_t i = 0; i < spec->values.size(); ++i)
+            value += (i ? ", " : "") + std::to_string(spec->values[i]);
+        value += "}[::random() % " + std::to_string(spec->values.size()) + "]";
+    } else if (spec != nullptr && spec->constant.has_value()) {
+        value = std::to_string(*spec->constant);
+    } else if (spec != nullptr && spec->maxValue.has_value()) {
+        value = "::random() % " + std::to_string(*spec->maxValue + 1);
+    }
+    const int words = (width + 31) / 32;
+    std::ostringstream os;
+    os << indent << "{\n";
+    if (!value.empty()) os << indent << "  const long long value = " << value << ";\n";
+    os << indent << "  for (int w = 0; w < " << words << "; ++w) {\n"
+       << indent << "    bool ok = false;\n"
+       << indent << "    const long long v = nextStim(&ok);\n"
+       << indent << "    " << target << "[w] = static_cast<EData>(ok ? v : "
+       << (value.empty() ? "static_cast<long long>(randomWord())"
+                         : "value >> (w < 2 ? 32 * w : 63)")
+       << ");\n"
+       << indent << "  }\n";
+    if (width % 32 != 0)
+        os << indent << "  " << target << "[" << words - 1 << "] &= "
+           << ((1u << (width % 32)) - 1u) << "u;\n";
+    os << indent << "}\n";
+    return os.str();
+}
+
+// The code that gives `target` its next value: scripted, configured or random.
+std::string drive(const std::string& target, int width, const SignalSpec* spec,
+                  const std::string& indent) {
+    if (width > 64) return driveWide(target, width, spec, indent);
+    return scripted(target, driveLine(target, width, spec, indent + "  "), indent);
+}
+
+// One entry per value the harness reads for a signal of this width.
+void appendStimulusWidths(std::vector<int>& widths, int width) {
+    width = effectiveWidth(width);
+    if (width > 64)
+        for (; width > 32; width -= 32) widths.push_back(32);
+    widths.push_back(width);
+}
+
 const SignalSpec* specFor(const HarnessOptions& options, const std::string& name) {
     auto it = options.inputs.find(name);
     return it == options.inputs.end() ? nullptr : &it->second;
@@ -147,19 +198,19 @@ DrivenWidths drivenWidths(const frontend::ModuleInfo& info,
                              : std::optional<frontend::ResetInfo>();
 
     for (const auto& reg : info.freeRegs)
-        if (reg.kind == "anyconst") widths.constant.push_back(effectiveWidth(reg.width));
+        if (reg.kind == "anyconst") appendStimulusWidths(widths.constant, reg.width);
     for (const auto& reg : options.hierFreeRegs)
-        if (reg.kind == "anyconst") widths.constant.push_back(effectiveWidth(reg.width));
+        if (reg.kind == "anyconst") appendStimulusWidths(widths.constant, reg.width);
 
     for (const auto& port : info.inputs()) {
         if (clock && port.name == *clock) continue;
         if (reset && port.name == reset->signal) continue;
-        widths.perCycle.push_back(effectiveWidth(port.width));
+        appendStimulusWidths(widths.perCycle, port.width);
     }
     for (const auto& reg : info.freeRegs)
-        if (reg.kind == "anyseq") widths.perCycle.push_back(effectiveWidth(reg.width));
+        if (reg.kind == "anyseq") appendStimulusWidths(widths.perCycle, reg.width);
     for (const auto& reg : options.hierFreeRegs)
-        if (reg.kind == "anyseq") widths.perCycle.push_back(effectiveWidth(reg.width));
+        if (reg.kind == "anyseq") appendStimulusWidths(widths.perCycle, reg.width);
 
     return widths;
 }
@@ -356,19 +407,13 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
         const auto& reg = info.freeRegs[i];
         if (reg.kind != "anyconst") continue;
         const auto target = freeRegTarget(i);
-        os << scripted(target,
-                       driveLine(target, reg.width, specFor(options, reg.name),
-                                 "      "),
-                       "    ");
+        os << drive(target, reg.width, specFor(options, reg.name), "    ");
     }
     for (std::size_t i = 0; i < options.hierFreeRegs.size(); ++i) {
         const auto& reg = options.hierFreeRegs[i];
         if (reg.kind != "anyconst") continue;
         const auto target = freeRegTarget(hierBase + i);
-        os << scripted(target,
-                       driveLine(target, reg.width, specFor(options, reg.name),
-                                 "      "),
-                       "    ");
+        os << drive(target, reg.width, specFor(options, reg.name), "    ");
     }
 
     if (hasConst) os << "    " << driverApply(options, "anyconst") << "();\n";
@@ -385,18 +430,22 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
         // an evaluated low value, Verilator 5.037 takes the first
         // `clock = 1` eval for no edge and never clocks cycle 0 in, while
         // 5.047 (and the iverilog testbench) count it as a posedge.
-        // Never dump pre-reset settling or falling-edge (clk = 0) deltas:
-        // every VCD timestamp and assume-monitor sample is a settled posedge tick.
+        //
+        // A cycle is dumped twice: settled with the clock low, which is what
+        // SVA samples at the coming edge (this cycle's inputs with the state
+        // before the edge), and settled after the edge. Trace picks one of
+        // the two; see SamplePoint.
         os << "\n    top->" << *clock << " = 0; top->eval();\n";
         if (reset) {
             os << "    top->" << reset->signal << " = " << reset->active << ";\n"
                << "    for (int i = 0; i < " << reset->cycles << "; ++i) {\n"
+               << "        top->eval();\n"
+               << "        if (dump) trace->dump(now); now += 5;\n"
                << "        top->" << *clock << " = 1; top->eval();\n"
                << "        if (dump) trace->dump(now); now += 5;\n"
                << "        if (assumeStillOk && !assumeOkNow()) assumeStillOk = false;\n"
                << "        if (assumeStillOk) ++validCycles;\n"
                << "        top->" << *clock << " = 0; top->eval();\n"
-               << "        if (dump) trace->dump(now); now += 5;\n"
                << "    }\n"
                << "    top->" << reset->signal << " = " << (1 - reset->active) << ";\n";
         }
@@ -406,27 +455,18 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
     // Per cycle, in this order: driven ports, then anyseq free registers.
     // The stimulus file is read flat, so this order is its format.
     for (const auto& port : driven)
-        os << scripted("top->" + port.name,
-                       driveLine("top->" + port.name, port.width,
-                                 specFor(options, port.name), "          "),
-                       "        ");
+        os << drive("top->" + port.name, port.width, specFor(options, port.name), "        ");
     for (std::size_t i = 0; i < info.freeRegs.size(); ++i) {
         const auto& reg = info.freeRegs[i];
         if (reg.kind != "anyseq") continue;
         const auto target = freeRegTarget(i);
-        os << scripted(target,
-                       driveLine(target, reg.width, specFor(options, reg.name),
-                                 "          "),
-                       "        ");
+        os << drive(target, reg.width, specFor(options, reg.name), "        ");
     }
     for (std::size_t i = 0; i < options.hierFreeRegs.size(); ++i) {
         const auto& reg = options.hierFreeRegs[i];
         if (reg.kind != "anyseq") continue;
         const auto target = freeRegTarget(hierBase + i);
-        os << scripted(target,
-                       driveLine(target, reg.width, specFor(options, reg.name),
-                                 "          "),
-                       "        ");
+        os << drive(target, reg.width, specFor(options, reg.name), "        ");
     }
 
     if (hasSeq) os << "        " << driverApply(options, "anyseq") << "();\n";
@@ -436,8 +476,11 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
         // rising-edge cycle tick (clk = 1), never on clk = 0. Both clock phases
         // are dumped to VCD so the clock edge toggles (preventing VerilatedVcdC
         // from eliding idle cycles), while Trace::readVCDFile() filters VCDs
-        // to the exact same settled rising-edge cycle ticks.
-        os << "        top->" << *clock << " = 1; top->eval();\n"
+        // to the exact same cycle ticks.
+        os << "        top->eval();\n"
+           << "        if (dump) trace->dump(now);\n"
+           << "        now += 5;\n"
+           << "        top->" << *clock << " = 1; top->eval();\n"
            << "        if (dump) trace->dump(now);\n"
            << "        now += 5;\n";
     } else {
@@ -475,9 +518,7 @@ std::string renderVerilatorHarness(const frontend::ModuleInfo& info,
 
     os << "        }\n";
     if (clock) {
-        os << "        top->" << *clock << " = 0; top->eval();\n"
-           << "        if (dump) trace->dump(now);\n"
-           << "        now += 5;\n";
+        os << "        top->" << *clock << " = 0; top->eval();\n";
     }
 
     os << "    }\n\n"
