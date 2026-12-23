@@ -690,7 +690,8 @@ Trace withStep(Trace trace, Step last) {
 struct Problem {
     std::string name;
     Signals signals;
-    // A cycle that keeps the rule, or one that breaks it, after `before`.
+    // A cycle that keeps the rule, or one that breaks it, after `before`. None
+    // if there it cannot be broken.
     std::function<Step(Random&, const Trace& before, bool keep)> draw;
 
     TraceSet traces(std::uint64_t seed, int count = 60) const {
@@ -701,7 +702,9 @@ struct Problem {
             const auto length = 2 + random.below(10);
             while (trace.size() < length) trace.push_back(draw(random, trace, true));
             const bool positive = i % 2 == 0;
-            result.add(positive, withStep(trace, draw(random, trace, positive)));
+            auto last = draw(random, trace, positive);
+            for (; last.empty(); last = draw(random, trace, positive)) trace.push_back(draw(random, trace, true));
+            result.add(positive, withStep(trace, std::move(last)));
         }
         return result;
     }
@@ -743,12 +746,43 @@ Problem counter() {
             }};
 }
 
+Problem monotonic() {
+    return {"monotonic", {{"cnt", 8}, {"mark", 8}}, [](Random& random, const Trace& before, bool keep) {
+                const auto last = before.empty() ? 1 + random.below(60) : before.back()[0];
+                return Step{keep ? last + random.below(4) * random.below(4) : random.below(last), random.below(256)};
+            }};
+}
+
+Problem stableUntilReady() {
+    return {"backpressure", {{"valid"}, {"ready"}, {"data", 16}}, [](Random& random, const Trace& before, bool keep) {
+                // Data often stays without having to.
+                const bool stays = !before.empty() && random.below(2) != 0;
+                const Step any{random.below(3) != 0, random.below(2), stays ? before.back()[2] : random.below(65536)};
+                if (before.empty() || before.back()[0] == 0 || before.back()[1] != 0) return keep ? any : Step{};
+                const auto data = before.back()[2];
+                if (keep) return Step{1, any[1], data};
+                return random.below(2) != 0 ? Step{0, any[1], data} : Step{1, any[1], data ^ (1 + random.below(65535))};
+            }};
+}
+
+Problem grantAfterRequest() {
+    return {"grant", {{"req"}, {"gnt"}, {"busy"}}, [](Random& random, const Trace& before, bool keep) {
+                const bool due = !before.empty() && before.back()[0] != 0;
+                if (!due && !keep) return Step{};
+                return Step{random.below(2), due ? keep : random.below(2), random.below(2)};
+            }};
+}
+
 void testSynthesis() {
     const std::vector<std::pair<Problem, std::string>> problems = {
         {sumOfFour(), "(len0 + len1 + len2 + len3 <= 10'd192)"},
         {aligned(), "(valid) |-> (((addr & 32'd3) == 32'd0))"},
         {credits(), "(used + free == 6'd16)"},
-        {counter(), "##1 ((count == $past(count + 7'd1)))"}};
+        {counter(), "##1 ((count == $past(count + 7'd1)))"},
+        {monotonic(), "##1 (($past(cnt) <= cnt))"},
+        {stableUntilReady(), "##1 (valid || !($past(valid && !ready))); "
+                             "##1 (!($past(valid && !ready)) || ($stable(data)))"},
+        {grantAfterRequest(), "##1 (gnt || !($past(req)))"}};
     for (const auto& [problem, wanted] : problems) {
         SvaPredicatePool pool(problem.signals);
         LearnerOptions options;
