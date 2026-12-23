@@ -242,6 +242,18 @@ target_link_libraries(smart_automaton PRIVATE cvc5_api)
 add_executable(test_automaton ${SMART_SRC}/automaton/test_automaton.cpp)
 target_link_libraries(test_automaton PRIVATE smart_automaton smart_core)
 
+# --- egraph: word-level SVA expressions up to proved equality ----------------
+add_library(smart_egraph STATIC
+    ${SMART_SRC}/egraph/EGraph.cpp
+    ${SMART_SRC}/egraph/SvaExpr.cpp
+    ${SMART_SRC}/egraph/SvaRules.cpp)
+target_include_directories(smart_egraph PUBLIC ${SMART_SRC}/egraph)
+target_link_libraries(smart_egraph PUBLIC smart_automaton)
+
+add_executable(test_egraph ${SMART_SRC}/egraph/test_egraph.cpp)
+target_include_directories(test_egraph PRIVATE ${SMART_SRC}/helper)
+target_link_libraries(test_egraph PRIVATE smart_egraph smart_ebmc)
+
 add_executable(test_emit ${SMART_SRC}/emit/test_emit.cpp)
 target_link_libraries(test_emit PRIVATE smart_emit)
 
@@ -294,6 +306,7 @@ add_test(NAME options COMMAND test_options
 add_test(NAME emit COMMAND test_emit)
 add_test(NAME mus COMMAND test_mus)
 add_test(NAME automaton COMMAND test_automaton)
+add_test(NAME egraph COMMAND test_egraph)
 add_test(NAME trace COMMAND test_trace)
 add_test(NAME blocks COMMAND test_blocks)
 add_test(NAME smt_parser COMMAND test_smt_parser)
