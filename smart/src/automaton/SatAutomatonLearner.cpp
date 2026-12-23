@@ -1,0 +1,652 @@
+#include "SatAutomatonLearner.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <map>
+#include <optional>
+#include <stdexcept>
+
+// CaDiCaL's C interface. MALT already links libcadical.a for cvc5, whose
+// install ships the archive without a header, so the few functions used here
+// are declared the way ccadical.h declares them.
+extern "C" {
+typedef struct CCaDiCaL CCaDiCaL;
+CCaDiCaL* ccadical_init(void);
+void ccadical_release(CCaDiCaL*);
+void ccadical_set_option(CCaDiCaL*, const char* name, int value);
+void ccadical_add(CCaDiCaL*, int literal);
+void ccadical_assume(CCaDiCaL*, int literal);
+int ccadical_solve(CCaDiCaL*);
+int ccadical_val(CCaDiCaL*, int literal);
+int ccadical_failed(CCaDiCaL*, int literal);
+int ccadical_limit(CCaDiCaL*, const char* name, int limit);
+void ccadical_set_terminate(CCaDiCaL*, void* state, int (*terminate)(void* state));
+}
+
+namespace smart {
+namespace automaton {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using Clause = std::vector<int>;
+
+constexpr int kKinds = static_cast<int>(Atom::Kind::SumAtMostConst) + 1;
+
+struct Timeout {};
+
+class Solver {
+public:
+    Solver() : solver_(ccadical_init()) {
+        // Most variables select a literal for a guard. Trying "no" first gives
+        // small models.
+        ccadical_set_option(solver_, "phase", 0);
+        ccadical_set_option(solver_, "quiet", 1);
+    }
+    ~Solver() { ccadical_release(solver_); }
+    Solver(const Solver&) = delete;
+    Solver& operator=(const Solver&) = delete;
+
+    int newVariable() { return ++variables_; }
+    void add(const Clause& clause) {
+        for (const int literal : clause) ccadical_add(solver_, literal);
+        ccadical_add(solver_, 0);
+    }
+    enum class Answer { No, Yes, GaveUp };
+    // Gives up after `conflicts` conflicts, if positive. Throws Timeout when
+    // the deadline passes first.
+    Answer solve(const std::vector<int>& assumptions, Clock::time_point deadline,
+                 int conflicts) {
+        if (conflicts > 0) ccadical_limit(solver_, "conflicts", conflicts);
+        ccadical_set_terminate(solver_, &deadline, [](void* state) {
+            return static_cast<int>(Clock::now() >= *static_cast<Clock::time_point*>(state));
+        });
+        for (const int literal : assumptions) ccadical_assume(solver_, literal);
+        const int status = ccadical_solve(solver_);
+        ccadical_set_terminate(solver_, nullptr, nullptr);
+        if (status != 0) return status == 10 ? Answer::Yes : Answer::No;
+        if (conflicts > 0 && Clock::now() < deadline) return Answer::GaveUp;
+        throw Timeout{};
+    }
+    // After a No: whether the proof used this assumption.
+    bool failed(int assumption) { return ccadical_failed(solver_, assumption) != 0; }
+    bool value(int variable) { return ccadical_val(solver_, variable) > 0; }
+
+private:
+    CCaDiCaL* solver_;
+    int variables_ = 0;
+};
+
+}  // namespace
+
+// The SAT problem "is there a separating automaton with this many states?".
+//
+// Every guard has a fixed number of cubes, and a cube a selection variable for
+// each literal. The bounds on one quantity are ordered, x <= 3 implies x <= 7,
+// so of those a cube needs one at most: their selection variables form a chain
+// from tighter to looser, and the tightest one that holds is the literal. A
+// letter then concerns one bound per quantity, not all. `fires` says whether a cube holds on a letter; `next` gives a
+// state's successor on a letter; `at` gives the state after each node of the
+// prefix tree. All of these are definitions and so stay true whatever is added
+// later. What the traces demand is assumed, not asserted: that a positive
+// trace's last node is not dead, and that a negative one's is. Only the active
+// traces are encoded.
+class SatAutomatonLearner::Encoding {
+public:
+    Encoding(int states, const LearnerOptions& options) : states_(states), options_(options) {
+        cubes_.resize((1 + states + states * states) * options.cubesPerGuard);
+        for (auto& cube : cubes_) cube.enabled = solver_.newVariable();
+        for (std::size_t c = 0; c < cubes_.size(); ++c) {
+            cubes_[c].count = {cubes_[c].enabled};
+            // Interchangeable cubes are used in order; diagonal edges never.
+            if (c % options.cubesPerGuard != 0)
+                solver_.add({-cubes_[c].enabled, cubes_[c - 1].enabled});
+        }
+        for (int q = 0; q < states; ++q)
+            for (const int c : cubesOf(edge(q, q))) solver_.add({-cubes_[c].enabled});
+        if (states == 1)  // violations[0] would only double `always`
+            for (const int c : cubesOf(violation(0))) solver_.add({-cubes_[c].enabled});
+        for (auto& off : kindOff_) off = solver_.newVariable();
+    }
+
+    // Take in the new predicates, and what the active traces run through.
+    void extend(const SatAutomatonLearner& learner) {
+        addAtoms(learner);
+        slots_.resize(learner.letters_.size(), -1);
+        at_.resize(learner.nodes_.size());
+        demands_.clear();
+        for (const std::size_t t : learner.active_) {
+            std::vector<int> path;
+            for (int n = learner.ends_[t]; n >= 0 && at_[n].empty(); n = learner.nodes_[n].parent)
+                path.push_back(n);
+            for (auto n = path.rbegin(); n != path.rend(); ++n) addNode(learner, *n);
+            const int dead = at_[learner.ends_[t]][states_];
+            demands_.push_back(learner.traces_.traces()[t].positive ? -dead : dead);
+        }
+        std::sort(demands_.begin(), demands_.end());
+        demands_.erase(std::unique(demands_.begin(), demands_.end()), demands_.end());
+    }
+
+    // Whether an automaton exists; if so, leaves a cheapest one in the model.
+    // No automaton costs less than `knownMin`.
+    //
+    // Costs are tried upwards: with a tight bound the solver refutes quickly,
+    // while a cheaper automaton under a loose one takes it long to find. A
+    // refutation that did not need the bound refutes the state count. As the
+    // solver may use the bound without need, the question without a bound is
+    // put too, for a slowly growing number of conflicts, until it is answered.
+    bool minimise(int knownMin, Clock::time_point deadline) {
+        using Answer = Solver::Answer;
+        int upper = -1;  // the cost of some automaton, once one is known
+        for (int cost = knownMin, conflicts = 1000;; ++cost, conflicts += conflicts / 4) {
+            if (upper < 0) {
+                const auto any = solve({}, deadline, conflicts);
+                if (any == Answer::No) return false;
+                if (any == Answer::Yes) upper = modelCost();
+            }
+            minCost_ = cost;
+            if (cost == upper) break;
+            const int bound = atMost(cost);
+            if (solve({bound}, deadline) == Answer::Yes) break;
+            if (!solver_.failed(bound)) return false;
+        }
+        // Among the cheapest, do without the least simple kinds of predicate.
+        std::vector<int> fixed{atMost(minCost_)};
+        for (int kind = kKinds - 1; kind > 0; --kind) {
+            fixed.push_back(kindOff_[kind]);
+            if (usesKind(kind) && solve(fixed, deadline) != Answer::Yes) fixed.pop_back();
+        }
+        return true;
+    }
+
+    int minCost() const { return minCost_; }
+    int solverCalls() const { return solverCalls_; }
+
+    SafetyAutomaton automaton() const {
+        SafetyAutomaton result;
+        const auto guard = [&](int index) {
+            std::vector<std::vector<std::pair<int, bool>>> used;
+            for (const int c : cubesOf(index))
+                if (model_[c].first) used.push_back(model_[c].second);
+            std::sort(used.begin(), used.end());
+            Guard cubes;
+            for (const auto& literals : used) {
+                cubes.emplace_back();
+                for (const auto& [atom, positive] : literals)
+                    cubes.back().push_back({atoms_[atom], positive});
+            }
+            return cubes;
+        };
+        result.states = states_;
+        result.always = guard(0);
+        result.violations.resize(states_);
+        result.edges.assign(states_, std::vector<Guard>(states_));
+        for (int q = 0; q < states_; ++q) {
+            result.violations[q] = guard(violation(q));
+            for (int r = 0; r < states_; ++r) result.edges[q][r] = guard(edge(q, r));
+        }
+        // An automaton that never leaves state 0 used the others' room for
+        // invariants only: it has one state.
+        const auto& leaves = result.edges[0];
+        if (std::all_of(leaves.begin(), leaves.end(), [](const Guard& g) { return g.empty(); })) {
+            auto& more = result.violations[0];
+            result.always.insert(result.always.end(), more.begin(), more.end());
+            result.states = 1;
+            result.violations.assign(1, {});
+            result.edges.assign(1, std::vector<Guard>(1));
+        }
+        return result;
+    }
+
+private:
+    struct CubeVariables {
+        int enabled = 0;
+        std::vector<std::array<int, 2>> select;  // per atom: negated, plain
+        std::vector<std::array<int, 2>> bounds;  // per family: any one selected
+        std::vector<int> fires;                  // per slot, i.e. encoded letter
+        // Per slot: "a literal added later is why this cube does not fire".
+        // Ruled out by assuming complete_, which each new batch replaces.
+        std::vector<int> later;
+        std::vector<int> count;  // count[i]: more than i of the variables hold
+    };
+
+    int violation(int q) const { return 1 + q; }
+    int edge(int q, int r) const { return 1 + states_ + q * states_ + r; }
+    std::vector<int> cubesOf(int guard) const {
+        std::vector<int> result(options_.cubesPerGuard);
+        for (int d = 0; d < options_.cubesPerGuard; ++d)
+            result[d] = guard * options_.cubesPerGuard + d;
+        return result;
+    }
+
+    // The atoms that bound one signal or sum, by increasing constant.
+    struct Family {
+        Atom::Kind kind;
+        int a, b;
+        std::vector<int> atoms;
+    };
+    static bool isBound(const Atom& atom) {
+        return atom.kind == Atom::Kind::AtMostConst || atom.kind == Atom::Kind::SumAtMostConst;
+    }
+
+    using Literals = std::vector<std::pair<int, int>>;  // atom, polarity
+
+    // The literals from atom `from` on that keep a cube from firing on the
+    // letter. A history atom in a first cycle does so in either polarity. Of a
+    // family, the loosest bound the letter breaks stands for the tighter ones.
+    Literals falseLiterals(const SatAutomatonLearner& learner, std::size_t letter,
+                           int from) const {
+        const auto step = learner.letters_[letter];
+        const auto value = [&](int p) { return learner.predicates_.value(p, step); };
+        Literals result;
+        for (int p = from; p < static_cast<int>(atoms_.size()); ++p) {
+            if (isBound(atoms_[p])) continue;
+            const bool undefined = atoms_[p].isHistory() && learner.traces_.isFirst(step);
+            if (value(p) || undefined) result.emplace_back(p, 0);
+            if (!value(p) || undefined) result.emplace_back(p, 1);
+        }
+        for (const auto& family : families_) {
+            // x <= c is false on a prefix of the family, x > c on the rest.
+            const auto rest = std::partition_point(family.atoms.begin(), family.atoms.end(),
+                                                   [&](int p) { return !value(p); });
+            if (rest != family.atoms.begin() && *(rest - 1) >= from) result.emplace_back(*(rest - 1), 1);
+            if (rest != family.atoms.end() && *rest >= from) result.emplace_back(*rest, 0);
+        }
+        return result;
+    }
+
+    // Puts the atom into its family; the family's index.
+    std::size_t place(int p) {
+        const Atom& atom = atoms_[p];
+        std::size_t f = 0;
+        while (f < families_.size() &&
+               !(families_[f].kind == atom.kind && families_[f].a == atom.a && families_[f].b == atom.b))
+            ++f;
+        if (f == families_.size()) families_.push_back({atom.kind, atom.a, atom.b, {}});
+        auto& members = families_[f].atoms;
+        const auto smaller = [&](int x, int y) {  // constants of equal length, high limb last
+            const auto &c = atoms_[x].constant, &d = atoms_[y].constant;
+            return std::lexicographical_compare(c.rbegin(), c.rend(), d.rbegin(), d.rend());
+        };
+        members.insert(std::lower_bound(members.begin(), members.end(), p, smaller), p);
+        return f;
+    }
+
+    void addAtoms(const SatAutomatonLearner& learner) {
+        const int oldCount = static_cast<int>(atoms_.size());
+        const int count = learner.predicates_.size();
+        if (count == oldCount && complete_ != 0) return;
+        const std::size_t oldFamilies = families_.size();
+        std::vector<std::size_t> familyOf(count);
+        for (int p = oldCount; p < count; ++p) {
+            atoms_.push_back(learner.predicates_.atom(p));
+            if (isBound(atoms_[p])) familyOf[p] = place(p);
+        }
+        complete_ = solver_.newVariable();
+        std::vector<Literals> reasons;
+        for (const int letter : letters_)
+            reasons.push_back(falseLiterals(learner, letter, oldCount));
+
+        for (auto& cube : cubes_) {
+            std::vector<int> added;  // what counts as a literal
+            const auto addPair = [&](Atom::Kind kind) {
+                std::array<int, 2> pair{solver_.newVariable(), solver_.newVariable()};
+                for (const int variable : pair) {
+                    solver_.add({-variable, cube.enabled});
+                    solver_.add({-kindOff_[static_cast<int>(kind)], -variable});
+                    added.push_back(variable);
+                }
+                return pair;
+            };
+            for (std::size_t f = oldFamilies; f < families_.size(); ++f)
+                cube.bounds.push_back(addPair(families_[f].kind));
+            for (int p = oldCount; p < count; ++p) {
+                if (!isBound(atoms_[p])) {
+                    cube.select.push_back(addPair(atoms_[p].kind));
+                    continue;
+                }
+                cube.select.push_back({solver_.newVariable(), solver_.newVariable()});
+                for (int polarity = 0; polarity < 2; ++polarity)
+                    solver_.add({-cube.select[p][polarity], cube.bounds[familyOf[p]][polarity]});
+            }
+            // Chain each new bound to its neighbours, old or new.
+            for (const auto& family : families_) {
+                for (std::size_t i = 1; i < family.atoms.size(); ++i) {
+                    const int low = family.atoms[i - 1], high = family.atoms[i];
+                    if (low < oldCount && high < oldCount) continue;
+                    solver_.add({-cube.select[low][1], cube.select[high][1]});
+                    solver_.add({-cube.select[high][0], cube.select[low][0]});
+                }
+            }
+            // One more than the cap shows, so that it can be forbidden.
+            const std::size_t cap = options_.literalsPerCube + 2;
+            cube.count = merge(cube.count, countTree(added, 0, added.size(), cap), cap);
+            if (cube.count.size() == cap) solver_.add({-cube.count.back()});
+            for (std::size_t slot = 0; slot < letters_.size(); ++slot)
+                explain(cube, slot, reasons[slot], {-cube.later[slot]});
+        }
+        costs_.clear();
+    }
+
+    // Finish the clause `why`, which gives the reasons a cube may have not to
+    // fire on a letter, with these literals.
+    void explain(CubeVariables& cube, std::size_t slot, const Literals& reasons, Clause why) {
+        for (const auto& [atom, polarity] : reasons) {
+            solver_.add({-cube.fires[slot], -cube.select[atom][polarity]});
+            why.push_back(cube.select[atom][polarity]);
+        }
+        cube.later[slot] = solver_.newVariable();
+        why.push_back(cube.later[slot]);
+        solver_.add(why);
+        solver_.add({-cube.later[slot], -complete_});
+    }
+
+    void addLetter(const SatAutomatonLearner& learner, int letter) {
+        const std::size_t slot = letters_.size();
+        slots_[letter] = static_cast<int>(slot);
+        letters_.push_back(letter);
+        const auto reasons = falseLiterals(learner, letter, 0);
+        for (auto& cube : cubes_) {
+            cube.fires.push_back(solver_.newVariable());
+            cube.later.push_back(0);
+            solver_.add({-cube.fires[slot], cube.enabled});
+            explain(cube, slot, reasons, {cube.fires[slot], -cube.enabled});
+        }
+        const int dead = states_;
+        for (int q = 0; q < states_; ++q) {
+            const auto next = oneOf(states_ + 1);
+            // reached by exactly the letters some cube of these guards fires on
+            const auto define = [&](std::vector<int> guards, int target, Clause unless) {
+                Clause some{-next[target]};
+                for (const int guard : guards) {
+                    for (const int c : cubesOf(guard)) {
+                        Clause clause = unless;
+                        clause.push_back(-cubes_[c].fires[slot]);
+                        clause.push_back(next[target]);
+                        solver_.add(clause);
+                        some.push_back(cubes_[c].fires[slot]);
+                    }
+                }
+                solver_.add(some);
+            };
+            define({0, violation(q)}, dead, {});
+            Clause earlier{next[dead]};
+            for (int r = 0; r < states_; ++r) {
+                if (r == q) continue;
+                define({edge(q, r)}, r, earlier);
+                earlier.push_back(next[r]);
+            }
+            next_.push_back(next);
+        }
+    }
+
+    void addNode(const SatAutomatonLearner& learner, int index) {
+        const Node node = learner.nodes_[index];
+        if (slots_[node.letter] < 0) addLetter(learner, node.letter);
+        const auto* next = &next_[slots_[node.letter] * states_];
+        if (node.parent < 0) {  // the first cycle, read in state 0
+            at_[index] = next[0];
+            return;
+        }
+        const auto before = at_[node.parent];
+        const auto after = oneOf(states_ + 1);
+        for (int q = 0; q < states_; ++q)
+            for (int r = 0; r <= states_; ++r) solver_.add({-before[q], -next[q][r], after[r]});
+        solver_.add({-before[states_], after[states_]});
+        at_[index] = after;
+    }
+
+    // Fresh variables of which exactly one holds.
+    std::vector<int> oneOf(int count) {
+        std::vector<int> variables(count);
+        for (auto& variable : variables) variable = solver_.newVariable();
+        solver_.add(variables);
+        for (int i = 0; i < count; ++i)
+            for (int j = i + 1; j < count; ++j) solver_.add({-variables[i], -variables[j]});
+        return variables;
+    }
+
+    // Totaliser: unary counts, forced upwards only, cut off at `cap` outputs.
+    std::vector<int> merge(const std::vector<int>& a, const std::vector<int>& b,
+                           std::size_t cap) {
+        if (a.empty()) return b;
+        if (b.empty()) return a;
+        std::vector<int> sum(std::min(cap, a.size() + b.size()));
+        for (auto& output : sum) output = solver_.newVariable();
+        for (std::size_t i = 0; i <= a.size(); ++i) {
+            for (std::size_t j = 0; j <= b.size(); ++j) {
+                if (i + j == 0) continue;
+                Clause clause{sum[std::min(i + j, sum.size()) - 1]};
+                if (i > 0) clause.push_back(-a[i - 1]);
+                if (j > 0) clause.push_back(-b[j - 1]);
+                solver_.add(clause);
+            }
+        }
+        return sum;
+    }
+    std::vector<int> countTree(const std::vector<int>& inputs, std::size_t begin,
+                               std::size_t end, std::size_t cap) {
+        if (end - begin <= 1) return {inputs.begin() + begin, inputs.begin() + end};
+        const auto middle = begin + (end - begin) / 2;
+        return merge(countTree(inputs, begin, middle, cap), countTree(inputs, middle, end, cap),
+                     cap);
+    }
+
+    // The assumption "all cubes and literals together number at most `cost`".
+    int atMost(int cost) {
+        const std::size_t need = cost + 1;
+        if (costs_.size() < need) {
+            costs_.clear();
+            for (const auto& cube : cubes_) costs_ = merge(costs_, cube.count, need);
+            // Fewer variables than that: nothing to rule out.
+            while (costs_.size() < need) costs_.push_back(solver_.newVariable());
+        }
+        return -costs_[cost];
+    }
+
+    // On a Yes, model_ holds the automaton.
+    Solver::Answer solve(std::vector<int> assumptions, Clock::time_point deadline,
+                         int conflicts = 0) {
+        assumptions.push_back(complete_);
+        assumptions.insert(assumptions.end(), demands_.begin(), demands_.end());
+        ++solverCalls_;
+        const auto answer = solver_.solve(assumptions, deadline, conflicts);
+        if (answer != Solver::Answer::Yes) return answer;
+        model_.assign(cubes_.size(), {});
+        for (std::size_t c = 0; c < cubes_.size(); ++c) {
+            model_[c].first = solver_.value(cubes_[c].enabled);
+            const auto selected = [&](int p, int polarity) {
+                return solver_.value(cubes_[c].select[p][polarity]);
+            };
+            auto& literals = model_[c].second;
+            for (int p = 0; p < static_cast<int>(atoms_.size()); ++p)
+                for (int polarity = 0; !isBound(atoms_[p]) && polarity < 2; ++polarity)
+                    if (selected(p, polarity)) literals.emplace_back(p, polarity == 1);
+            for (const auto& family : families_) {  // the tightest of each chain
+                const auto& members = family.atoms;
+                const auto high = std::find_if(members.begin(), members.end(),
+                                               [&](int p) { return selected(p, 1); });
+                if (high != members.end()) literals.emplace_back(*high, true);
+                const auto low = std::find_if(members.rbegin(), members.rend(),
+                                              [&](int p) { return selected(p, 0); });
+                if (low != members.rend()) literals.emplace_back(*low, false);
+            }
+        }
+        return answer;
+    }
+    int modelCost() const {
+        int cost = 0;
+        for (const auto& [enabled, literals] : model_)
+            cost += enabled + static_cast<int>(literals.size());
+        return cost;
+    }
+    bool usesKind(int kind) const {
+        for (const auto& cube : model_)
+            for (const auto& literal : cube.second)
+                if (static_cast<int>(atoms_[literal.first].kind) == kind) return true;
+        return false;
+    }
+
+    int states_;
+    LearnerOptions options_;
+    Solver solver_;
+    std::vector<Atom> atoms_;
+    std::vector<Family> families_;
+    std::vector<CubeVariables> cubes_;  // guards in order, cubesPerGuard each
+    std::array<int, kKinds> kindOff_{};
+    int complete_ = 0;
+    std::vector<int> slots_;              // per letter: its slot, or -1
+    std::vector<int> letters_;            // per slot: its letter
+    std::vector<std::vector<int>> next_;  // [slot * states + q]: a state or dead
+    std::vector<std::vector<int>> at_;    // per node: a state or dead, or empty
+    std::vector<int> demands_;
+    std::vector<int> costs_;
+
+    // Per cube: whether it is used, and its literals.
+    std::vector<std::pair<bool, std::vector<std::pair<int, bool>>>> model_;
+    int minCost_ = 0;
+    int solverCalls_ = 0;
+};
+
+SatAutomatonLearner::SatAutomatonLearner(std::vector<InterfaceSignal> signals,
+                                         LearnerOptions options)
+    : traces_(std::move(signals)), options_(options), predicates_(traces_, options.predicates) {
+    if (options.maxStates < 1 || options.cubesPerGuard < 1 || options.literalsPerCube < 1)
+        throw std::invalid_argument("the learner needs at least one state, cube and literal");
+}
+
+SatAutomatonLearner::~SatAutomatonLearner() = default;
+
+void SatAutomatonLearner::absorbTraces() {
+    if (absorbedSteps_ == traces_.stepCount()) return;
+    absorbedSteps_ = traces_.stepCount();
+    if (predicates_.refresh()) {  // smaller automata may exist after all
+        states_ = 1;
+        minCost_ = 0;
+        encoding_.reset();
+        last_.reset();
+    }
+
+    bool history = false;
+    for (int p = 0; p < predicates_.size(); ++p)
+        history = history || predicates_.atom(p).isHistory();
+    const auto valuation = [&](std::size_t step) {
+        std::vector<bool> bits(predicates_.size() + 1);
+        for (int p = 0; p < predicates_.size(); ++p) bits[p] = predicates_.value(p, step);
+        bits.back() = history && traces_.isFirst(step);
+        return bits;
+    };
+    std::map<std::vector<bool>, int> letterOf;
+    for (std::size_t i = 0; i < letters_.size(); ++i)
+        letterOf.emplace(valuation(letters_[i]), static_cast<int>(i));
+    std::map<std::pair<int, int>, int> nodeOf;
+    for (std::size_t i = 0; i < nodes_.size(); ++i)
+        nodeOf.emplace(std::make_pair(nodes_[i].parent, nodes_[i].letter), static_cast<int>(i));
+
+    ends_.clear();
+    for (const auto& trace : traces_.traces()) {
+        int node = -1;
+        for (std::size_t step = trace.begin; step < trace.end; ++step) {
+            const auto letter = letterOf.emplace(valuation(step), static_cast<int>(letters_.size()));
+            if (letter.second) letters_.push_back(step);
+            const Node child{node, letter.first->second};
+            const auto found = nodeOf.emplace(std::make_pair(child.parent, child.letter),
+                                              static_cast<int>(nodes_.size()));
+            if (found.second) nodes_.push_back(child);
+            node = found.first->second;
+        }
+        ends_.push_back(node);
+    }
+}
+
+LearnResult SatAutomatonLearner::learn() {
+    const auto deadline = options_.timeoutMs > 0
+                              ? Clock::now() + std::chrono::milliseconds(options_.timeoutMs)
+                              : Clock::time_point::max();
+    absorbTraces();
+
+    LearnResult result;
+    result.candidates = predicates_.candidates();
+    result.predicates = predicates_.size();
+    result.letters = static_cast<int>(letters_.size());
+    result.boundsDropped = predicates_.boundsDropped();
+
+    // The positive trace through each node, if any.
+    std::vector<int> positiveThrough(nodes_.size(), -1);
+    for (std::size_t t = 0; t < ends_.size(); ++t)
+        if (traces_.traces()[t].positive)
+            for (int n = ends_[t]; n >= 0 && positiveThrough[n] < 0; n = nodes_[n].parent)
+                positiveThrough[n] = static_cast<int>(t);
+    for (std::size_t t = 0; t < ends_.size(); ++t) {
+        if (traces_.traces()[t].positive || positiveThrough[ends_[t]] < 0) continue;
+        result.status = LearnStatus::Indistinguishable;
+        result.conflict = {static_cast<std::size_t>(positiveThrough[ends_[t]]), t};
+        return result;
+    }
+
+    // Replays every trace, on the traces' own values rather than on letters,
+    // and activates the shortest positive and negative one the automaton gets
+    // wrong. False if there is none.
+    const auto activateWrong = [&](const SafetyAutomaton& automaton) {
+        std::array<std::optional<std::size_t>, 2> wrong;
+        const auto length = [&](std::size_t t) {
+            return traces_.traces()[t].end - traces_.traces()[t].begin;
+        };
+        for (std::size_t t = 0; t < ends_.size(); ++t) {
+            const auto& trace = traces_.traces()[t];
+            auto& shortest = wrong[trace.positive];
+            if (shortest && length(*shortest) <= length(t)) continue;
+            if (automaton.firstViolation(traces_, traces_.steps(trace)).has_value() == trace.positive)
+                shortest = t;
+        }
+        for (const auto& t : wrong) {
+            if (!t) continue;
+            if (std::find(active_.begin(), active_.end(), *t) != active_.end())
+                throw std::logic_error("the learned automaton fails a trace it was learned from");
+            active_.push_back(*t);
+        }
+        return wrong[0] || wrong[1];
+    };
+
+    // Traces only ever raise the minimum, so a smallest automaton for some of
+    // them that agrees with all of them is a smallest one for all, and one
+    // from an earlier call that still agrees is still a smallest one.
+    const auto separated = [&](const SafetyAutomaton& automaton) {
+        result.status = LearnStatus::Separated;
+        result.automaton = automaton;
+        result.cost = minCost_;
+        result.activeTraces = active_.size();
+        return result;
+    };
+    if (last_ && !activateWrong(*last_)) return separated(*last_);
+    last_.reset();
+    while (states_ <= options_.maxStates) {
+        if (!encoding_) encoding_ = std::make_unique<Encoding>(states_, options_);
+        encoding_->extend(*this);
+        const int before = encoding_->solverCalls();
+        bool found = false;
+        try {
+            found = encoding_->minimise(minCost_, deadline);
+        } catch (const Timeout&) {
+            result.status = LearnStatus::TimedOut;
+        }
+        result.solverCalls += encoding_->solverCalls() - before;
+        if (result.status == LearnStatus::TimedOut) return result;
+        if (!found) {
+            ++states_;
+            minCost_ = 0;
+            encoding_.reset();
+            continue;
+        }
+        minCost_ = encoding_->minCost();
+        auto automaton = encoding_->automaton();
+        if (activateWrong(automaton)) continue;
+        last_ = std::make_unique<SafetyAutomaton>(std::move(automaton));
+        return separated(*last_);
+    }
+    result.status = LearnStatus::BoundExceeded;
+    return result;
+}
+
+}  // namespace automaton
+}  // namespace smart
