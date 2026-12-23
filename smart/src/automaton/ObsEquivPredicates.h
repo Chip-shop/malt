@@ -36,6 +36,8 @@ private:
 };
 
 struct PredicateOptions {
+    // Offer the kinds of predicate up to this one, in Atom::Kind's order.
+    Atom::Kind maxKind = Atom::Kind::SumAtMostConst;
     // Offer `x == previous x` for 1-bit signals too. Off by default: the
     // automaton's states can remember a bit, which reads better than stable
     // and not-stable literals. No finite state can remember a word, so wider
