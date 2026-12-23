@@ -26,6 +26,7 @@
 #include <sstream>
 #include <string>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -550,60 +551,97 @@ void testEdges() {
 }
 
 // The emitted SVA against the automaton: EBMC replays random traces, each from
-// a ROM in its own module, and must refute exactly those that are rejected.
+// a ROM in its own module. At every bound it must refute exactly those that are
+// rejected by then, so also the cycle of the first violation is compared, and
+// give one verdict for each property of each trace.
 void testSvaWithEbmc(const fs::path& scratch) {
     using smart::helper::ebmcExecutable;
-    constexpr int kLength = 9, kTraces = 24;
+    constexpr int kLength = 10, kTraces = 24;
+    // A signal is a wire of its name, or `declarations` say how it is made from
+    // the value the trace has for it, raw0, raw1, ...
     const auto run = [&](const std::string& name, const Signals& signals,
                          const SafetyAutomaton& automaton, const SvaOptions& options,
-                         const std::function<Step(Random&, const Trace&)>& draw) {
+                         const std::function<Step(Random&, const Trace&)>& draw,
+                         const std::string& declarations = "") {
         Random random(7);
+        const TraceSet layout(signals);
+        const auto sva = toSva(signals, automaton, options);
+        const auto inReset = [&](int t) { return !options.reset.empty() && (t < 2 || t == 6); };
         std::ostringstream design, top;
-        const auto items = toModuleItems(toSva(signals, automaton, options), options);
-        std::vector<bool> rejected;
+        std::vector<int> firstViolation;  // kLength if there is none
         for (int i = 0; i < kTraces; ++i) {
             Trace trace;
             for (int t = 0; t < kLength; ++t) trace.push_back(draw(random, trace));
-            // With a reset, the automaton sees the cycles after it.
-            const int resetCycles = options.reset.empty() ? 0 : 2;
-            rejected.push_back(rejects(signals, automaton, Trace(trace.begin() + resetCycles, trace.end())));
-            design << "module t" << i << "(input clk);\n  reg [3:0] t = 0;\n"
-                   << "  always @(posedge clk) t <= t + 1;\n  wire rst = t < " << resetCycles << ";\n";
-            for (std::size_t s = 0; s < signals.size(); ++s) {
-                design << "  wire [" << signals[s].width - 1 << ":0] " << signals[s].name << " = ";
-                for (int t = 0; t < kLength; ++t)
-                    design << "t == " << t << " ? " << signals[s].width << "'d" << trace[t][s] << " : ";
-                design << "0;\n";
+            // The automaton starts again after each reset.
+            int first = kLength;
+            for (int begin = 0, end; begin < kLength && first == kLength; begin = end + 1) {
+                for (end = begin; end < kLength && !inReset(end);) ++end;
+                const auto at = automaton.firstViolation(
+                    layout, Trace(trace.begin() + begin, trace.begin() + end));
+                if (at) first = begin + static_cast<int>(*at);
             }
-            design << items << "endmodule\n";
+            firstViolation.push_back(first);
+            design << "module t" << i << "(input clk);\n  reg [3:0] t = 0;\n"
+                   << "  always @(posedge clk) t <= t + 1;\n  wire rst = t < 2 || t == 6;\n";
+            for (std::size_t s = 0; s < signals.size(); ++s) {
+                const std::string wire = "  wire [" + std::to_string(signals[s].width - 1) + ":0] ";
+                design << wire << "raw" << s << " = " << std::hex;
+                for (int t = 0; t < kLength; ++t) {
+                    design << "t == " << t << " ? {";
+                    for (int limb = limbCount(signals[s].width) - 1; limb >= 0; --limb)
+                        design << "64'h" << trace[t][layout.limbOffset(static_cast<int>(s)) + limb]
+                               << (limb > 0 ? ", " : "} : ");
+                }
+                design << "0;\n" << std::dec;
+                if (declarations.empty()) design << wire << signals[s].name << " = raw" << s << ";\n";
+            }
+            design << declarations << toModuleItems(sva, options) << "endmodule\n";
             top << "  t" << i << " u" << i << "(clk);\n";
         }
         design << "module top(input clk);\n" << top.str() << "endmodule\n";
         const auto path = scratch / (name + ".sv");
         std::ofstream(path) << design.str();
-        const std::string command = "timeout 60 '" + ebmcExecutable() + "' --top top --bound " +
-                                    std::to_string(kLength - 1) + " '" + path.string() + "' 2>&1";
-        std::vector<bool> refuted(kTraces, false);
-        int verdicts = 0;
-        std::string line, unexpected;
-        FILE* pipe = popen(command.c_str(), "r");
-        for (int c; (c = std::fgetc(pipe)) != EOF;) {
-            if (c != '\n') { line += static_cast<char>(c); continue; }
-            const auto at = line.find(".u");
-            if (line.rfind("[top.u", 0) == 0 && at != std::string::npos) {
-                const auto verdict = line.substr(line.rfind(": ") + 2);
-                ++verdicts;
-                if (verdict == "REFUTED") refuted[std::stoi(line.substr(at + 2))] = true;
-                else if (verdict.rfind("PROVED", 0) != 0) unexpected = line;
+
+        std::vector<FILE*> pipes;  // one run for each bound, all at once
+        for (int bound = 0; bound < kLength; ++bound)
+            pipes.push_back(popen(("timeout 60 '" + ebmcExecutable() + "' --top top --bound " +
+                                   std::to_string(bound) + " '" + path.string() + "' 2>&1").c_str(), "r"));
+        std::string wrong;
+        for (int bound = 0; bound < kLength; ++bound) {
+            std::vector<bool> refuted(kTraces, false), expected;
+            for (const int first : firstViolation) expected.push_back(first <= bound);
+            std::set<std::pair<int, int>> verdicts;  // trace, property
+            const std::string proved = "PROVED up to bound " + std::to_string(bound);
+            std::string line;
+            FILE* pipe = pipes[bound];
+            for (int c; pipe != nullptr && (c = std::fgetc(pipe)) != EOF;) {
+                if (c != '\n') { line += static_cast<char>(c); continue; }
+                int trace = 0, property = 0;
+                if (std::sscanf(line.c_str(), "[top.u%d.assert.%d]", &trace, &property) == 2) {
+                    const auto verdict = line.substr(line.rfind(": ") + 2);
+                    if (trace < 0 || trace >= kTraces || !verdicts.emplace(trace, property).second ||
+                        (verdict != "REFUTED" && verdict != proved))
+                        wrong = "unexpected: " + line;
+                    else if (verdict == "REFUTED") refuted[trace] = true;
+                }
+                line.clear();
             }
-            line.clear();
+            const int status = pipe == nullptr ? -1 : pclose(pipe);
+            const bool any = std::count(expected.begin(), expected.end(), true) > 0;
+            if (!wrong.empty()) continue;
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != (any ? 10 : 0))
+                wrong = "wait status " + std::to_string(status);
+            else if (verdicts.size() != kTraces * sva.properties.size())
+                wrong = std::to_string(verdicts.size()) + " verdicts";
+            else if (refuted != expected)
+                wrong = "other traces refuted";
+            if (!wrong.empty()) wrong += " at bound " + std::to_string(bound);
         }
-        pclose(pipe);
-        const auto count = std::count(rejected.begin(), rejected.end(), true);
-        check(unexpected.empty() && verdicts > 0 && refuted == rejected && count > 0 && count < kTraces,
-              "EBMC agrees with the automaton on every trace: " + name + " (" +
-                  std::to_string(count) + " of " + std::to_string(kTraces) + " rejected)" +
-                  unexpected);
+        const auto accepted = std::count(firstViolation.begin(), firstViolation.end(), kLength);
+        check(wrong.empty() && !sva.properties.empty() && accepted > 0 && accepted < kTraces,
+              "EBMC agrees with the automaton on every trace and cycle: " + name + " (" +
+                  std::to_string(kTraces - accepted) + " of " + std::to_string(kTraces) +
+                  " rejected)" + (wrong.empty() ? "" : ": " + wrong));
     };
 
     SvaOptions temporal, plain;
@@ -656,6 +694,20 @@ void testSvaWithEbmc(const fs::path& scratch) {
     history.violations[0].clear();
     check(toSva(pair, history).monitor.empty(), "a history trigger needs no monitor");
     run("history_trigger", pair, history, temporal, numbers);
+
+    // 100-bit words that differ in their high limb only.
+    const Signals wide{{"hold"}, {"w", 100}};
+    SafetyAutomaton held;
+    held.states = 2;
+    held.violations = {{}, {{{{Kind::Stable, 1, -1, {}}, false}}}};
+    held.edges = {{{}, {{{{Kind::True, 0, -1, {}}, true}}}}, {{{{{Kind::True, 0, -1, {}}, false}}}, {}}};
+    held.always = {{{{Kind::EqualConst, 1, -1, {7, 3}}, true}}};
+    const auto words = [](Random& random, const Trace& before) {
+        const bool keep = !before.empty() && random.chance(80);
+        return Step{random.below(2), 7, keep ? before.back()[2] : random.below(8)};
+    };
+    run("wide", wide, held, temporal, words);
+    run("wide_plain_reset", wide, held, plainReset, words);
 }
 
 // --- benchmark --------------------------------------------------------------
