@@ -95,6 +95,9 @@ std::optional<ResetInfo> guessReset(const ModuleInfo& info,
                                     const std::optional<ResetInfo>& configured =
                                         std::nullopt);
 
+// "NAME" or "NAME:0" or "NAME:1", as --reset takes it; empty text gives none.
+std::optional<ResetInfo> parseReset(const std::string& text);
+
 // Serialize the full frontend view (module info + clock/reset guesses) as
 // canonical JSON for the parity harness / --dump-frontend.
 std::string dumpJson(const ModuleInfo& info);

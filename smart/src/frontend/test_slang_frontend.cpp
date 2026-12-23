@@ -495,6 +495,62 @@ endmodule
     }
 }
 
+void checkInstancePorts(const fs::path& scratch) {
+    const auto file = scratch / "ports_and_drivers.sv";
+    std::ofstream(file) << R"sv(
+typedef struct packed { logic last; logic [6:0] data; } beat_t;
+module src(input clk, output logic v, output logic [7:0] w);
+  assign v = clk; assign w = '0;
+endmodule
+module dst #(parameter type T = logic)(input clk, input logic v, input T [1:0] t,
+    input logic [0:1][3:0] a, input logic x, output logic r, output logic [1:0] two);
+  assign r = v ^ x; assign two = '0;
+endmodule
+module duo(input clk, input logic x, output logic r);
+  logic v0, v1, vv, sel, xx;
+  logic [7:0] w0, w1, kept;
+  src s0(clk, v0, w0);
+  if (1) begin : gen
+    src s1(clk, v1, w1);
+    always_comb if (sel) kept = w1; else kept = '0;
+  end
+  wire both = v0 && v1;
+  assign vv = both;
+  assign sel = v0;
+  assign xx = x;
+  dst #(.T(beat_t)) d(.clk, .v(vv), .t({kept, w1}), .a(w0), .x(xx), .r(r), .two());
+endmodule
+)sv";
+    FrontendOptions options;
+    options.autoDiscoverSiblings = false;
+    std::vector<ElaboratedInstance> instances;
+    (void)parseModuleFile(file.string(), "duo", options, &instances);
+    const auto* dst = findInstance(instances, "d");
+    check(dst != nullptr && dst->ports.size() == 7, "every port of an instance is listed");
+    if (dst == nullptr || dst->ports.size() != 7) return;
+    const auto slices = [&](int port) {
+        std::string text;
+        for (const auto& s : dst->ports[port].slices)
+            text += s.select + ":" + std::to_string(s.width) + "@" + std::to_string(s.lsb) + " ";
+        return text;
+    };
+    const auto drivers = [&](int port) {
+        std::string text;
+        for (const auto& driver : dst->ports[port].drivers) text += driver + " ";
+        return text;
+    };
+    check(slices(1) == ":1@0 ", "a scalar port is one slice");
+    check(slices(2) == "[0].data:7@0 [0].last:1@7 [1].data:7@8 [1].last:1@15 ",
+          "an array of structs is split into its fields: " + slices(2));
+    check(slices(3) == "[1]:4@0 [0]:4@4 ", "an ascending range counts from its low end: " + slices(3));
+    check(slices(6) == "[0]:1@0 [1]:1@1 ", "two bits are two flags: " + slices(6));
+    check(drivers(1) == "gen.s1 s0 " && drivers(2) == "gen.s1 s0 " && drivers(3) == "s0 ",
+          "drivers are found through assignments, initializers and conditions: " + drivers(1) + "/ " +
+              drivers(2) + "/ " + drivers(3));
+    check(drivers(4).empty() && !dst->ports[5].isInput && dst->ports[5].drivers.empty(),
+          "what the enclosing module's own input drives has no driver beside it");
+}
+
 void checkErrorHandling(const fs::path& scratch) {
     auto expectThrow = [](auto&& fn, const std::string& what) {
         try {
@@ -590,6 +646,7 @@ int main() {
     checkPortsParamsAssumes(scratch);
     checkAttributes(scratch);
     checkMultiFileAndPreprocessor(scratch);
+    checkInstancePorts(scratch);
     checkErrorHandling(scratch);
 
     std::error_code error;

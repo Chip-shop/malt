@@ -178,17 +178,6 @@ std::string versionToken(const std::string& banner) {
     return banner.substr(start, banner.find(' ', start) - start);
 }
 
-std::optional<frontend::ResetInfo> parseResetOption(const std::string& text) {
-    if (text.empty()) return std::nullopt;
-    frontend::ResetInfo reset;
-    const auto colon = text.find(':');
-    reset.signal = text.substr(0, colon);
-    reset.active = 1;
-    reset.cycles = 2;
-    if (colon != std::string::npos) reset.active = std::stoi(text.substr(colon + 1));
-    return reset;
-}
-
 }  // namespace
 
 Pipeline::Pipeline(Options options, std::string selfExecutable)
@@ -368,7 +357,7 @@ ExitCode Pipeline::run(RunSummary& summary) {
     harness.traces = static_cast<int>(options_.getInt("traces"));
     harness.seed = static_cast<unsigned>(options_.getInt("seed"));
     harness.clock = options_.getString("clock");
-    harness.reset = parseResetOption(options_.getString("reset"));
+    harness.reset = frontend::parseReset(options_.getString("reset"));
     harness.firstIndex = 1;  // sim1.vcd .. simN.vcd, as the legacy tree had
     harness.defines = defines;
     harness.includeDirs = includeDirs;

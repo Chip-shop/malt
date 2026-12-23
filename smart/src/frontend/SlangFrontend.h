@@ -30,6 +30,25 @@ struct FrontendOptions {
     std::string elaborationError;
 };
 
+// A part of a port with a type of its own: an element of a packed array or a
+// field of a packed struct, down to scalars and plain vectors. Of a vector of two
+// bits each is a part, as they are more often two flags than a number.
+struct PortSlice {
+    std::string select;  // "" for the whole port, "[1]", ".data", "[0].last"
+    int width;
+    int lsb;  // position in the port, from its low end
+};
+
+struct InstancePort {
+    std::string name;
+    bool isInput;
+    int width;                       // 0 if not of an integral type
+    std::vector<PortSlice> slices;   // low bits first; empty if width is 0
+    // Inputs only: the instances beside this one whose outputs reach the port
+    // through the enclosing module's assignments, by path.
+    std::vector<std::string> drivers;
+};
+
 struct ElaboratedInstance {
     std::string path;  // Dotted path below the top.
     // The same instance as an SV hierarchical reference below the top, each
@@ -40,6 +59,7 @@ struct ElaboratedInstance {
     std::string module;
     std::vector<FreeReg> freeRegs;
     std::vector<std::string> inputs;
+    std::vector<InstancePort> ports;  // inputs and outputs, in order
 };
 
 // Normalize a `-D` define for slang's PreprocessorOptions::predefines.
