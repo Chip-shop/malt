@@ -4,6 +4,8 @@
 // Candidates come from the signals' types and observed values only. Each one
 // is evaluated over every cycle into a packed bit vector, and candidates whose
 // vectors agree, or are complements, are one predicate: the simplest of them.
+// Neither literal of a history predicate holds in a first cycle, so one that
+// is the same in all other cycles still tells those from first ones.
 
 #ifndef SMART_AUTOMATON_OBSEQUIVPREDICATES_H
 #define SMART_AUTOMATON_OBSEQUIVPREDICATES_H
@@ -58,9 +60,11 @@ private:
 
     std::vector<Atom> enumerate();  // simplest kinds first
     Bits evaluate(const Atom& atom) const;
-    // The class key: polarity-normalised bits, then whether it is a history
-    // predicate, which first cycles treat differently.
-    static Bits key(const Atom& atom, Bits bits, std::size_t steps);
+    // The class key over the first `steps` cycles: where the atom's literals
+    // hold, up to swapping the two, then whether it is a history predicate.
+    // Empty if the atom is of no use: one literal always holds, or neither
+    // ever does.
+    Bits key(const Atom& atom, Bits bits, std::size_t steps) const;
 
     const TraceSet& traces_;
     PredicateOptions options_;

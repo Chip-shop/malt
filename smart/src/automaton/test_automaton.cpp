@@ -508,6 +508,24 @@ void testMinimalityByBruteForce() {
               " separable, " + std::to_string(twoStates) + " with two states)");
 }
 
+// Predicates that a shortcut in choosing them once lost.
+void testVocabulary() {
+    LearnerOptions one;
+    one.maxStates = 1;
+    // Constant on all cycles that have a previous one, but not in the first.
+    const Problem repeats{"x repeats", {{"x", 2}}, {{{0}}}, {{{0}, {0}}}};
+    const auto stable = learn(repeats, one);
+    check(stable.status == LearnStatus::Separated && stable.cost == 2,
+          repeats.name + ": " + joined(toSva(repeats.signals, stable.automaton).properties));
+    expect(repeats, 1, {"##1 (!$stable(x))"});
+    // Also when the first later cycle arrives after a refutation.
+    SatAutomatonLearner learner(repeats.signals, one);
+    learner.addPositiveTrace({{0}});
+    learner.learn();
+    learner.addNegativeTrace({{0}, {0}});
+    check(learner.learn().cost == 2, repeats.name + ": in a live solver too");
+}
+
 void testEdges() {
     const auto throws = [](const std::function<void()>& action) {
         try { action(); } catch (const std::invalid_argument&) { return true; }
@@ -927,6 +945,7 @@ int main(int argc, char** argv) {
         {"cegis", testCegis},
         {"cegis_new_values", testCegisWithNewValues},
         {"brute_force", testMinimalityByBruteForce},
+        {"vocabulary", testVocabulary},
         {"edges", testEdges},
         {"expression_signals", testExpressionSignals},
         {"ebmc", [&] { testSvaWithEbmc(scratch); }},

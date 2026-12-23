@@ -186,13 +186,20 @@ ObsEquivPredicates::Bits ObsEquivPredicates::evaluate(const Atom& atom) const {
 }
 
 ObsEquivPredicates::Bits ObsEquivPredicates::key(const Atom& atom, Bits bits,
-                                                 std::size_t steps) {
+                                                 std::size_t steps) const {
+    const bool history = atom.isHistory();
+    std::size_t lead = 0;  // the first cycle in which a literal can hold
+    while (history && lead < steps && traces_.isFirst(lead)) ++lead;
+    if (lead == steps) return {};
     bits.resize((steps + 63) / 64);
-    const bool flip = !bits.empty() && (bits.front() & 1);
-    if (flip)
+    if (bits[lead / 64] >> (lead % 64) & 1)
         for (auto& word : bits) word = ~word;
     if (steps % 64 != 0) bits.back() &= (std::uint64_t{1} << (steps % 64)) - 1;
-    bits.push_back(atom.isHistory());
+    for (std::size_t step = 0; history && step < steps; ++step)
+        if (traces_.isFirst(step)) bits[step / 64] &= ~(std::uint64_t{1} << (step % 64));
+    if (!history && std::all_of(bits.begin(), bits.end(), [](auto word) { return word == 0; }))
+        return {};
+    bits.push_back(history);
     return bits;
 }
 
@@ -207,21 +214,16 @@ bool ObsEquivPredicates::refresh() {
         classes_.emplace(key(atoms_[i], bits_[i], steps_), i);
     }
 
-    const auto isConstant = [](const Bits& key) {
-        return std::all_of(key.begin(), key.end() - 1, [](std::uint64_t word) { return word == 0; });
-    };
     bool refinesOld = false;
     const auto atoms = enumerate();
     candidates_ = atoms.size();
     for (const auto& atom : atoms) {
         auto bits = evaluate(atom);
         auto full = key(atom, bits, steps_);
-        if (isConstant(full) || !classes_.emplace(std::move(full), size()).second) continue;
+        if (full.empty() || !classes_.emplace(std::move(full), size()).second) continue;
         if (oldSteps != 0 && !refinesOld) {
-            // A history predicate that was constant still told first cycles
-            // from later ones.
             const auto before = key(atom, bits, oldSteps);
-            refinesOld = isConstant(before) ? atom.isHistory() : oldClasses.count(before) == 0;
+            refinesOld = !before.empty() && oldClasses.count(before) == 0;
         }
         atoms_.push_back(atom);
         bits_.push_back(std::move(bits));
