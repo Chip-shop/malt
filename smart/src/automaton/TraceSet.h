@@ -17,8 +17,11 @@ namespace smart {
 namespace automaton {
 
 struct InterfaceSignal {
-    std::string name;  // as an SVA expression spells it, e.g. "u0.valid"
-    int width = 1;     // bits, unsigned
+    std::string name;  // any SVA expression, e.g. "u0.valid" or "a && b"
+    int width = 1;     // the bits the expression has by itself
+    // Whether SystemVerilog takes the expression as signed. The values here
+    // never are; toSva then makes the comparison unsigned too.
+    bool isSigned = false;
 };
 
 // The values of one cycle: for each signal, in order, its 64-bit limbs, low

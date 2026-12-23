@@ -1,6 +1,7 @@
 #include "AutomatonToSva.h"
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <sstream>
 #include <tuple>
@@ -28,6 +29,19 @@ std::string number(int width, const std::vector<std::uint64_t>& limbs) {
     return os.str();
 }
 
+// Whether the text is one name, with selects at most, and so an operand as it is.
+bool isReference(const std::string& text) {
+    int depth = 0;
+    for (const char c : text) {
+        if (c == ']') --depth;
+        if (depth == 0 && !std::isalnum(static_cast<unsigned char>(c)) &&
+            std::string("_$.[]").find(c) == std::string::npos)
+            return false;
+        if (c == '[') ++depth;
+    }
+    return true;
+}
+
 bool isHistory(const Cube& cube) {
     return std::any_of(cube.begin(), cube.end(),
                        [](const Literal& literal) { return literal.atom.isHistory(); });
@@ -43,28 +57,27 @@ public:
         const Atom& atom = literal.atom;
         const bool plain = literal.positive != negate;
         const auto& a = signals_[atom.a];
-        const auto compare = [&](const std::string& left, const char* yes, const char* no,
-                                 const std::string& right) {
-            return left + (plain ? yes : no) + right;
-        };
+        const std::string left = operand(a);
+        const auto compare = [&](const std::string& x, const char* yes, const char* no,
+                                 const std::string& y) { return x + (plain ? yes : no) + y; };
         switch (atom.kind) {
-            case Kind::True: return (plain ? "" : "!") + a.name;
-            case Kind::Stable: return (plain ? "$stable(" : "!$stable(") + a.name + ")";
-            case Kind::Equal: return compare(a.name, " == ", " != ", signals_[atom.b].name);
-            case Kind::Less: return compare(a.name, " < ", " >= ", signals_[atom.b].name);
+            case Kind::True: return (plain ? "" : "!") + left;
+            case Kind::Stable: return (plain ? "$stable(" : "!$stable(") + left + ")";
+            case Kind::Equal: return compare(left, " == ", " != ", operand(signals_[atom.b]));
+            case Kind::Less: return compare(left, " < ", " >= ", operand(signals_[atom.b]));
             case Kind::EqualConst:
-                return compare(a.name, " == ", " != ", number(a.width, atom.constant));
+                return compare(left, " == ", " != ", number(a.width, atom.constant));
             case Kind::AtMostConst: {
                 const bool zero = std::all_of(atom.constant.begin(), atom.constant.end(),
                                               [](std::uint64_t limb) { return limb == 0; });
-                return compare(a.name, zero ? " == " : " <= ", zero ? " != " : " > ",
+                return compare(left, zero ? " == " : " <= ", zero ? " != " : " > ",
                                number(a.width, atom.constant));
             }
             case Kind::SumAtMostConst: {  // widened by a bit: the sum must not wrap
                 const auto& b = signals_[atom.b];
                 const int width = std::max(a.width, b.width) + 1;
                 const auto extend = [&](const InterfaceSignal& signal) {
-                    return "{" + std::to_string(width - signal.width) + "'d0, " + signal.name + "}";
+                    return "{" + std::to_string(width - signal.width) + "'d0, " + operand(signal) + "}";
                 };
                 return compare(extend(a) + " + " + extend(b), " <= ", " > ",
                                number(width, atom.constant));
@@ -111,6 +124,18 @@ public:
     }
 
 private:
+    // The signal's expression, safe next to any operator. Braces also keep a
+    // word's width, which `x + y` would take from the other side of a
+    // comparison, and make it unsigned.
+    static std::string operand(const InterfaceSignal& signal) {
+        const bool reference = isReference(signal.name);
+        if (reference && !signal.isSigned) return signal.name;
+        // An escaped identifier ends at white space only.
+        const std::string text =
+            signal.name + (signal.name.find('\\') == std::string::npos ? "" : " ");
+        return signal.width == 1 && !signal.isSigned ? "(" + text + ")" : "{" + text + "}";
+    }
+
     std::string join(const Cube& cube, const char* separator, bool negate) const {
         std::string text;
         for (const auto& part : cube) {
