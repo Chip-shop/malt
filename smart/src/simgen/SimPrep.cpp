@@ -95,6 +95,7 @@ bool isPureSystemFunction(std::string_view name) {
         "$countones",
         "$countbits",
         "$bits",
+        "$sformatf",
         "$signed",
         "$unsigned",
         "$clog2",
@@ -244,6 +245,25 @@ public:
 private:
     const SourceManager& sm_;
 };
+
+// Whether an action only prints a message, so that leaving it out changes no
+// value in the simulation. $fatal is not such a one: it ends the run.
+bool onlyReports(const SourceManager& sm, const SyntaxNode& stmt) {
+    if (stmt.kind == SyntaxKind::SequentialBlockStatement) {
+        const auto& items = stmt.as<BlockStatementSyntax>().items;
+        return std::all_of(items.begin(), items.end(),
+                           [&](const SyntaxNode* item) { return onlyReports(sm, *item); });
+    }
+    if (stmt.kind != SyntaxKind::ExpressionStatement) return false;
+    const auto& expr = *stmt.as<ExpressionStatementSyntax>().expr;
+    if (expr.kind != SyntaxKind::InvocationExpression) return false;
+    const auto& call = expr.as<InvocationExpressionSyntax>();
+    const auto name = call.left->getFirstToken().valueText();
+    if (name != "$error" && name != "$warning" && name != "$info" && name != "$display") return false;
+    SideEffectFinder finder(sm);
+    if (call.arguments != nullptr) call.arguments->visit(finder);
+    return finder.findings.empty();
+}
 
 // Detects any parse recovery (missing or skipped tokens) in addition to
 // reported error diagnostics.
@@ -752,7 +772,8 @@ private:
             recordSideEffect(formatLocation(sm_, action.statement->getFirstToken().location()) +
                              ": non-empty pass action block in assertion cannot be silently stripped");
         }
-        if (action.elseClause && !isEmptyActionStmt(action.elseClause->clause)) {
+        if (action.elseClause && !isEmptyActionStmt(action.elseClause->clause) &&
+            !onlyReports(sm_, *action.elseClause->clause)) {
             recordSideEffect(
                 formatLocation(sm_, action.elseClause->clause->getFirstToken().location()) +
                 ": non-empty else action block in assertion cannot be silently stripped");

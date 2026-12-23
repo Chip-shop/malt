@@ -183,6 +183,26 @@ endmodule
               "records file:line warning and strips under WarnAndStrip policy");
     }
 
+    // An else action that only prints a message can go; one that also counts cannot.
+    {
+        const auto module = [](const std::string& action) {
+            return "module m(input logic a);\n  int n = 0;\n  always @(*) assert(a) else " + action +
+                   "\nendmodule\n";
+        };
+        const auto prepared = smart::simgen::stripAssertionsCST(
+            module("begin $error(\"[%m] %s\", $sformatf(\"%0d\", a)); end"), "msg.sv", SideEffectPolicy::Error);
+        check(prepared.strippedImmediate == 1 && prepared.warnings.empty(),
+              "strips an assertion whose else action only reports");
+        bool threw = false;
+        try {
+            (void)smart::simgen::stripAssertionsCST(module("begin $error(\"x\"); n++; end"),
+                                                    "msg.sv", SideEffectPolicy::Error);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "rejects an else action that reports and changes state");
+    }
+
     // 2. Non-empty pass action block
     {
         const std::string src = R"sv(`line 20 "pass_act.sv" 0
