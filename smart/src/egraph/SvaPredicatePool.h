@@ -35,10 +35,10 @@ struct PoolOptions {
     // Sizes count signals, constants and operators; a signal has depth 0. Four
     // signals added up have size 7 and depth 2, or 3 one after the other.
     int wordSize = 7, wordDepth = 3;
-    // Two words compared, the second one also as $past of it.
+    // Two words compared.
     int relationSize = 6;
-    bool previous = true;
     int junctionSize = 4;  // of !, &&, || and != over 1-bit signals
+    bool previous = true;  // the second word also as $past of it, and $past of junctions
     SaturationLimits limits;  // for each step of the growth
 };
 
@@ -65,8 +65,10 @@ public:
     // if a negative cycle goes beyond.
     void refresh(const automaton::TraceSet& traces);
 
-    // Predicates p, for some 1-bit literal g, or none, such that g |-> p or
-    // g |-> !p holds in every positive cycle and fails in some negative trace.
+    // Predicates p, for some guard g, or none, such that g |-> p or g |-> !p
+    // holds in every positive cycle and fails in some negative trace. A guard is
+    // a 1-bit signal or a predicate `$past(...)`, or its negation; it is chosen
+    // along with p.
     // Left out are those for which another one is as cheap and fails in the same
     // negative traces and more. If they are more than `most`, those that fail in
     // the most traces.
@@ -101,7 +103,7 @@ private:
     };
     void growWords();
     void growRelations();
-    void growJunctions();
+    void growJunctions();  // and $past of them
     ClassId add(int op, Data data, std::vector<ClassId> children);
     bool saturate();  // false if a limit was reached
     std::size_t distinct(std::vector<ClassId> ids) const;

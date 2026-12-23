@@ -42,6 +42,8 @@ Natural extreme(const Planes& value, Plane cycles, bool greatest) {
 
 bool less(const Natural& a, const Natural& b) { return !fold(Less, {}, a, b).empty(); }
 
+// The cycles in which each guard holds: none at all, then the 1-bit signals and
+// their negations.
 std::vector<Plane> guards(Evaluator& evaluate, const TraceSet& traces, std::size_t words) {
     std::vector<Plane> result{Plane(words, ~std::uint64_t{0})};
     for (std::size_t s = 0; s < traces.signals().size(); ++s) {
@@ -238,7 +240,11 @@ void SvaPredicatePool::growJunctions() {
         all.insert(all.end(), fresh.begin(), fresh.end());
         if (!done) break;
     }
-    for (const auto count : written) census_.junctions += count;
+    for (const auto count : written) census_.junctions += (options_.previous ? 2 : 1) * count;
+    if (options_.previous) {
+        for (std::size_t i = 0, count = all.size(); i < count; ++i) all.push_back(add(Prev, {}, {all[i]}));
+        saturate();
+    }
     census_.junctionClasses = distinct(all);
     offer(all);
 }
@@ -301,13 +307,25 @@ std::vector<int> SvaPredicatePool::select(const TraceSet& traces, std::size_t mo
     Evaluator evaluate(traces);
     const auto positive = cyclesWhere(traces, [](const TraceSet& t, std::size_t s) { return t.isPositive(s); });
     const auto later = cyclesWhere(traces, [](const TraceSet& t, std::size_t s) { return !t.isFirst(s); });
-    const auto when = guards(evaluate, traces, words);
+    struct When {
+        Plane cycles;
+        int predicate;  // the one that says so, or -1
+        std::uint64_t cost;
+    };
+    std::vector<When> when;
+    for (auto& cycles : guards(evaluate, traces, words)) when.push_back({std::move(cycles), -1, when.empty() ? 0u : 2u});
+    const auto isPast = [&](std::size_t p) { return predicates_[p].term->op == Prev; };
+    for (std::size_t p = 0; p < predicates_.size(); ++p)
+        if (isPast(p))
+            for (const bool complement : {false, true})
+                when.push_back({both(evaluate.truth(predicates_[p].term), later, complement),
+                                static_cast<int>(p), predicates_[p].cost});
     std::vector<std::size_t> traceOf;
     for (std::size_t t = 0; t < traces.traces().size(); ++t)
         traceOf.resize(traces.traces()[t].end, t);
 
     struct Candidate {
-        int predicate;
+        int predicate, guard;
         std::uint64_t cost;
         std::vector<bool> fails;  // per trace
         std::size_t count;
@@ -315,14 +333,15 @@ std::vector<int> SvaPredicatePool::select(const TraceSet& traces, std::size_t mo
     std::vector<Candidate> candidates;
     for (std::size_t p = 0; p < predicates_.size(); ++p) {
         const auto holds = evaluate.truth(predicates_[p].term);
-        for (std::size_t g = 0; g < when.size(); ++g) {
-            const auto guard = predicates_[p].isHistory ? both(when[g], later) : when[g];
+        for (const auto& [cycles, reason, price] : when) {
+            if (isPast(p) && reason >= 0) continue;  // the same without $past says more
+            const auto guard = predicates_[p].isHistory ? both(cycles, later) : cycles;
             for (const bool complement : {true, false}) {
                 auto broken = both(holds, guard, complement);
                 if (words > 0 && traces.stepCount() % 64 != 0)
                     broken.back() &= (std::uint64_t{1} << (traces.stepCount() % 64)) - 1;
                 if (!any(broken) || any(both(broken, positive))) continue;
-                Candidate candidate{static_cast<int>(p), predicates_[p].cost + (g == 0 ? 0 : 2),
+                Candidate candidate{static_cast<int>(p), reason, predicates_[p].cost + price,
                                     std::vector<bool>(traces.traces().size()), 0};
                 for (std::size_t step = 0; step < traceOf.size(); ++step)
                     if (broken[step / 64] >> (step % 64) & 1) candidate.fails[traceOf[step]] = true;
@@ -348,11 +367,13 @@ std::vector<int> SvaPredicatePool::select(const TraceSet& traces, std::size_t mo
                      [](const Candidate& x, const Candidate& y) { return x.count > y.count; });
     std::vector<int> chosen;
     for (const auto& candidate : kept) {
-        if (chosen.size() == most) break;
-        // The learner has the signals themselves already.
-        if (predicates_[candidate.predicate].term->op != Var &&
-            std::find(chosen.begin(), chosen.end(), candidate.predicate) == chosen.end())
-            chosen.push_back(candidate.predicate);
+        std::vector<int> fresh;
+        for (const int p : {candidate.guard, candidate.predicate})
+            // The learner has the signals themselves already.
+            if (p >= 0 && predicates_[p].term->op != Var && std::find(chosen.begin(), chosen.end(), p) == chosen.end())
+                fresh.push_back(p);
+        if (chosen.size() + fresh.size() > most) break;
+        chosen.insert(chosen.end(), fresh.begin(), fresh.end());
     }
     return chosen;
 }
