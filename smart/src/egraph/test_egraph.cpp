@@ -1,12 +1,13 @@
-// Tests for the e-graph and its SystemVerilog rules.
+// Tests for the e-graph, its SystemVerilog rules and the predicate pool.
 //
 // The rules are checked against the meaning of the operators: after a rule has
 // run, every node of the e-graph must have the value of its class, in all
 // cycles tried. That meaning is itself checked, against plain arithmetic here
 // and against EBMC reading the printed text.
 
-#include "SvaRules.h"
+#include "SvaPredicatePool.h"
 
+#include "AutomatonToSva.h"
 #include "Ebmc.h"
 
 #include <algorithm>
@@ -30,6 +31,8 @@ namespace {
 namespace fs = std::filesystem;
 using namespace smart::egraph;
 using smart::automaton::InterfaceSignal;
+using smart::automaton::LearnerOptions;
+using smart::automaton::LearnStatus;
 using smart::automaton::Step;
 using smart::automaton::TraceSet;
 using Signals = std::vector<InterfaceSignal>;
@@ -545,6 +548,229 @@ void testCanonicalForms() {
             binary(Less, a, b), binary(Less, b, a), wide(a, a), a}, "6: len0 + len1 <= 9'd192");
 }
 
+// --- how much the grammar shrinks ------------------------------------------------------
+
+// Every expression of the pool's default grammar, written out: a word operator
+// on two words, or on a word and a constant on either side.
+struct Written {
+    TermPtr term;
+    bool sum;
+};
+std::vector<Written> writeOut(int signals, int size, int depth) {
+    std::vector<Written> result;
+    if (size == 1)
+        for (int s = 0; s < signals; ++s) result.push_back({var(s, 8), false});
+    if (depth == 0) return result;
+    for (const auto& production : PoolOptions{}.words) {
+        const bool sum = production.op == AddWide;
+        for (int left = 1; left + 1 < size; ++left) {
+            const auto ys = writeOut(signals, size - 1 - left, depth - 1);
+            for (const auto& x : writeOut(signals, left, depth - 1))
+                for (const auto& y : ys)
+                    if (sum || (!x.sum && !y.sum)) result.push_back({binary(production.op, x.term, y.term), sum});
+        }
+        for (const auto& x : size < 3 ? std::vector<Written>{} : writeOut(signals, size - 2, depth - 1)) {
+            for (const auto k : production.constants) {
+                if (!sum && x.sum) continue;
+                result.push_back({binary(production.op, x.term, constant(k)), sum});
+                result.push_back({binary(production.op, constant(k), x.term), sum});
+            }
+        }
+    }
+    return result;
+}
+
+void testCompression() {
+    Random random(3);
+    for (const auto& [count, size] : std::vector<std::pair<int, int>>{{2, 5}, {2, 7}, {3, 7}, {4, 5}, {4, 7}}) {
+        Signals signals;
+        for (int s = 0; s < count; ++s) signals.push_back({"x" + std::to_string(s), 8});
+        PoolOptions options;
+        options.wordSize = size;
+        const SvaPredicatePool pool(signals, options);
+        const auto& census = pool.census();
+
+        // The same by brute force: all of it in one e-graph.
+        EGraph graph = svaEGraph();
+        std::vector<ClassId> ids;
+        for (int s = 1; s <= size; ++s)
+            for (const auto& written : writeOut(count, s, options.wordDepth)) ids.push_back(graph.add(*written.term));
+        const bool done = graph.saturate(svaRules());
+        std::set<ClassId> classes;
+        for (const auto id : ids) classes.insert(graph.find(id));
+
+        // And by value: classes that agree in 4096 cycles are taken for equal.
+        const auto values = valuesOf(signals, randomTrace(signals, 4096, random));
+        const auto best = graph.extractAll(svaCost);
+        std::set<Planes> meanings;
+        for (const auto id : classes) {
+            auto planes = valueOf(*best[id].term, values, 64);
+            while (!planes.empty() && planes.back() == Plane(64)) planes.pop_back();
+            meanings.insert(std::move(planes));
+        }
+        const auto ratio = std::to_string(static_cast<double>(census.words) / static_cast<double>(census.wordClasses));
+        check(done && census.complete && ids.size() == census.words && classes.size() == census.wordClasses,
+              std::to_string(count) + " signals, words up to size " + std::to_string(size) + ": " +
+                  std::to_string(census.words) + " expressions, " + std::to_string(census.wordClasses) +
+                  " classes, " + ratio.substr(0, ratio.find('.') + 2) + " to 1; the pool and brute force agree");
+        check(meanings.size() == classes.size(), "  no two of the classes have the same values");
+    }
+}
+
+// --- the pool ----------------------------------------------------------------------------
+
+Trace withStep(Trace trace, Step last) {
+    trace.push_back(std::move(last));
+    return trace;
+}
+
+struct Problem {
+    std::string name;
+    Signals signals;
+    // A cycle that keeps the rule, or one that breaks it, after `before`.
+    std::function<Step(Random&, const Trace& before, bool keep)> draw;
+
+    TraceSet traces(std::uint64_t seed, int count = 60) const {
+        Random random(seed);
+        TraceSet result(signals);
+        for (int i = 0; i < count; ++i) {
+            Trace trace;
+            const auto length = 2 + random.below(10);
+            while (trace.size() < length) trace.push_back(draw(random, trace, true));
+            const bool positive = i % 2 == 0;
+            result.add(positive, withStep(trace, draw(random, trace, positive)));
+        }
+        return result;
+    }
+};
+
+Problem sumOfFour() {
+    return {"sum of four", {{"len0", 8}, {"len1", 8}, {"len2", 8}, {"len3", 8}},
+            [](Random& random, const Trace&, bool keep) {
+                for (;;) {
+                    Step step;
+                    for (int i = 0; i < 4; ++i) step.push_back(random.below(random.below(2) != 0 ? 193 : 65));
+                    const auto rest = step[0] + step[1] + step[2];
+                    if (rest <= 192 && random.below(3) == 0) step[3] = keep ? 192 - rest : 193 - rest;
+                    if ((rest + step[3] <= 192) == keep) return step;
+                }
+            }};
+}
+
+Problem aligned() {
+    return {"aligned address", {{"valid"}, {"addr", 32}}, [](Random& random, const Trace&, bool keep) {
+                const auto addr = random.engine() >> 32;
+                if (keep) return random.below(2) != 0 ? Step{1, addr & ~std::uint64_t{3}} : Step{0, addr};
+                return Step{1, (addr & ~std::uint64_t{3}) + 1 + random.below(3)};
+            }};
+}
+
+Problem credits() {  // what is out and what is left make 16
+    return {"credits", {{"used", 5}, {"free", 5}}, [](Random& random, const Trace&, bool keep) {
+                const auto used = random.below(17);
+                const auto off = random.below(16 - used + 1);
+                return Step{used, keep ? 16 - used : off + (off == 16 - used ? 1 : 0)};
+            }};
+}
+
+Problem counter() {
+    return {"counter", {{"count", 6}, {"mark", 6}}, [](Random& random, const Trace& before, bool keep) {
+                const auto next = before.empty() ? random.below(20) : before.back()[0] + 1;
+                return Step{keep ? next : next + 1 + random.below(5), random.below(64)};
+            }};
+}
+
+void testSynthesis() {
+    const std::vector<std::pair<Problem, std::string>> problems = {
+        {sumOfFour(), "(len0 + len1 + len2 + len3 <= 10'd192)"},
+        {aligned(), "(valid) |-> (((addr & 32'd3) == 32'd0))"},
+        {credits(), "(used + free == 6'd16)"},
+        {counter(), "##1 ((count == $past(count + 7'd1)))"}};
+    for (const auto& [problem, wanted] : problems) {
+        SvaPredicatePool pool(problem.signals);
+        LearnerOptions options;
+        options.maxStates = 1;
+        const auto learned = learn(pool, problem.traces(5), options);
+        std::string text = "nothing";
+        if (learned.result.status == LearnStatus::Separated) {
+            text.clear();
+            for (const auto& property : smart::automaton::toSva(learned.signals, learned.result.automaton).properties)
+                text += (text.empty() ? "" : "; ") + property;
+        }
+        check(text == wanted, problem.name + ": " + text + (text == wanted ? "" : ", not " + wanted));
+    }
+}
+
+// New traces add predicates and split none.
+void testPermanence() {
+    const auto problem = sumOfFour();
+    SvaPredicatePool pool(problem.signals);
+    const auto before = pool.predicates().size();
+    TraceSet traces(problem.signals);
+    smart::automaton::ObsEquivPredicates observed(traces, {});
+    bool same = true, apart = true;
+    std::vector<std::string> texts;
+    std::string sizes, split;
+    Random random(9);
+    for (int round = 0; round < 6; ++round) {
+        const auto more = problem.traces(static_cast<std::uint64_t>(round) + 20, 4);
+        for (const auto& trace : more.traces()) traces.add(trace.positive, more.steps(trace));
+        pool.refresh(traces);
+        observed.refresh();
+        for (std::size_t p = 0; p < texts.size(); ++p) same = same && pool.predicates()[p].text == texts[p];
+        texts.clear();
+        std::set<ClassId> classes;
+        for (const auto& predicate : pool.predicates()) {
+            texts.push_back(predicate.text);
+            apart = apart && classes.insert(pool.graph().find(predicate.id)).second;
+        }
+        sizes += " " + std::to_string(texts.size() - before);
+        split += " " + std::to_string(observed.size());
+    }
+    check(same && apart, "6 rounds of traces: " + std::to_string(before) +
+                             " predicates stay as they are, bounds added:" + sizes +
+                             " (by observation alone, all of them:" + split + ")");
+
+    // By value too: no two are equal, or each other's complement.
+    const auto trace = randomTrace(problem.signals, 16384, random);
+    TraceSet all(problem.signals);
+    all.add(true, trace);
+    const SvaPredicatePool fresh(problem.signals);
+    std::set<Plane> meanings;
+    for (std::size_t p = 0; p < fresh.predicates().size(); ++p) {
+        auto holds = fresh.values(all, static_cast<int>(p));
+        if (holds[0] >> 1 & 1)
+            for (auto& word : holds) word = ~word;
+        holds[0] &= ~std::uint64_t{1};  // the first cycle
+        meanings.insert(holds);
+    }
+    check(meanings.size() == fresh.predicates().size() && fresh.census().complete,
+          std::to_string(fresh.census().relations) + " comparisons of words, " +
+              std::to_string(fresh.predicates().size()) + " predicates, no two of the same value");
+}
+
+// Every operator in the grammar, and a limit that stops it.
+void testGrammar() {
+    PoolOptions options;
+    options.words = {{AddWide, {1}}, {BitAnd, {3}}, {BitOr, {}}, {BitXor, {}}, {Add, {1}}, {BitNot, {}}, {Slice, {}}};
+    options.wordSize = 3;
+    options.relationSize = 5;
+    options.bitsInWords = true;
+    const Signals signals{{"a", 4}, {"b", 4}, {"p"}, {"q"}};
+    const SvaPredicatePool pool(signals, options);
+    Random random(6);
+    const auto wrong = disagreements(pool.graph(), valuesOf(signals, randomTrace(signals, 2048, random)), 32);
+    std::set<int> ops;
+    pool.graph().forEachNode([&](const Node& node, ClassId) { ops.insert(node.op); });
+    check(wrong.empty() && ops.size() == kOpCount,
+          "a grammar of all operators, " + std::to_string(pool.graph().nodeCount()) + " nodes");
+    options.limits.nodes = 500;
+    const SvaPredicatePool stopped(signals, options);
+    check(!stopped.census().complete && !stopped.predicates().empty() &&
+              disagreements(stopped.graph(), valuesOf(signals, randomTrace(signals, 2048, random)), 32).empty(),
+          "a pool that was stopped says so");
+}
+
 // --- the printed text ----------------------------------------------------------------------
 
 // EBMC computes each expression on a fixed trace; the values must be ours.
@@ -641,6 +867,10 @@ int main(int argc, char** argv) {
         {"rules", testRules},
         {"random_terms", testRandomTerms},
         {"canonical_forms", testCanonicalForms},
+        {"compression", testCompression},
+        {"grammar", testGrammar},
+        {"permanence", testPermanence},
+        {"synthesis", testSynthesis},
         {"ebmc", testPrintingWithEbmc},
     };
     std::size_t ran = 0;

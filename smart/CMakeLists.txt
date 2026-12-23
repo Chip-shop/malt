@@ -242,10 +242,11 @@ target_link_libraries(smart_automaton PRIVATE cvc5_api)
 add_executable(test_automaton ${SMART_SRC}/automaton/test_automaton.cpp)
 target_link_libraries(test_automaton PRIVATE smart_automaton smart_core)
 
-# --- egraph: word-level SVA expressions up to proved equality ----------------
+# --- egraph: word-level SVA predicates up to proved equality -----------------
 add_library(smart_egraph STATIC
     ${SMART_SRC}/egraph/EGraph.cpp
     ${SMART_SRC}/egraph/SvaExpr.cpp
+    ${SMART_SRC}/egraph/SvaPredicatePool.cpp
     ${SMART_SRC}/egraph/SvaRules.cpp)
 target_include_directories(smart_egraph PUBLIC ${SMART_SRC}/egraph)
 target_link_libraries(smart_egraph PUBLIC smart_automaton)
