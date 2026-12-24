@@ -257,7 +257,7 @@ target_include_directories(test_egraph PRIVATE ${SMART_SRC}/helper)
 target_link_libraries(test_egraph PRIVATE smart_egraph smart_ebmc)
 
 # --- counter: what is conserved at an interface, from traces -----------------
-add_library(smart_counter STATIC ${SMART_SRC}/counter/BoundedCounterDiscovery.cpp)
+add_library(smart_counter STATIC ${SMART_SRC}/counter/BoundedCounterDiscovery.cpp ${SMART_SRC}/counter/LinearLaws.cpp)
 target_include_directories(smart_counter PUBLIC ${SMART_SRC}/counter)
 target_link_libraries(smart_counter PUBLIC smart_egraph)
 
