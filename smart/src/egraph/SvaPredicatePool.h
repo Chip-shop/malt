@@ -32,6 +32,9 @@ struct PoolOptions {
     };
     std::vector<Production> words = {{AddWide, {1}}, {BitAnd, {1, 3, 7}}};
     bool bitsInWords = false;  // words start from 1-bit signals too
+    // Words start from this many signals only, the first ones. The others can
+    // still be guards.
+    std::size_t wordSignals = static_cast<std::size_t>(-1);
     // Sizes count signals, constants and operators; a signal has depth 0. Four
     // signals added up have size 7 and depth 2, or 3 one after the other.
     int wordSize = 7, wordDepth = 3;

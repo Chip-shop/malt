@@ -54,6 +54,38 @@ void parallel(int threads, std::size_t count, const std::function<void(std::size
     for (auto& worker : workers) worker.get();
 }
 
+// The size of an expression, in the units of Engine::size: operators, constants by
+// their bits, and values of the previous cycle. The signals count elsewhere.
+int sizeOf(const egraph::Term& term, int signals) {
+    if (term.op == egraph::Var) return static_cast<int>(term.data[0]) >= signals;
+    if (term.op == egraph::Const) {
+        const int bits = egraph::bitLength(term.data);
+        return 1 + bits * bits / 64;
+    }
+    int size = 1;
+    for (const auto& child : term.children) size += sizeOf(*child, signals);
+    return size;
+}
+void collectVariables(const egraph::Term& term, std::set<int>& variables) {
+    if (term.op == egraph::Var) variables.insert(static_cast<int>(term.data[0]));
+    for (const auto& child : term.children) collectVariables(*child, variables);
+}
+// Whether the learner has this predicate itself: a comparison of signals, or of
+// one or the sum of two with a constant.
+bool isOrdinary(const egraph::Term& term) {
+    const auto isLeaf = [](const egraph::Term& t) { return t.op == egraph::Var || t.op == egraph::Const; };
+    const auto isSum = [&](const egraph::Term& t) {
+        return t.op == egraph::AddWide && isLeaf(*t.children[0]) && isLeaf(*t.children[1]);
+    };
+    if (term.op == egraph::Not) return isOrdinary(*term.children[0]);
+    if (term.op != egraph::Equal && term.op != egraph::Differ && term.op != egraph::AtMost && term.op != egraph::Less)
+        return isLeaf(term);
+    const auto &a = *term.children[0], &b = *term.children[1];
+    return (isLeaf(a) && isLeaf(b)) || (isSum(a) && b.op == egraph::Const) || (isSum(b) && a.op == egraph::Const);
+}
+// An operator, a comparison, and a constant. Smaller ones are tried later.
+constexpr int kSmallestGrown = 4;
+
 constexpr int kLemmaHop = 1000;  // each lemma one less, as it may use the earlier ones
 
 // One line for the log: the properties, or the moves of the state register.
@@ -127,8 +159,8 @@ Trace Engine::read(const std::string& waveform) const {
 
 bool Engine::accepts(const Fact& fact, const Trace& trace) const {
     return !fact.automaton.firstViolation(
-        automaton::TraceSet(automatonSignals(interface_, fact.alphabet)),
-        project(interface_, trace, fact.alphabet));
+        automaton::TraceSet(automatonSignals(interface_, fact.alphabet, fact.predicates)),
+        project(interface_, trace, fact.alphabet, fact.predicates));
 }
 
 int Engine::size(const Fact& fact) const {
@@ -138,6 +170,10 @@ int Engine::size(const Fact& fact) const {
     for (const auto* cube : cubesOf(fact.automaton)) {
         ++size;
         for (const auto& [atom, positive] : *cube) {
+            if (atom.a >= 2 * signals) {
+                size += 1 + sizeOf(*fact.predicates[atom.a - 2 * signals], signals);
+                continue;
+            }
             // A previous value counts one more, unless compared with the signal's present one.
             size += atom.b < 0 ? 1 + (atom.a >= signals)
                                : 2 + (atom.a % signals != atom.b % signals && atom.b >= signals);
@@ -172,6 +208,97 @@ std::optional<std::pair<int, automaton::SafetyAutomaton>> Engine::learn(
     return best;
 }
 
+std::vector<int> Engine::widthsOf(const std::vector<int>& alphabet) const {
+    std::vector<int> widths;
+    for (const int i : alphabet) widths.push_back(interface_.signals[i].width);
+    return widths;
+}
+
+void Engine::preparePools(const std::vector<Learner*>& learners) {
+    using Entry = std::pair<const std::vector<int>, std::unique_ptr<const egraph::SvaPredicatePool>>;
+    std::vector<Entry*> missing;
+    for (const auto* learner : learners) {
+        const auto entry = pools_.emplace(widthsOf(learner->alphabet), nullptr);
+        if (entry.second) missing.push_back(&*entry.first);
+    }
+    parallel(options_.jobs, missing.size(), [&](std::size_t n) {
+        const auto& widths = missing[n]->first;
+        std::vector<automaton::InterfaceSignal> signals;
+        for (const char* const suffix : {"", "_past"})
+            for (std::size_t i = 0; i < widths.size(); ++i)
+                signals.push_back({"x" + std::to_string(i) + suffix, widths[i]});
+        // The more words, the fewer kinds of expression over them. Conjunctions
+        // and the past are the automaton's business.
+        const auto words = std::count_if(widths.begin(), widths.end(), [](int w) { return w > 1; });
+        egraph::PoolOptions options;
+        options.previous = false;
+        options.junctionSize = 1;
+        options.wordSignals = words == 1 ? signals.size() : widths.size();
+        options.wordSize = words == 4 ? 7 : 5;
+        options.relationSize = words == 4 ? 0 : 5;
+        if (words > 2) options.words = {{egraph::AddWide, {}}};
+        missing[n]->second = std::make_unique<const egraph::SvaPredicatePool>(std::move(signals), options);
+    });
+}
+
+std::optional<std::pair<int, Fact>> Engine::learnGrown(Fact fact, const Learner& own) const {
+    auto pool = *pools_.at(widthsOf(own.alphabet));
+    constexpr std::size_t kPredicates = 16;
+    const auto& traces = own.learner->traces();
+    const int signals = static_cast<int>(own.alphabet.size());
+    pool.refresh(traces);
+    const auto chosen = pool.select(traces, kPredicates);
+    if (chosen.empty()) return std::nullopt;
+
+    auto options = options_.learner;
+    options.maxStates = 2;
+    options.predicates.maxKind = automaton::Atom::Kind::Less;
+    const auto isBlamed = [&](int variable) {
+        return variable < signals && interface_.signals[own.alphabet[variable]].output == fact.output;
+    };
+    for (int i = 0; i < signals; ++i)
+        if (isBlamed(i)) options.blamed.push_back(i);
+    std::vector<egraph::TermPtr> terms;
+    for (const int p : chosen) {
+        std::set<int> variables;
+        terms.push_back(pool.predicates()[p].term);
+        collectVariables(*terms.back(), variables);
+        if (std::any_of(variables.begin(), variables.end(), isBlamed))
+            options.blamed.push_back(2 * signals + static_cast<int>(terms.size()) - 1);
+    }
+    automaton::SatAutomatonLearner learner(pool.signalsWith(chosen), options);
+    for (const auto& trace : traces.traces()) {
+        const auto steps = pool.extend(traces.steps(trace), chosen);
+        if (trace.positive) learner.addPositiveTrace(steps);
+        else learner.addNegativeTrace(steps);
+    }
+    const int most = options_.maxSize - signalSize(interface_, fact);
+    auto result = learner.learn([&](int states, int) { return most - states; });
+    if (result.status != LearnStatus::Separated) return std::nullopt;
+
+    // Only the predicates it reads stay.
+    fact.automaton = std::move(result.automaton);
+    std::map<int, int> renamed;
+    const auto rename = [&](automaton::Guard& guard) {
+        for (auto& cube : guard)
+            for (auto& literal : cube) {
+                if (literal.atom.a < 2 * signals) continue;
+                const auto entry = renamed.emplace(literal.atom.a, 2 * signals + static_cast<int>(renamed.size()));
+                if (entry.second) fact.predicates.push_back(terms[literal.atom.a - 2 * signals]);
+                literal.atom.a = entry.first->second;
+            }
+    };
+    rename(fact.automaton.always);
+    for (auto& guard : fact.automaton.violations) rename(guard);
+    for (auto& row : fact.automaton.edges)
+        for (auto& guard : row) rename(guard);
+    if (std::all_of(fact.predicates.begin(), fact.predicates.end(),
+                    [](const egraph::TermPtr& term) { return isOrdinary(*term); }))
+        return std::nullopt;  // the learner alone finds that too
+    const int cost = size(fact);
+    return std::make_pair(cost, std::move(fact));
+}
+
 std::vector<Engine::Learner> Engine::makeLearners(bool output) const {
     std::vector<std::vector<int>> alphabets = {{}};
     std::size_t from = 0;
@@ -194,27 +321,53 @@ std::vector<Engine::Learner> Engine::makeLearners(bool output) const {
     return learners;
 }
 
-std::vector<Fact> Engine::learnFacts(Candidate& candidate, int most) {
+std::vector<Fact> Engine::learnFacts(Candidate& candidate, int most, std::size_t few) {
     const auto begin = Clock::now();
     auto& learners = candidate.learners;
     if (learners.empty()) learners = makeLearners(candidate.fact.output);
 
     std::vector<std::pair<int, Fact>> found;  // by size
     std::mutex mutex;
+    std::vector<char> done(learners.size()), grown(learners.size());
     int size = std::max(candidate.size, 6);
-    const auto work = [&](std::size_t t) {
-        auto& own = learners[t];
+    // Whether there can be a fact over these signals of this size, with a literal
+    // of at least size `more` besides one for each signal but the first.
+    const auto possible = [&](const Learner& own, int more) {
         auto fact = candidate.fact;
         fact.alphabet = own.alphabet;
         // A state, a cube, and each signal in a literal.
-        if (signalSize(interface_, fact) + 2 + static_cast<int>(own.alphabet.size()) > size) return;
+        if (signalSize(interface_, fact) + 1 + static_cast<int>(own.alphabet.size()) + more > size)
+            return false;
         // The other signals behave as their owner makes them, so a lemma that the
         // counterexample breaks reads one of the freed ones.
-        for (const auto& negative : candidate.negatives)
-            if (candidate.lemma && std::none_of(own.alphabet.begin(), own.alphabet.end(), [&](int i) {
-                    return std::count(negative.freed.begin(), negative.freed.end(), i) != 0;
-                }))
-                return;
+        return !candidate.lemma ||
+               std::all_of(candidate.negatives.begin(), candidate.negatives.end(), [&](const Spurious& negative) {
+                   return std::any_of(own.alphabet.begin(), own.alphabet.end(), [&](int i) {
+                       return std::count(negative.freed.begin(), negative.freed.end(), i) != 0;
+                   });
+               });
+    };
+    const auto keep = [&](int cost, Fact fact) {
+        // One that does not read all its signals has a smaller twin.
+        std::set<int> read;
+        for (const auto* cube : cubesOf(fact.automaton))
+            for (const auto& literal : *cube)
+                for (const int i : {literal.atom.a, literal.atom.b})
+                    if (i >= 0 && i < 2 * static_cast<int>(fact.alphabet.size())) read.insert(i);
+        for (const auto& term : fact.predicates) collectVariables(*term, read);
+        std::set<int> signals;
+        for (const int i : read) signals.insert(i % static_cast<int>(fact.alphabet.size()));
+        if (signals.size() != fact.alphabet.size()) return;
+        if (open_.count(text(interface_, fact)) != 0) return;
+        const std::lock_guard<std::mutex> lock(mutex);
+        found.push_back({cost, std::move(fact)});
+    };
+    const auto work = [&](std::size_t t) {
+        auto& own = learners[t];
+        if (done[t] || !possible(own, 1)) return;
+        auto fact = candidate.fact;
+        fact.alphabet = own.alphabet;
+        fact.predicates.clear();
         if (own.learner == nullptr) {
             auto options = options_.learner;
             for (std::size_t i = 0; i < own.alphabet.size(); ++i)
@@ -235,20 +388,39 @@ std::vector<Fact> Engine::learnFacts(Candidate& candidate, int most) {
         auto learned = learn(fact, *own.learner, size);
         if (!learned) return;
         fact.automaton = std::move(learned->second);
-        // One that does not read all its signals has a smaller twin.
-        std::set<int> read;
-        for (const auto* cube : cubesOf(fact.automaton))
-            for (const auto& literal : *cube)
-                for (const int i : {literal.atom.a, literal.atom.b})
-                    if (i >= 0) read.insert(i % static_cast<int>(own.alphabet.size()));
-        if (read.size() != own.alphabet.size()) return;
-        if (open_.count(text(interface_, fact)) != 0) return;
-        const std::lock_guard<std::mutex> lock(mutex);
-        found.push_back({learned->first, std::move(fact)});
+        done[t] = true;
+        keep(learned->first, std::move(fact));
+    };
+    // The same with grown predicates.
+    const auto grow = [&] {
+        std::vector<Learner*> chosen;
+        for (auto& own : learners)
+            if (!grown[&own - learners.data()] && possible(own, kSmallestGrown) &&
+                std::any_of(own.alphabet.begin(), own.alphabet.end(),
+                            [&](int i) { return interface_.signals[i].width > 1; }))
+                chosen.push_back(&own);
+        preparePools(chosen);
+        parallel(options_.jobs, chosen.size(), [&](std::size_t n) {
+            auto& own = *chosen[n];
+            const auto steps = own.learner->traces().stepCount();
+            if (own.grownFrom != steps) {
+                auto fact = candidate.fact;
+                fact.alphabet = own.alphabet;
+                fact.predicates.clear();
+                own.grown = learnGrown(std::move(fact), own);
+                own.grownFrom = steps;
+            }
+            if (!own.grown || own.grown->first > size) return;
+            grown[&own - learners.data()] = true;
+            keep(own.grown->first, own.grown->second);
+        });
     };
     // With a limit on the size that grows, most searches are never begun.
-    for (; found.empty() && size <= most; size += 2)
+    for (int last = most; size <= last && found.size() < few; size += 2) {
         parallel(options_.jobs, learners.size(), work);
+        if (options_.grow && found.size() < few) grow();
+        if (!found.empty()) last = std::min(last, size + 2);
+    }
 
     std::sort(found.begin(), found.end(), [](const auto& x, const auto& y) {
         return std::tie(x.first, x.second.alphabet) < std::tie(y.first, y.second.alphabet);
@@ -296,7 +468,7 @@ bool Engine::learnLemmas(Candidate& candidate, int most) {
 
     bool found = false;
     for (int round = 0; round < options_.lemmaRounds && !found; ++round) {
-        auto facts = learnFacts(candidate, most);
+        auto facts = learnFacts(candidate, most, round == 0 ? 1 : options_.lemmaFew);
         if (facts.empty()) break;
         if (facts.size() > static_cast<std::size_t>(options_.lemmaBatch))
             facts.resize(static_cast<std::size_t>(options_.lemmaBatch));

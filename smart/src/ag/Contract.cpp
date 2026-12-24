@@ -22,6 +22,15 @@ std::string conjunction(const std::vector<std::string>& parts) {
     return text.empty() ? "1'b1" : text;
 }
 
+// The signals, then the predicates over them as signals of one bit. Their text is
+// what EBMC and Crisp check, over whatever names the signals have.
+std::vector<automaton::InterfaceSignal> withPredicates(
+    std::vector<automaton::InterfaceSignal> signals, const std::vector<egraph::TermPtr>& predicates) {
+    const auto over = signals;
+    for (const auto& term : predicates) signals.push_back({egraph::toSva(*term, over)});
+    return signals;
+}
+
 std::string inTop(const Design& design, const std::string& net) {
     return net.substr(design.top.size() + 1);
 }
@@ -40,7 +49,8 @@ std::vector<std::string> Interface::nets(bool output) const {
 }
 
 std::vector<automaton::InterfaceSignal> automatonSignals(const Interface& interface,
-                                                         const std::vector<int>& alphabet) {
+                                                         const std::vector<int>& alphabet,
+                                                         const std::vector<egraph::TermPtr>& predicates) {
     std::vector<automaton::InterfaceSignal> signals;
     for (const int i : alphabet)
         signals.push_back({interface.signals[i].name, interface.signals[i].width,
@@ -48,11 +58,12 @@ std::vector<automaton::InterfaceSignal> automatonSignals(const Interface& interf
     for (const int i : alphabet)
         signals.push_back({"$past(" + interface.signals[i].name + ")", interface.signals[i].width,
                            interface.signals[i].isSigned});
-    return signals;
+    return withPredicates(std::move(signals), predicates);
 }
 
 std::vector<automaton::Step> project(const Interface& interface, const Trace& trace,
-                                     const std::vector<int>& alphabet) {
+                                     const std::vector<int>& alphabet,
+                                     const std::vector<egraph::TermPtr>& predicates) {
     std::vector<int> offsets = {0};
     for (const auto& signal : interface.signals)
         offsets.push_back(offsets.back() + automaton::limbCount(signal.width));
@@ -66,6 +77,15 @@ std::vector<automaton::Step> project(const Interface& interface, const Trace& tr
         projected.push_back(now);
         projected.back().insert(projected.back().end(), before.begin(), before.end());
         before = std::move(now);
+    }
+    if (predicates.empty() || projected.empty()) return projected;
+    automaton::TraceSet traces(automatonSignals(interface, alphabet));
+    traces.add(true, projected);
+    egraph::Evaluator evaluate(traces);
+    for (const auto& term : predicates) {
+        const auto holds = evaluate.truth(term);
+        for (std::size_t t = 0; t < projected.size(); ++t)
+            projected[t].push_back(holds[t / 64] >> (t % 64) & 1);
     }
     return projected;
 }
@@ -109,7 +129,8 @@ std::string monitorSource(const Design& design, const Interface& interface,
         options.reset = "rst";
         options.name = "f" + std::to_string(f);
         options.plain = true;
-        const auto sva = automaton::toSva(names, fact.automaton, options);
+        const auto sva =
+            automaton::toSva(withPredicates(std::move(names), fact.predicates), fact.automaton, options);
         os << "  // " << (fact.output ? "child" : "environment") << ", hop " << fact.hop << "\n"
            << sva.monitor << "  wire " << options.name << " = rst || !(" << sva.rejects << ");\n";
         now.push_back(options.name);
@@ -146,7 +167,8 @@ std::vector<std::string> readable(const Interface& interface, const Fact& fact, 
     automaton::SvaOptions options;
     options.name = "q";
     if (resets) options.reset = "rst";
-    auto sva = automaton::toSva(automatonSignals(interface, fact.alphabet), fact.automaton, options);
+    auto sva = automaton::toSva(automatonSignals(interface, fact.alphabet, fact.predicates),
+                                fact.automaton, options);
     if (monitor != nullptr) *monitor = sva.monitor;
     const std::string prefix = "disable iff (rst) ";
     for (auto& property : sva.properties)

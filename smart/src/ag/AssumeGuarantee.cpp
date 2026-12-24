@@ -120,7 +120,7 @@ std::string engineName(int depth) {
 // How much of the fact the real traces reach: its states, and for each way to
 // violate it a cycle that is one literal short of it.
 std::string exercise(const Interface& interface, const Fact& fact, const std::vector<Trace>& traces) {
-    const automaton::TraceSet layout(automatonSignals(interface, fact.alphabet));
+    const automaton::TraceSet layout(automatonSignals(interface, fact.alphabet, fact.predicates));
     const auto& automaton = fact.automaton;
     std::vector<bool> states(static_cast<std::size_t>(automaton.states));
     std::vector<std::pair<int, const automaton::Cube*>> cubes;
@@ -131,7 +131,7 @@ std::string exercise(const Interface& interface, const Fact& fact, const std::ve
 
     for (const auto& trace : traces) {
         int state = 0;
-        for (const auto& step : project(interface, trace, fact.alphabet)) {
+        for (const auto& step : project(interface, trace, fact.alphabet, fact.predicates)) {
             states[static_cast<std::size_t>(state)] = true;
             for (std::size_t c = 0; c < cubes.size(); ++c) {
                 if (cubes[c].first >= 0 && cubes[c].first != state) continue;
@@ -354,6 +354,7 @@ ExitCode run(const pipeline::Options& options, Outcome& outcome) {
     EngineOptions engineOptions;
     engineOptions.bound = given("bound", engineOptions.bound);
     engineOptions.jobs = jobs;
+    engineOptions.grow = options.getBool("ag_egraph");
     engineOptions.assumes = !properties.assumed.empty();
     Engine engine(checker, interface,
                   foreignOutputs(instances, design.top, child, upstream), engineOptions, say);

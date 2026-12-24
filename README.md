@@ -146,7 +146,14 @@ simulation and counterexamples, each of its facts is proved, and none can be
 left out. The work directory (`--workdir`) then holds `report.md`, the contract
 as SystemVerilog (`contract.sv`), and `proof.salt`, a `mode compose` task with
 which Crisp checks the proof without SMART. The design's own `assume property`
-statements are trusted; the report lists them.
+statements are trusted; the report lists them. If they contradict the design or
+its reset, so that it has no run at all, the result is unknown and not a proof.
+
+Facts are automata over simple predicates: bits, comparisons, bounds, sums of
+two words. Where those give no fact, others are grown from word-level operators,
+such as `(addr & 8'd3) == 8'd0` or `len0 + len1 + len2 + len3 <= 10'd192`, with
+one for each class of equal expressions (an e-graph). `--no-ag-egraph` turns
+that off.
 
 This needs an EBMC with `--cutpoint` and the slang frontend; set `SMART_EBMC` to
 it. Give all source files on the command line, and `-I` for include directories.
