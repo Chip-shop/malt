@@ -511,6 +511,61 @@ void testMinimalityByBruteForce() {
               " separable, " + std::to_string(twoStates) + " with two states)");
 }
 
+// Numbering the states in one canonical way must not lose anything: with it and
+// without, random traces take as many states and the same cost, or are refuted
+// alike. Tying the numbers to which of two edges wins would fail this.
+void testCanonicalStates() {
+    Random random(11);
+    const int rounds = 600;
+    int agreed = 0, sound = 0;
+    std::map<int, int> refuted, separated;  // by the states allowed, by those needed
+    for (int round = 0; round < rounds; ++round) {
+        const int states = 2 + round % 4;
+        LearnerOptions options;
+        options.maxStates = states;
+        options.cubesPerGuard = 1 + static_cast<int>(random.below(2));
+        options.literalsPerCube = 1 + static_cast<int>(random.below(2));
+        // Labels from a random machine, at times of one state too many, or by chance.
+        const std::uint64_t hidden = states + random.below(2), letters = 4;
+        std::vector<int> next(hidden * letters);
+        for (auto& n : next) n = random.below(5) == 0 ? -1 : static_cast<int>(random.below(hidden));
+        const bool machine = random.chance(60);
+        Problem p{"", {{"a"}, {"b"}}, {}, {}};
+        const std::uint64_t count = machine ? 12 + random.below(24) : 4 + random.below(2 * states + 2);
+        for (std::uint64_t i = 0; i < count; ++i) {
+            Trace trace;
+            bool positive = machine || random.chance(50);
+            int state = 0;
+            for (std::uint64_t left = 2 + random.below(states + 2); left > 0 && state >= 0; --left) {
+                const std::uint64_t letter = random.below(letters);
+                trace.push_back({letter >> 1, letter & 1});
+                if (machine) state = next[state * letters + letter];
+            }
+            positive = positive && state >= 0;
+            (positive ? p.positives : p.negatives).push_back(trace);
+        }
+        const auto canonical = learn(p, options);
+        options.canonicalStates = false;
+        const auto any = learn(p, options);
+        agreed += canonical.status == any.status && canonical.cost == any.cost &&
+                  canonical.automaton.states == any.automaton.states;
+        if (canonical.status == LearnStatus::BoundExceeded) ++refuted[states];
+        if (canonical.status != LearnStatus::Separated) { ++sound; continue; }
+        ++separated[canonical.automaton.states];
+        const auto wrong = [&](const Trace& trace) { return rejects(p.signals, canonical.automaton, trace); };
+        sound += std::none_of(p.positives.begin(), p.positives.end(), wrong) &&
+                 std::all_of(p.negatives.begin(), p.negatives.end(), wrong);
+    }
+    std::string counts;
+    for (int k = 2; k <= 5; ++k)
+        counts += (k == 2 ? "" : ", ") + std::to_string(k) + " states: " + std::to_string(separated[k]) +
+                  " found, " + std::to_string(refuted[k]) + " refuted";
+    check(agreed == rounds && separated[3] > 0 && separated[4] > 0 && separated[5] > 0 && refuted[5] > 0,
+          "canonical states lose nothing on " + std::to_string(agreed) + " of " +
+              std::to_string(rounds) + " random problems (" + counts + ")");
+    check(sound == rounds, "canonical states: every automaton separates its traces");
+}
+
 // Predicates that a shortcut in choosing them once lost.
 void testVocabulary() {
     LearnerOptions one;
@@ -1243,6 +1298,7 @@ int main(int argc, char** argv) {
         {"cegis", testCegis},
         {"cegis_new_values", testCegisWithNewValues},
         {"brute_force", testMinimalityByBruteForce},
+        {"canonical_states", testCanonicalStates},
         {"vocabulary", testVocabulary},
         {"batches", testBatches},
         {"tiers", testTiers},
