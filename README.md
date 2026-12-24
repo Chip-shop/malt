@@ -134,7 +134,24 @@ invariants.
 Exit codes: `0` success (possibly with zero assertions), `1` bad input,
 `2` missing tool, `3` pipeline failure.
 
-### 3.2 Configuration
+### 3.2 Assume-guarantee proofs
+
+```bash
+smart design.sv --top soc_top --ag --module u_consumer --goal same_word
+```
+
+proves the assertion `same_word` of the instance `u_consumer` from that instance
+alone, plus a contract with the rest of the design. The contract is learned from
+simulation and counterexamples, each of its facts is proved, and none can be
+left out. The work directory (`--workdir`) then holds `report.md`, the contract
+as SystemVerilog (`contract.sv`), and `proof.salt`, a `mode compose` task with
+which Crisp checks the proof without SMART. The design's own `assume property`
+statements are trusted; the report lists them.
+
+This needs an EBMC with `--cutpoint` and the slang frontend; set `SMART_EBMC` to
+it. Give all source files on the command line, and `-I` for include directories.
+
+### 3.3 Configuration
 
 Every option has a stable flat config key, and user-facing controls also have a
 command-line flag generated from the same table. A few legacy experiment-only
@@ -155,7 +172,7 @@ track. It defaults to `off`. `suggest` is intentionally not runnable yet: the
 tool reports that no backend has been selected before parsing or simulating a
 design, rather than silently inventing assumptions from DUT-only traces.
 
-### 3.3 Running the paper benchmarks
+### 3.4 Running the paper benchmarks
 
 `run.py` is the experiment layer: it locates a benchmark, runs `smart`, and
 files the results under `Results/<config>_<benchmark>/` (or
