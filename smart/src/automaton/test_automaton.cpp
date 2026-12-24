@@ -523,6 +523,7 @@ void testCanonicalStates() {
         const int states = 2 + round % 4;
         LearnerOptions options;
         options.maxStates = states;
+        options.focus = false;
         options.cubesPerGuard = 1 + static_cast<int>(random.below(2));
         options.literalsPerCube = 1 + static_cast<int>(random.below(2));
         // Labels from a random machine, at times of one state too many, or by chance.
@@ -590,6 +591,61 @@ void testBadCycle() {
     bool refused = false;
     try { learner.addNegativeTrace(trace, 3); } catch (const std::invalid_argument&) { refused = true; }
     check(refused && learner.traces().traces().size() == 2, "a cycle the trace does not have is refused");
+}
+
+// Words that mean nothing, next to a protocol of four states: a four-phase
+// handshake whose data is stable from the request to the acknowledgement.
+void testFocus() {
+    const Signals signals{{"noise", 8}, {"req"}, {"ack"}, {"data", 8}, {"more", 8}};
+    const auto broken = [](const Trace& trace) {
+        int phase = 0;  // 0: idle, 1: req, 2: both, 3: ack
+        for (std::size_t t = 0; t < trace.size(); ++t) {
+            const bool req = trace[t][1], ack = trace[t][2];
+            if ((phase == 0 && ack) || (phase == 1 && !req) || (phase == 2 && !ack) || (phase == 3 && req)) return true;
+            if (phase == 1 && trace[t][3] != trace[t - 1][3]) return true;
+            phase = req ? (ack ? 2 : 1) : (ack ? 3 : 0);
+        }
+        return false;
+    };
+    Random random(12);
+    const auto draw = [&](bool wild) {  // a trace that keeps to it, or one that breaks it at last
+        Trace trace;
+        for (int t = 0; t < 24; ++t) {
+            Step step{random.below(256), random.below(2), random.below(2), random.below(256), random.below(256)};
+            if (t > 0 && random.chance(80)) step[3] = trace.back()[3];
+            trace.push_back(step);
+            if (!broken(trace)) continue;
+            if (wild && t > 3) return trace;
+            trace.pop_back();
+            --t;
+        }
+        return trace;
+    };
+    Problem p{"", signals, {}, {}};
+    while (p.positives.size() < 60) p.positives.push_back(draw(false));
+    while (p.negatives.size() < 60) {
+        auto trace = draw(true);
+        if (broken(trace)) p.negatives.push_back(trace);
+    }
+    LearnerOptions options;
+    options.timeoutMs = 60000;
+    const auto result = learn(p, options);
+    if (result.status != LearnStatus::Separated) return check(false, "among noise, an automaton is found");
+    const auto wrong = [&](const Trace& trace) { return rejects(signals, result.automaton, trace); };
+    check(result.focus > 0 && result.automaton.states == 4 &&
+              std::none_of(p.positives.begin(), p.positives.end(), wrong) &&
+              std::all_of(p.negatives.begin(), p.negatives.end(), wrong),
+          "among noise, four states over " + std::to_string(result.focus) + " of " +
+              std::to_string(result.predicates) + " predicates separate the traces");
+    int same = 0;
+    for (int i = 0; i < 400; ++i) {
+        const auto trace = draw(i % 2 != 0);
+        same += wrong(trace) == broken(trace);
+    }
+    check(same == 400, "and are right on " + std::to_string(same) + " of 400 new ones");
+    options.timeoutMs = 300;
+    options.focus = false;
+    check(learn(p, options).status == LearnStatus::TimedOut, "without the focus, noise buries the solver");
 }
 
 // Predicates that a shortcut in choosing them once lost.
@@ -1326,6 +1382,7 @@ int main(int argc, char** argv) {
         {"brute_force", testMinimalityByBruteForce},
         {"canonical_states", testCanonicalStates},
         {"bad_cycle", testBadCycle},
+        {"focus", testFocus},
         {"vocabulary", testVocabulary},
         {"batches", testBatches},
         {"tiers", testTiers},
