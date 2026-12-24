@@ -93,6 +93,28 @@ void testContract() {
           "the Crisp task cuts the inputs for the goal and all ports for the contract");
 }
 
+// Predicates over the signals, as the learner takes them from an e-graph.
+void testPredicates() {
+    using namespace egraph;
+    Interface interface{"top.m", {{"a", "a", 8, 0, false, true}, {"b", "b", 8, 0, false}}};
+    Fact fact;
+    fact.alphabet = {0, 1};  // the automaton reads a, b, past a, past b, and the predicates
+    const auto a = var(0, 8), b = var(1, 8), before = var(2, 8);
+    fact.predicates = {binary(Equal, binary(BitAnd, a, constant(3)), constant(0)),
+                       binary(AtMost, binary(AddWide, binary(AddWide, a, b), before), constant(300))};
+    fact.automaton.always = {{{{Atom::Kind::True, 4, -1, {}}, false}},
+                             {{{Atom::Kind::True, 5, -1, {}}, false}}};
+    fact.automaton.violations.resize(1);
+    fact.automaton.edges.assign(1, std::vector<automaton::Guard>(1));
+
+    const auto steps = project(interface, {{4, 200}, {255, 40}, {8, 45}}, fact.alphabet, fact.predicates);
+    check(steps == Trace{{4, 200, 0, 0, 1, 1}, {255, 40, 4, 200, 0, 1}, {8, 45, 255, 40, 1, 0}},
+          "a step ends with the truth values of the predicates, whose sums do not wrap");
+    check(readable(interface, fact, false) ==
+              std::vector<std::string>{"(({a} & 8'd3) == 8'd0)", "({a} + b + {$past(a)} <= 10'd300)"},
+          "expressions read signed ports as unsigned, and sums have room for the carry");
+}
+
 // The lines EBMC prints for each property.
 void testProperties() {
     const auto found = ModelChecker::parseProperties(
@@ -143,7 +165,8 @@ void testProofs(const std::string& fixtures, const std::string& work) {
         return std::async(std::launch::async, prove, fixtures + "/verdicts.sv", name + "_top", "u",
                           work + "/" + name, "UNUSED", more);
     };
-    auto signedReset = verdict("signedreset"), vacuous = verdict("broken"),
+    auto aligned = start("aligned", "u_burst"), lanes = start("lanes", "u_buffer"),
+         signedReset = verdict("signedreset"), vacuous = verdict("broken"),
          overdue = verdict("overdue"),
          covered = verdict("covered"), late = verdict("late"),
          instant = verdict("covered", {"--bound", "0", "--workdir", work + "/instant"}),
@@ -181,6 +204,14 @@ void testProofs(const std::string& fixtures, const std::string& work) {
     check(run.code == pipeline::ExitCode::Failure && run.outcome.status == Outcome::Status::Refuted,
           "no contract for what the whole design violates");
 
+    run = aligned.get();
+    check(proved(run, 1) && run.outcome.facts[0].predicates.size() == 1,
+          "an aligned address, by a predicate from the e-graph");
+    run = lanes.get();
+    check(proved(run, 1) && run.outcome.facts[0].alphabet.size() == 4 &&
+              run.outcome.facts[0].predicates.size() == 1,
+          "a bound on the sum of four words");
+
     const auto refuted = [](const Run& run) { return run.outcome.status == Outcome::Status::Refuted; };
     check(refuted(signedReset.get()), "an active-high reset may be a signed bit");
     for (auto* contradicted : {&vacuous, &overdue}) {
@@ -199,6 +230,7 @@ void testProofs(const std::string& fixtures, const std::string& work) {
 int main(int argc, char** argv) {
     if (argc == 1) {
         testContract();
+        testPredicates();
         testProperties();
     } else {
         if (!ModelChecker::supportsCuts(helper::ebmcExecutable())) {

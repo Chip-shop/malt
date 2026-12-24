@@ -21,8 +21,10 @@
 #include "Contract.h"
 #include "ModelChecker.h"
 #include "SatAutomatonLearner.h"
+#include "SvaPredicatePool.h"
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -36,6 +38,8 @@ struct EngineOptions {
     int bound = 20;       // cycles of a first look for counterexamples
     int maxRounds = 400;  // automata learned
     int lemmaRounds = 8;  // of candidates for lemmas against one counterexample
+    // After a round without a lemma: with fewer candidates, slightly larger ones as well.
+    std::size_t lemmaFew = 4;
     int lemmaBatch = 32;   // candidates in one of them
     int quickSeconds = 5;  // for the proof of one, and where another try follows
     int extraSize = 4;     // of a lemma beyond the simplest fact, and of a
@@ -43,6 +47,7 @@ struct EngineOptions {
     int jobs = 1;          // threads to learn a fact, and questions to EBMC
     int maxAlphabet = 4;  // signals in one fact
     int maxSize = 26;     // of a fact's description; see Engine::size
+    bool grow = true;     // predicates from an e-graph where the learner's own do not do
     bool assumes = false;  // whether the design has assumptions of its own
     automaton::LearnerOptions learner;
 
@@ -103,6 +108,9 @@ private:
         std::vector<int> alphabet;
         std::unique_ptr<automaton::SatAutomatonLearner> learner;
         std::size_t real = 0, positives = 0, negatives = 0;
+        // What grown predicates gave for as many cycles of traces.
+        std::size_t grownFrom = 0;
+        std::optional<std::pair<int, Fact>> grown;
     };
 
     struct Candidate {
@@ -142,9 +150,17 @@ private:
     // learner's traces, and its size, if that is at most `most`.
     std::optional<std::pair<int, automaton::SafetyAutomaton>> learn(
         const Fact& fact, automaton::SatAutomatonLearner& learner, int most) const;
-    // The smallest fact for each choice of signals, the simplest first, as soon
-    // as there are any, and none larger than `most`.
-    std::vector<Fact> learnFacts(Candidate& candidate, int most);
+    // The same with grown predicates, from the pool for such signals. It looks
+    // for up to two states, without constants besides the pool's.
+    std::optional<std::pair<int, Fact>> learnGrown(Fact fact, const Learner& own) const;
+    // Pools before they have seen a trace, by the widths of the signals.
+    void preparePools(const std::vector<Learner*>& learners);
+    std::vector<int> widthsOf(const std::vector<int>& alphabet) const;
+
+    // The smallest fact for each choice of signals, the simplest first, and none
+    // larger than `most`. If fewer than `few` are of the smallest size, those of
+    // the next one are given too.
+    std::vector<Fact> learnFacts(Candidate& candidate, int most, std::size_t few = 1);
     // Gives the candidate the smallest fact that agrees with its traces.
     bool relearn(Candidate& candidate, int most = 1000);
 
@@ -183,6 +199,7 @@ private:
     std::vector<Trace> alone_[2];  // of each owner with any other side
     std::vector<Fact> lemmas_;
     std::vector<Candidate> conjectures_;
+    std::map<std::vector<int>, std::unique_ptr<const egraph::SvaPredicatePool>> pools_;
     std::set<std::string> open_;  // facts without a verdict, not to be tried again
     Outcome outcome_;
 };

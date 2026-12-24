@@ -69,6 +69,9 @@ std::vector<OptionSpec> buildTable() {
          "the child and the rest of the design; needs an EBMC with --cutpoint"},
         {"goal", "goal", 0, T::String, std::string(""), "", "NAME",
          "with --ag: the assertion to prove (default: the only one in the child)"},
+        {"ag_egraph", "ag-egraph", 0, T::Bool, true, "", "",
+         "with --ag: where simple predicates give no fact, grow others from "
+         "word-level operators, one for each class of equal ones"},
         {"upstream", "upstream", 0, T::StringList, std::vector<std::string>{}, "", "INSTANCE",
          "with --ag: an instance that drives the child, repeatable "
          "(default: found from the connections)"},

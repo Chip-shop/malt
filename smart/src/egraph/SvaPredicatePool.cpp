@@ -97,7 +97,7 @@ void SvaPredicatePool::growWords() {
         const auto& signal = signals_[s];
         const auto id = graph_.add(*var(static_cast<int>(s), signal.width, signal.isSigned));
         if (signal.width == 1) bits_.push_back(id);
-        if (signal.width == 1 && !options_.bitsInWords) continue;
+        if (s >= options_.wordSignals || (signal.width == 1 && !options_.bitsInWords)) continue;
         start.push_back({id, 1, 0, signal.width, false});
         for (const auto& production : options_.words)
             for (int bits = 1; production.op == Slice && bits < signal.width; bits *= 2)

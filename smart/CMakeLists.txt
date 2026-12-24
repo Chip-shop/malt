@@ -272,7 +272,7 @@ add_library(smart_ag STATIC
     ${SMART_SRC}/ag/Engine.cpp
     ${SMART_SRC}/ag/ModelChecker.cpp)
 target_include_directories(smart_ag PUBLIC ${SMART_SRC}/ag)
-target_link_libraries(smart_ag PUBLIC smart_automaton smart_mus smart_pipeline
+target_link_libraries(smart_ag PUBLIC smart_automaton smart_egraph smart_mus smart_pipeline
     PRIVATE smart_core smart_simgen smart_slang_frontend)
 
 add_executable(test_ag ${SMART_SRC}/ag/test_ag.cpp)

@@ -12,6 +12,7 @@
 
 #include "ModelChecker.h"
 #include "SafetyAutomaton.h"
+#include "SvaExpr.h"
 #include "TraceSet.h"
 
 #include <string>
@@ -42,25 +43,29 @@ struct Interface {
 
 // An automaton over some signals and their values in the previous cycle: with n
 // signals, the automaton's signal i + n is the previous value of its signal i.
-// In the first cycle after a reset that is 0.
+// In the first cycle after a reset that is 0. After those come the truth values
+// of some expressions over them.
 struct Fact {
     bool output = false;  // whether the child owes it
     int hop = 0;
     std::vector<int> alphabet;  // indices of signals, increasing
+    std::vector<egraph::TermPtr> predicates;  // that do not look back themselves
     automaton::SafetyAutomaton automaton;
     std::vector<std::string> cuts;  // of the proof
     int depth = 0;                  // of its k-induction; 0: IC3
 };
 
-// What the automaton of a fact over these signals reads.
-std::vector<automaton::InterfaceSignal> automatonSignals(const Interface& interface,
-                                                         const std::vector<int>& alphabet);
+// What the automaton of a fact over these signals and predicates reads.
+std::vector<automaton::InterfaceSignal> automatonSignals(
+    const Interface& interface, const std::vector<int>& alphabet,
+    const std::vector<egraph::TermPtr>& predicates = {});
 
 using Trace = std::vector<automaton::Step>;  // over all signals of the interface
 
-// The part of a trace that a fact over these signals sees.
+// The part of a trace that a fact over these signals and predicates sees.
 std::vector<automaton::Step> project(const Interface& interface, const Trace& trace,
-                                     const std::vector<int>& alphabet);
+                                     const std::vector<int>& alphabet,
+                                     const std::vector<egraph::TermPtr>& predicates = {});
 
 // Names below the top, for the module this file writes.
 extern const char* const kMonitorInstance;
