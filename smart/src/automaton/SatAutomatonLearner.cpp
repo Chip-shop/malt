@@ -79,11 +79,11 @@ private:
 
 class SatAutomatonLearner::Tier {
 public:
-    // Counts its solver calls in `solverCalls`. `previous`: the last kind of
-    // predicate the tier before this one has.
-    Tier(const TraceSet& traces, const LearnerOptions& options, Atom::Kind previous,
-         Atom::Kind last, int& solverCalls)
-        : traces_(traces), options_(options), previous_(previous),
+    // `pinned`: see SatAutomatonLearner. Counts its solver calls in `solverCalls`.
+    // `previous`: the last kind of predicate the tier before this one has.
+    Tier(const TraceSet& traces, const std::vector<bool>& pinned, const LearnerOptions& options,
+         Atom::Kind previous, Atom::Kind last, int& solverCalls)
+        : traces_(traces), pinned_(pinned), options_(options), previous_(previous),
           predicates_(traces, upTo(options.predicates, last)), solverCalls_(solverCalls) {}
 
     using Conflict = std::optional<std::pair<std::size_t, std::size_t>>;
@@ -124,6 +124,7 @@ private:
     bool activateWrong(const SafetyAutomaton& automaton, const Deadline& deadline);
 
     const TraceSet& traces_;
+    const std::vector<bool>& pinned_;
     const LearnerOptions& options_;
     const Atom::Kind previous_;
     ObsEquivPredicates predicates_;
@@ -211,6 +212,8 @@ public:
             }
             const int dead = at_[tier.ends_[t]][states_];
             demands_.push_back(tier.traces_.traces()[t].positive ? -dead : dead);
+            const int before = tier.nodes_[tier.ends_[t]].parent;
+            if (tier.pinned_[t] && before >= 0) demands_.push_back(-at_[before][states_]);
         }
         if (states_ == 1) orderCubes(tier);
         if (!swapped_.empty()) closeRows();
@@ -769,11 +772,12 @@ SatAutomatonLearner::Tier::Conflict SatAutomatonLearner::Tier::absorbTraces(cons
     conflict_.reset();
     for (bool again = true; again;) {
         again = false;
-        // The positive trace through each node, if any.
+        // The trace through each node, if any, that must not be rejected there.
         std::vector<int> positiveThrough(nodes_.size(), -1);
         for (std::size_t t = 0; t < ends_.size(); ++t)
-            if (traces_.traces()[t].positive)
-                for (int n = ends_[t]; n >= 0 && positiveThrough[n] < 0; n = nodes_[n].parent)
+            if (traces_.traces()[t].positive || pinned_[t])
+                for (int n = pinned_[t] ? nodes_[ends_[t]].parent : ends_[t];
+                     n >= 0 && positiveThrough[n] < 0; n = nodes_[n].parent)
                     positiveThrough[n] = static_cast<int>(t);
         for (std::size_t t = 0; t < ends_.size() && !conflict_; ++t) {
             if (traces_.traces()[t].positive || positiveThrough[ends_[t]] < 0) continue;
@@ -855,8 +859,8 @@ bool SatAutomatonLearner::Tier::activateWrong(const SafetyAutomaton& automaton,
         const auto& trace = traces_.traces()[t];
         auto& shortest = wrong[trace.positive];
         if (shortest && length(*shortest) <= length(t)) continue;
-        if (automaton.firstViolation(traces_, traces_.steps(trace)).has_value() == trace.positive)
-            shortest = t;
+        const auto at = automaton.firstViolation(traces_, traces_.steps(trace));
+        if (at.has_value() == trace.positive || (pinned_[t] && *at + 1 < length(t))) shortest = t;
     }
     for (const auto& t : wrong) {
         if (!t) continue;
@@ -926,7 +930,7 @@ SatAutomatonLearner::SatAutomatonLearner(std::vector<InterfaceSignal> signals,
     using Kind = Atom::Kind;
     Kind previous = Kind::True;
     const auto add = [&](Kind last) {
-        tiers_.push_back(std::make_unique<Tier>(traces_, options_, previous, last, solverCalls_));
+        tiers_.push_back(std::make_unique<Tier>(traces_, pinned_, options_, previous, last, solverCalls_));
         previous = last;
     };
     if (options.tiers) {
@@ -937,6 +941,13 @@ SatAutomatonLearner::SatAutomatonLearner(std::vector<InterfaceSignal> signals,
 }
 
 SatAutomatonLearner::~SatAutomatonLearner() = default;
+
+void SatAutomatonLearner::addNegativeTrace(std::vector<Step> steps, std::size_t badCycle) {
+    if (badCycle >= steps.size()) throw std::invalid_argument("the trace has no such cycle");
+    steps.resize(badCycle + 1);
+    addNegativeTrace(steps);
+    pinned_.back() = true;
+}
 
 LearnResult SatAutomatonLearner::learn(const Worth& worth) {
     solverCalls_ = 0;

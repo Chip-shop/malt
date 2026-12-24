@@ -100,8 +100,17 @@ public:
                                  LearnerOptions options = {});
     ~SatAutomatonLearner();
 
-    void addPositiveTrace(const std::vector<Step>& steps) { traces_.add(true, steps); }
-    void addNegativeTrace(const std::vector<Step>& steps) { traces_.add(false, steps); }
+    void addPositiveTrace(const std::vector<Step>& steps) {
+        traces_.add(true, steps);
+        pinned_.push_back(false);
+    }
+    void addNegativeTrace(const std::vector<Step>& steps) {
+        traces_.add(false, steps);
+        pinned_.push_back(false);
+    }
+    // For who knows the cycle in which the trace goes wrong: it has to be
+    // rejected there, and not before. What follows is dropped.
+    void addNegativeTrace(std::vector<Step> steps, std::size_t badCycle);
     const TraceSet& traces() const { return traces_; }
 
     // Looks only for automata with so many states in such a tier that cost at
@@ -117,6 +126,7 @@ private:
     void search(const Deadline& deadline, const Worth& worth, LearnResult& result);
 
     TraceSet traces_;
+    std::vector<bool> pinned_;  // per trace: rejected in its last cycle, not before
     LearnerOptions options_;
     int solverCalls_ = 0;  // in this learn()
     std::vector<std::unique_ptr<Tier>> tiers_;
