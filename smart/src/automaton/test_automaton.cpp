@@ -739,6 +739,63 @@ void testTraceReader(const fs::path& scratch) {
     check(refused, "a file that is no waveform is an error");
 }
 
+// The options that keep a learner with few counterexamples to the point.
+void testRestrictions() {
+    const Signals signals{{"a"}, {"b"}, {"x", 8}, {"y", 8}, {"n", 4}};
+    const auto sva = [&](const LearnerOptions& options, const std::vector<Trace>& positives,
+                         const std::vector<Trace>& negatives) {
+        const auto result = learn({"", signals, positives, negatives}, options);
+        return result.status == LearnStatus::Separated
+                   ? joined(toSva(signals, result.automaton).properties)
+                   : "none";
+    };
+    // `b` alone tells the traces apart, but `a` is the one to blame.
+    LearnerOptions blamed;
+    const std::vector<Trace> good{{{0, 0, 5, 5, 0}, {1, 0, 5, 5, 0}, {0, 0, 5, 5, 0}}},
+        bad{{{0, 0, 5, 5, 0}, {1, 1, 5, 5, 0}}};
+    const auto anyone = sva(blamed, good, bad);
+    blamed.blamed = {0};
+    const auto a = sva(blamed, good, bad);
+    check(anyone == "!b" && a == "!(a && b)", "a rejecting cube reads a signal to blame: " + a);
+
+    // Two first cycles that differ, and nothing else: with recurrence, no
+    // automaton may tell them apart by never rejecting again.
+    LearnerOptions latch;
+    latch.maxStates = 2;
+    const std::vector<Trace> later{{{0, 0, 5, 5, 0}, {1, 0, 5, 5, 0}, {1, 0, 5, 5, 0}}},
+        first{{{1, 0, 5, 5, 0}}};
+    const auto once = learn({"", signals, later, first}, latch);
+    latch.recurrent = true;
+    const auto always = learn({"", signals, later, first}, latch);
+    const auto stops = [](const LearnResult& result) {
+        const auto& automaton = result.automaton;
+        return automaton.states == 2 && automaton.violations[1].empty() && automaton.edges[1][0].empty();
+    };
+    check(once.status == LearnStatus::Separated && stops(once) &&
+              (always.status != LearnStatus::Separated || !stops(always)),
+          "a recurrent automaton does not stop watching");
+
+    // Equal words of different widths are an accident.
+    LearnerOptions alike;
+    const std::vector<Trace> apart{{{0, 0, 5, 9, 3}, {0, 0, 6, 7, 3}, {0, 0, 200, 90, 3}}},
+        equal{{{0, 0, 3, 90, 3}}};
+    const auto loose = learn({"", signals, apart, equal}, alike);
+    alike.predicates.onlyLikeWords = true;
+    const auto strict = learn({"", signals, apart, equal}, alike);
+    check(loose.tier == 0 && loose.automaton.states == 1 && (strict.tier > 0 || strict.automaton.states > 1),
+          "only words of the same width are compared");
+
+    // `b` after `a`, or a large `x`? Both are true of the one negative trace.
+    LearnerOptions weighted;
+    const std::vector<Trace> small{{{0, 0, 5, 5, 0}, {0, 1, 6, 5, 0}, {1, 0, 5, 5, 0}, {0, 0, 6, 5, 0}}},
+        large{{{1, 0, 5, 5, 0}, {0, 1, 20, 5, 0}}};
+    const auto constant = learn({"", signals, small, large}, weighted);
+    weighted.tierWeight = 1;
+    const auto memory = learn({"", signals, small, large}, weighted);
+    check(constant.automaton.states == 1 && constant.tier == 1 && memory.automaton.states == 2 && memory.tier == 0,
+          "with a weight on tiers, one more state comes before a constant");
+}
+
 // The emitted SVA against the automaton: EBMC replays random traces, each from
 // a ROM in its own module. At every bound it must refute exactly those that are
 // rejected by then, so also the cycle of the first violation is compared, and
@@ -758,6 +815,12 @@ void testSvaWithEbmc(const fs::path& scratch) {
         const auto inReset = [&](int t) { return !options.reset.empty() && (t < 2 || t == 6); };
         std::ostringstream design, top;
         std::vector<int> firstViolation;  // kLength if there is none
+        // The Boolean says the same: with `plain`, it stands alone in every other trace.
+        const auto boolean = sva.monitor + "  assert property (@(posedge clk) " +
+                             (options.reset.empty() ? "" : options.reset + " || ") + "!(" +
+                             sva.rejects + "));\n";
+        const auto usesBoolean = [&](int trace) { return options.plain && trace % 2 != 0; };
+        std::size_t properties = 0;  // in all traces
         for (int i = 0; i < kTraces; ++i) {
             Trace trace;
             for (int t = 0; t < kLength; ++t) trace.push_back(draw(random, trace));
@@ -784,7 +847,9 @@ void testSvaWithEbmc(const fs::path& scratch) {
                 design << "0;\n" << std::dec;
                 if (declarations.empty()) design << wire << signals[s].name << " = raw" << s << ";\n";
             }
-            design << declarations << toModuleItems(sva, options) << "endmodule\n";
+            design << declarations << (usesBoolean(i) ? boolean : toModuleItems(sva, options))
+                   << "endmodule\n";
+            properties += usesBoolean(i) ? 1 : sva.properties.size();
             top << "  t" << i << " u" << i << "(clk);\n";
         }
         design << "module top(input clk);\n" << top.str() << "endmodule\n";
@@ -820,7 +885,7 @@ void testSvaWithEbmc(const fs::path& scratch) {
             if (!wrong.empty()) continue;
             if (!WIFEXITED(status) || WEXITSTATUS(status) != (any ? 10 : 0))
                 wrong = "wait status " + std::to_string(status);
-            else if (verdicts.size() != kTraces * sva.properties.size())
+            else if (verdicts.size() != properties)
                 wrong = std::to_string(verdicts.size()) + " verdicts";
             else if (refuted != expected)
                 wrong = "other traces refuted";
@@ -864,15 +929,15 @@ void testSvaWithEbmc(const fs::path& scratch) {
     const auto pulses = [](Random& random, const Trace&) {
         return Step{random.chance(30), random.chance(85)};
     };
-    const Signals held{{"hold"}, {"w", 3}};
+    const Signals holding{{"hold"}, {"w", 3}};
     SafetyAutomaton remembering;  // state 0: w is held, unless in a first cycle
     remembering.states = 2;
     remembering.violations = {{{{{Atom::Kind::Stable, 1, -1, {}}, false}}}, {}};
     remembering.edges = {{{}, {{{{Atom::Kind::True, 0, -1, {}}, false}}}},
                          {{{{{Atom::Kind::True, 0, -1, {}}, true}}}, {}}};
-    check(joined(toSva(held, remembering).properties) == "(hold) |=> ($stable(w))",
+    check(joined(toSva(holding, remembering).properties) == "(hold) |=> ($stable(w))",
           "a state that rejects by history only needs no monitor to start in");
-    run("started_remembering", held, remembering, temporal, [](Random& random, const Trace& before) {
+    run("started_remembering", holding, remembering, temporal, [](Random& random, const Trace& before) {
         Step step{random.below(2), random.below(8)};
         if (!before.empty() && before.back()[0] && random.chance(75)) step[1] = before.back()[1];
         return step;
@@ -913,7 +978,8 @@ void testSvaWithEbmc(const fs::path& scratch) {
     single.violations = {{{{{Kind::True, 0, -1, {}}, true}}}};
     check(rejects({{"b"}}, single, {{1}}) &&
               toSva({{"b"}}, single).properties == Strings{"!b"} &&
-              toSva({{"b"}}, single, plain).properties == Strings{"!b"},
+              toSva({{"b"}}, single, plain).properties == Strings{"!b"} &&
+              toSva({{"b"}}, single, plain).rejects.find("(b)") != std::string::npos,
           "one state's own guard is exported like `always`");
 
     // 100-bit words that differ in their high limb only.
@@ -1151,6 +1217,7 @@ int main(int argc, char** argv) {
         {"tiers", testTiers},
         {"edges", testEdges},
         {"expression_signals", testExpressionSignals},
+        {"restrictions", testRestrictions},
         {"trace_reader", [&] { testTraceReader(scratch); }},
         {"ebmc", [&] { testSvaWithEbmc(scratch); }},
         {"--bench", [&] { bench(scratch); }}};

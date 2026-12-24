@@ -101,20 +101,25 @@ std::vector<Atom> ObsEquivPredicates::enumerate(const Deadline& deadline) {
     const auto& signals = traces_.signals();
     const int count = static_cast<int>(signals.size());
     const auto isWord = [&](int s) { return signals[s].width > 1; };
+    const auto comparable = [&](int a, int b) {
+        return !options_.onlyLikeWords || (isWord(a) && signals[a].width == signals[b].width);
+    };
     using Kind = Atom::Kind;
     std::vector<Atom> atoms, equalConst, sums;
 
     for (int a = 0; a < count; ++a)
         if (!isWord(a)) atoms.push_back({signals[a].isHistory ? Kind::Past : Kind::True, a, -1, {}});
     for (int a = 0; a < count; ++a)
-        if (isWord(a) || (options_.stableBits && !signals[a].isHistory)) atoms.push_back({Kind::Stable, a, -1, {}});
+        if (isWord(a) ? options_.stableWords : options_.stableBits && !signals[a].isHistory)
+            atoms.push_back({Kind::Stable, a, -1, {}});
     for (int a = 0; a < count; ++a)
         for (int b = a + 1; b < count; ++b)
-            if (isWord(a) == isWord(b) && !signals[a].isHistory && !signals[b].isHistory)
+            if (isWord(a) == isWord(b) && comparable(a, b) && !signals[a].isHistory && !signals[b].isHistory)
                 atoms.push_back({Kind::Equal, a, b, {}});
     for (int a = 0; a < count; ++a)
         for (int b = 0; b < count; ++b)
-            if (a != b && isWord(a) && isWord(b)) atoms.push_back({Kind::Less, a, b, {}});
+            if (a != b && isWord(a) && isWord(b) && comparable(a, b))
+                atoms.push_back({Kind::Less, a, b, {}});
     for (const auto& q : quantities()) {
         const auto constants =
             observe(traces_, options_, deadline, [&](std::size_t step) { return valueOf(q, step); });

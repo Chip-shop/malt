@@ -29,6 +29,7 @@
 #include "SafetyAutomaton.h"
 #include "TraceSet.h"
 
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -40,6 +41,13 @@ struct LearnerOptions {
     int maxStates = 4;
     int cubesPerGuard = 2;
     int literalsPerCube = 4;
+    // From every state there must be a way to one that rejects, other than by
+    // what all states reject. An automaton that may stop ruling anything out
+    // only tells traces apart by how they begin.
+    bool recurrent = false;
+    // If not empty, every cube that rejects reads one of these signals: those
+    // of the side that can be blamed.
+    std::vector<int> blamed;
     int timeoutMs = 0;  // for one learn(), all of it; 0 = no limit
     // Start over when there are new traces, as a new learner given all of them
     // in the same order would. Slower, but it does not matter which of them
@@ -48,6 +56,11 @@ struct LearnerOptions {
     // False: one tier of all predicates, so that cost alone decides between
     // automata with as many states.
     bool tiers = true;
+    // How many states the step to the next tier is worth. 0 puts the number of
+    // states first. With 1, an automaton that remembers one more bit comes
+    // before one that needs a constant: with few negative traces, a constant
+    // often just picks them out.
+    int tierWeight = 0;
     PredicateOptions predicates;
 };
 
@@ -88,13 +101,16 @@ public:
     void addNegativeTrace(const std::vector<Step>& steps) { traces_.add(false, steps); }
     const TraceSet& traces() const { return traces_; }
 
-    LearnResult learn();
+    // Looks only for automata with so many states in such a tier that `worth`
+    // says yes to, if given. It is asked right before each search.
+    using Worth = std::function<bool(int states, int tier)>;
+    LearnResult learn(const Worth& worth = {});
 
 private:
     // The search over one tier's predicates, with a solver of its own.
     class Tier;
 
-    void search(const Deadline& deadline, LearnResult& result);
+    void search(const Deadline& deadline, const Worth& worth, LearnResult& result);
 
     TraceSet traces_;
     LearnerOptions options_;

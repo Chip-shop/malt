@@ -32,6 +32,10 @@ struct Sva {
     // Each one the X of `assert property (@(posedge <clock>) X);`. Together
     // they fail on a trace exactly when the automaton rejects it.
     std::vector<std::string> properties;
+    // Only with `plain`: a Boolean that is true in the cycle in which the
+    // automaton rejects. It does not look at the reset. A continuous assignment
+    // may use it if no Stable predicate occurs.
+    std::string rejects;
 };
 
 Sva toSva(const std::vector<InterfaceSignal>& signals, const SafetyAutomaton& automaton,

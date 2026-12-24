@@ -43,6 +43,12 @@ struct PredicateOptions {
     // and not-stable literals. No finite state can remember a word, so wider
     // signals always have it.
     bool stableBits = false;
+    // Offer it for words. Off when the caller gives the previous values as
+    // signals of their own.
+    bool stableWords = true;
+    // Offer `a == b` and `a < b` only for words of the same width. Otherwise
+    // two bits may be equal, and any two words compared.
+    bool onlyLikeWords = false;
     bool sums = true;  // offer a + b <= constant
     // A signal with at most this many observed values may be compared for
     // equality with each of them. Bounds do not depend on this.
