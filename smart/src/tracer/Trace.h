@@ -2,7 +2,6 @@
 #include <vector>
 #include <map>
 #include <set>
-#include <mutex>
 #include "VCDFile.hpp"
 #include "VCDValue.hpp"
 #include "Value.h"
@@ -71,7 +70,6 @@ class   Trace{
 
     private:
         //variables:
-        static std::mutex VCDFileParserMutex;
 
         TraceType traceType;
 

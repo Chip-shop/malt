@@ -16,16 +16,11 @@
 #include "VCDFileParser.hpp"
 #include "VCDParser.hpp"
 
-#undef yywrap
-#define yywrap() 1
-
 #define yyterminate() return VCDParser::parser::make_END(loc)
 
-static VCDParser::location loc;
-    
 %}
 
-%option noyywrap nounput batch debug noinput
+%option reentrant noyywrap nounput batch debug noinput
 
 BRACKET_O           \[
 BRACKET_C           \]
@@ -102,6 +97,7 @@ VERSION_TEXT        {COMMENT_TEXT}
 %%
 
 %{
+    VCDParser::location& loc = driver.scan_location;
     loc.step();
 %}
 
@@ -304,7 +300,7 @@ VERSION_TEXT        {COMMENT_TEXT}
 <IN_SIMTIME>{DECIMAL_NUM} {
     BEGIN(INITIAL);
     //std::cout << yytext << std::endl;
-    return VCDParser::parser::make_TOK_DECIMAL_NUM(std::atoi(yytext),loc);
+    return VCDParser::parser::make_TOK_SIM_TIME(std::strtod(yytext, nullptr),loc);
 }
 
 {KW_DUMPALL} {
@@ -393,18 +389,24 @@ VERSION_TEXT        {COMMENT_TEXT}
 
 %%
 
-void VCDFileParser::scan_begin() {
-    yy_flex_debug = trace_scanning;
-    if(filepath.empty() || filepath == "-") {
-        yyin = stdin;
-    }
-    else if(!(yyin = fopen(filepath.c_str(), "r"))) {
+VCDParser::parser::symbol_type yylex(VCDFileParser& driver) {
+    return scanVCD(driver, driver.scanner);
+}
+
+bool VCDFileParser::scan_begin() {
+    std::FILE* in = filepath.empty() || filepath == "-" ? stdin : fopen(filepath.c_str(), "r");
+    if (in == nullptr) {
         error("Cannot open "+filepath+": "+strerror(errno));
-        exit(EXIT_FAILURE);
+        return false;
     }
+    yylex_init(&scanner);
+    yyset_debug(trace_scanning, scanner);
+    yyset_in(in, scanner);
+    return true;
 }
 
 void VCDFileParser::scan_end() {
-    fclose(yyin);
-    //std::cout <<"Bison finish parsing "<<filepath.c_str()<< "\n";
+    if (yyget_in(scanner) != stdin) fclose(yyget_in(scanner));
+    yylex_destroy(scanner);
+    scanner = nullptr;
 }

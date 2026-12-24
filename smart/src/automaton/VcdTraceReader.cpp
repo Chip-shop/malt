@@ -3,7 +3,6 @@
 #include "VCDFileParser.hpp"
 
 #include <algorithm>
-#include <mutex>
 #include <stdexcept>
 
 namespace smart {
@@ -46,8 +45,6 @@ std::vector<VCDValue*> valuesAt(const VCDSignalValues& changes, const std::vecto
 }  // namespace
 
 VcdTraceReader::VcdTraceReader(const std::string& path) {
-    static std::mutex parsing;  // the generated scanner is not reentrant
-    const std::lock_guard<std::mutex> lock(parsing);
     VCDFileParser parser;
     file_.reset(parser.parse_file(path));
     if (!file_) throw std::runtime_error("cannot parse trace " + path);

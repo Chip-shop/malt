@@ -37,9 +37,6 @@
 
 #include "VCDFileParser.hpp"
 
-//! Current time while parsing the VCD file.
-VCDTime current_time = 0;
-
 }
 
 %token                  TOK_BRACKET_O         
@@ -76,6 +73,7 @@ VCDTime current_time = 0;
 %token                  TOK_REAL_NUMBER       
 %token <std::string>    TOK_IDENTIFIER        
 %token <int>            TOK_DECIMAL_NUM       
+%token <VCDTime>        TOK_SIM_TIME
 %token                  END  0 "end of file"
 
 %start input
@@ -204,11 +202,11 @@ scope_type :
 |   TOK_KW_TASK
 ;
 
-simulation_time : TOK_HASH TOK_DECIMAL_NUM {
-    current_time =  $2;
-    if (current_time > driver.end_time)
+simulation_time : TOK_HASH TOK_SIM_TIME {
+    driver.current_time =  $2;
+    if (driver.current_time > driver.end_time)
         YYACCEPT;
-    if (current_time > driver.start_time)
+    if (driver.current_time > driver.start_time)
         driver.fh    -> add_timestamp($2);
 }
 
@@ -223,10 +221,10 @@ value_change:
 scalar_value_change:  TOK_VALUE TOK_IDENTIFIER {
 
     VCDSignalHash   hash  = $2;
-    if (current_time > driver.start_time) {
+    if (driver.current_time > driver.start_time) {
         VCDTimedValue * toadd = new VCDTimedValue();
 
-        toadd -> time   = current_time;
+        toadd -> time   = driver.current_time;
         toadd -> value  = new VCDValue($1);
 
         driver.fh -> add_signal_value(toadd, hash);
@@ -241,7 +239,7 @@ vector_value_change:
     VCDSignalHash   hash  = $2;
     VCDTimedValue * toadd = new VCDTimedValue();
     
-    toadd -> time   = current_time;
+    toadd -> time   = driver.current_time;
 
     VCDBitVector * vec = new VCDBitVector();
     VCDValue * val = new VCDValue(vec);
@@ -278,7 +276,7 @@ vector_value_change:
     VCDSignalHash   hash  = $2;
     VCDTimedValue * toadd = new VCDTimedValue();
     
-    toadd -> time   = current_time;
+    toadd -> time   = driver.current_time;
     toadd -> value  = 0;
 
     VCDReal real_value;

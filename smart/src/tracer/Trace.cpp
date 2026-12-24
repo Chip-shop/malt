@@ -114,7 +114,6 @@ const VCDSignal* findExactClockInScope(const VCDScope* scope, const std::string&
 
 }  // namespace
 
-std::mutex Trace::VCDFileParserMutex;
 
 bool Trace::isAssumeMonitorSignal(const std::string& name) {
     if (name == "__smart_assume_ok") return true;
@@ -173,7 +172,6 @@ Trace::Trace(TraceType type, std::string path, std::string root, std::string sco
 
     if (path.empty()) return;
     printDebug("Start to parse the vcd file in: " + path + "\n", 1);
-    std::lock_guard<std::mutex> lock(VCDFileParserMutex);
     VCDFileParser parser;
     std::unique_ptr<VCDFile> file(parser.parse_file(path));
     if (!file)
