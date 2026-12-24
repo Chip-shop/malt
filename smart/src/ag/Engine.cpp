@@ -637,31 +637,62 @@ Outcome Engine::run(const std::string& goalName, std::vector<Trace> simulated) {
     real_ = std::move(simulated);
     outcome_ = {};
     outcome_.interfaceSignals = static_cast<int>(interface_.signals.size());
-    if (auto real = checker_.refute({{}, goal_, {}}, options_.bound)) {
+    const auto refuted = [&](std::optional<std::string> real) {
+        if (!real) return false;
         outcome_.status = Outcome::Status::Refuted;
-        outcome_.counterexample = *real;
+        outcome_.reason.clear();
+        outcome_.counterexample = std::move(*real);
+        return true;
+    };
+    const Question whole{{}, goal_, {}};
+    const auto dead = [&](int cycles) {
+        outcome_.status = Outcome::Status::Unknown;
+        outcome_.reason = "no run of " + std::to_string(cycles) +
+                          " cycles was found that the reset and the design's assumptions allow; "
+                          "a proof would say nothing";
+    };
+    auto alive = std::async(std::launch::async, [&] { return checker_.hasRun(options_.bound); });
+    if (refuted(checker_.refute(whole, options_.bound))) return outcome_;
+    if (!alive.get().value_or(false)) {
+        dead(options_.bound);
         return outcome_;
     }
+    outcome_.run = options_.bound;
+    search();
+    // An assumption may be broken for the first time later than that.
+    for (int i = 0; i < 4 && options_.assumes && outcome_.status == Outcome::Status::Proved; ++i) {
+        const int longer = 2 * std::max(outcome_.run, 1);
+        const auto longerRun = checker_.hasRun(longer, options_.quickSeconds);
+        if (!longerRun) break;
+        if (*longerRun) outcome_.run = longer;
+        else dead(longer);
+    }
+    // The goal may just fail later than the first search went.
+    if (outcome_.status == Outcome::Status::Unknown)
+        refuted(checker_.refuteFrom(whole, 2 * std::max(options_.bound, 1)));
+    return outcome_;
+}
 
+void Engine::search() {
     std::map<std::optional<std::size_t>, std::vector<Spurious>> groups;
     while (outcome_.rounds < options_.maxRounds) {
         const auto reality = askReality(options_.bound);
         if (reality == Reality::Learned) continue;
         if (reality == Reality::Stuck) {
             outcome_.reason = "no fact of the allowed size tells a counterexample from the real traces";
-            return outcome_;
+            return;
         }
         auto all = facts();
         const auto open = proveAll(all);
         if (!open) {
             shrink(all);
-            return outcome_;
+            return;
         }
         const std::string what =
             open->fact ? "conjecture " + std::to_string(*open->fact - lemmas_.size()) : "the goal";
         if (open->proof.status == Proof::Status::Unknown) {
             outcome_.reason = "no verdict on " + what;
-            return outcome_;
+            return;
         }
         const int length = static_cast<int>(read(open->proof.counterexample).size()) + 2;
         log_(what + " fails in cycle " + std::to_string(length - 2));
@@ -670,13 +701,24 @@ Outcome Engine::run(const std::string& goalName, std::vector<Trace> simulated) {
             continue;
         std::optional<std::size_t> key;
         if (open->fact) key = *open->fact - lemmas_.size();
+        const auto before = facts();
         if (!exclude(*open, groups[key], length)) {
             outcome_.reason = "no fact of the allowed size rules out a counterexample to " + what;
-            return outcome_;
+            return;
+        }
+        const auto after = facts();
+        if (open->withinCycle &&
+            std::equal(before.begin(), before.end(), after.begin(), after.end(), [&](const Fact& x, const Fact& y) {
+                return x.output == y.output && text(interface_, x) == text(interface_, y);
+            })) {
+            // It rests on another one that rests on it, both within a cycle.
+            log_("  " + what + " is dropped");
+            open_.insert(text(interface_, conjectures_[*key].fact));
+            conjectures_.erase(conjectures_.begin() + static_cast<std::ptrdiff_t>(*key));
+            groups.clear();
         }
     }
     outcome_.reason = "too many rounds";
-    return outcome_;
 }
 
 }  // namespace ag
