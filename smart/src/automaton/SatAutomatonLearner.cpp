@@ -177,6 +177,7 @@ public:
             solver_.add({-cubes_[cubesOf(violation(0)).front()].enabled,
                          cubes_[cubesOf(0).back()].enabled});
         for (auto& off : kindOff_) off = solver_.newVariable();
+        if (options.recurrent) requireRecurrence();
     }
 
     // Take in the new predicates, and what the active traces run through. Of
@@ -276,6 +277,34 @@ private:
         std::vector<int> count;  // count[i]: more than i of the variables hold
     };
 
+    // Every state has a path of guards in use to one that rejects.
+    void requireRecurrence() {
+        const auto used = [&](int guard) { return cubes_[cubesOf(guard).front()].enabled; };
+        std::vector<int> near(states_);  // within so many steps, which grow
+        for (int q = 0; q < states_; ++q) {
+            near[q] = solver_.newVariable();
+            solver_.add({-near[q], used(states_ == 1 ? 0 : violation(q))});
+        }
+        for (int steps = 1; steps < states_; ++steps) {
+            const auto nearer = near;
+            for (int q = 0; q < states_; ++q) {
+                near[q] = solver_.newVariable();
+                std::vector<int> ways = {-near[q], nearer[q]};
+                for (int r = 0; r < states_; ++r) {
+                    if (r == q) continue;
+                    ways.push_back(solver_.newVariable());
+                    solver_.add({-ways.back(), used(edge(q, r))});
+                    solver_.add({-ways.back(), nearer[r]});
+                }
+                solver_.add(ways);
+            }
+        }
+        for (const int reached : near) solver_.add({reached});
+    }
+
+    bool isBlamed(int signal) const {
+        return std::count(options_.blamed.begin(), options_.blamed.end(), signal) != 0;
+    }
     int violation(int q) const { return 1 + q; }
     int edge(int q, int r) const { return 1 + states_ + q * states_ + r; }
     std::vector<int> cubesOf(int guard) const {
@@ -355,8 +384,9 @@ private:
             reasons.push_back(falseLiterals(tier, letter, oldCount));
         }
 
-        for (auto& cube : cubes_) {
+        for (std::size_t c = 0; c < cubes_.size(); ++c) {
             deadline.check();
+            auto& cube = cubes_[c];
             std::vector<int> added;  // what counts as a literal
             const auto addPair = [&](Atom::Kind kind) {
                 std::array<int, 2> pair{solver_.newVariable(), solver_.newVariable()};
@@ -372,11 +402,22 @@ private:
             for (int p = oldCount; p < count; ++p) {
                 if (!isBound(atoms_[p])) {
                     cube.select.push_back(addPair(atoms_[p].kind));
+                    // A cube that never holds is no way out of a state.
+                    if (options_.recurrent)
+                        solver_.add({-cube.select[p][0], -cube.select[p][1]});
                     continue;
                 }
                 cube.select.push_back({solver_.newVariable(), solver_.newVariable()});
                 for (int polarity = 0; polarity < 2; ++polarity)
                     solver_.add({-cube.select[p][polarity], cube.bounds[familyOf[p]][polarity]});
+            }
+            const int rejecting = edge(0, 0) * options_.cubesPerGuard;  // the first ones
+            if (!options_.blamed.empty() && c < static_cast<std::size_t>(rejecting)) {
+                Clause reads{-cube.enabled, -complete_};
+                for (int p = 0; p < count; ++p)
+                    if (isBlamed(atoms_[p].a) || isBlamed(atoms_[p].b))
+                        reads.insert(reads.end(), cube.select[p].begin(), cube.select[p].end());
+                solver_.add(reads);
             }
             // Chain each new bound to its neighbours, old or new.
             for (const auto& family : families_) {
@@ -762,13 +803,13 @@ SatAutomatonLearner::SatAutomatonLearner(std::vector<InterfaceSignal> signals,
 
 SatAutomatonLearner::~SatAutomatonLearner() = default;
 
-LearnResult SatAutomatonLearner::learn() {
+LearnResult SatAutomatonLearner::learn(const Worth& worth) {
     solverCalls_ = 0;
     LearnResult result;
     try {
         search(options_.timeoutMs > 0 ? Deadline(std::chrono::milliseconds(options_.timeoutMs))
                                       : Deadline(),
-               result);
+               worth, result);
     } catch (const Timeout&) {
         result.status = LearnStatus::TimedOut;
     }
@@ -776,14 +817,18 @@ LearnResult SatAutomatonLearner::learn() {
     return result;
 }
 
-void SatAutomatonLearner::search(const Deadline& deadline, LearnResult& result) {
+void SatAutomatonLearner::search(const Deadline& deadline, const Worth& worth, LearnResult& result) {
     // A tier takes in the traces when it is first asked, as most searches end
     // before the last one. It is of use if it tells the traces apart, and by
     // more than the tier before has.
     const int count = static_cast<int>(tiers_.size());
     std::vector<std::optional<bool>> useful(tiers_.size());
-    for (int states = 1; states <= options_.maxStates; ++states) {
+    const int heaviest = options_.maxStates + options_.tierWeight * (count - 1);
+    for (int weight = 1; weight <= heaviest; ++weight) {
         for (int t = 0; t < count; ++t) {
+            const int states = weight - options_.tierWeight * t;
+            if (states < 1 || states > options_.maxStates) continue;
+            if (worth && !worth(states, t)) continue;
             auto& tier = *tiers_[t];
             if (!useful[t]) {
                 const auto conflict = tier.absorbTraces(deadline);

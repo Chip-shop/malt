@@ -214,11 +214,18 @@ Sva toSva(const std::vector<InterfaceSignal>& signals, const SafetyAutomaton& le
         return condition ? started : std::string();
     };
 
+    const auto rejectsOn = [&](const std::string& given, const Cube& cube) {
+        if (!options.plain) return;
+        sva.rejects += (sva.rejects.empty() ? "(" : " || (") +
+                       (given.empty() ? "" : given + " && ") + writer.all(cube) + ")";
+    };
+
     Guard invariants = automaton.always;
     if (automaton.states == 1)  // what a single state rejects is one as well
         for (const auto& guard : automaton.violations)
             invariants.insert(invariants.end(), guard.begin(), guard.end());
     for (const auto& cube : invariants) {
+        if (options.plain) rejectsOn(startedIf(isHistory(cube)), cube);
         if (isHistory(cube) && !options.plain)
             sva.properties.push_back(writer.property("##1 " + writer.forbidBoolean(cube)));
         else
@@ -247,6 +254,7 @@ Sva toSva(const std::vector<InterfaceSignal>& signals, const SafetyAutomaton& le
                 std::string given = state + " == " + value(q);
                 if (const auto guard = startedIf(q == 0 && isHistory(cube)); !guard.empty())
                     given += " && " + guard;
+                rejectsOn(given, cube);
                 sva.properties.push_back(writer.property(writer.forbid(given, cube)));
             }
             std::string arm;
@@ -273,6 +281,7 @@ Sva toSva(const std::vector<InterfaceSignal>& signals, const SafetyAutomaton& le
         }
     }
 
+    if (options.plain && sva.rejects.empty()) sva.rejects = "1'b0";
     if (!monitor && !needsStarted) return sva;
     std::ostringstream os;
     if (monitor)
