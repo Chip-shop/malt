@@ -43,9 +43,11 @@ std::vector<automaton::InterfaceSignal> automatonSignals(const Interface& interf
                                                          const std::vector<int>& alphabet) {
     std::vector<automaton::InterfaceSignal> signals;
     for (const int i : alphabet)
-        signals.push_back({interface.signals[i].name, interface.signals[i].width});
+        signals.push_back({interface.signals[i].name, interface.signals[i].width,
+                           interface.signals[i].isSigned});
     for (const int i : alphabet)
-        signals.push_back({"$past(" + interface.signals[i].name + ")", interface.signals[i].width});
+        signals.push_back({"$past(" + interface.signals[i].name + ")", interface.signals[i].width,
+                           interface.signals[i].isSigned});
     return signals;
 }
 
@@ -114,7 +116,9 @@ std::string monitorSource(const Design& design, const Interface& interface,
     }
 
     const auto contract = conjunction(now);
-    if (assume) {
+    if (assume && facts.empty()) {
+        // Nothing: EBMC's IC3 gives up on some designs with an assumption that is just true.
+    } else if (assume) {
         os << "  " << kContractName << ": assume property (@(posedge clk) " << contract << ");\n";
     } else {
         os << "  reg held = 1'b1;  // the facts, up to the previous cycle\n"

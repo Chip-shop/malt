@@ -28,6 +28,7 @@ struct Signal {
     int width = 1;
     int lsb = 0;
     bool output = false;
+    bool isSigned = false;  // as the port declares it; the values here never are
 };
 
 struct Interface {

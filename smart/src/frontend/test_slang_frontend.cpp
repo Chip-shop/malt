@@ -503,7 +503,8 @@ module src(input clk, output logic v, output logic [7:0] w);
   assign v = clk; assign w = '0;
 endmodule
 module dst #(parameter type T = logic)(input clk, input logic v, input T [1:0] t,
-    input logic [0:1][3:0] a, input logic x, output logic r, output logic [1:0] two);
+    input logic [0:1][3:0] a, input logic x, output logic r, output logic [1:0] two,
+    input logic signed [3:0] low);
   assign r = v ^ x; assign two = '0;
 endmodule
 module duo(input clk, input logic x, output logic r);
@@ -518,7 +519,7 @@ module duo(input clk, input logic x, output logic r);
   assign vv = both;
   assign sel = v0;
   assign xx = x;
-  dst #(.T(beat_t)) d(.clk, .v(vv), .t({kept, w1}), .a(w0), .x(xx), .r(r), .two());
+  dst #(.T(beat_t)) d(.clk, .v(vv), .t({kept, w1}), .a(w0), .x(xx), .r(r), .two(), .low('0));
 endmodule
 )sv";
     FrontendOptions options;
@@ -526,8 +527,8 @@ endmodule
     std::vector<ElaboratedInstance> instances;
     (void)parseModuleFile(file.string(), "duo", options, &instances);
     const auto* dst = findInstance(instances, "d");
-    check(dst != nullptr && dst->ports.size() == 7, "every port of an instance is listed");
-    if (dst == nullptr || dst->ports.size() != 7) return;
+    check(dst != nullptr && dst->ports.size() == 8, "every port of an instance is listed");
+    if (dst == nullptr || dst->ports.size() != 8) return;
     const auto slices = [&](int port) {
         std::string text;
         for (const auto& s : dst->ports[port].slices)
@@ -543,6 +544,8 @@ endmodule
     check(slices(2) == "[0].data:7@0 [0].last:1@7 [1].data:7@8 [1].last:1@15 ",
           "an array of structs is split into its fields: " + slices(2));
     check(slices(3) == "[1]:4@0 [0]:4@4 ", "an ascending range counts from its low end: " + slices(3));
+    check(dst->ports[7].slices.front().isSigned && !dst->ports[3].slices.front().isSigned,
+          "a slice knows whether its type is signed");
     check(slices(6) == "[0]:1@0 [1]:1@1 ", "two bits are two flags: " + slices(6));
     check(drivers(1) == "gen.s1 s0 " && drivers(2) == "gen.s1 s0 " && drivers(3) == "s0 ",
           "drivers are found through assignments, initializers and conditions: " + drivers(1) + "/ " +
