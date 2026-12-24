@@ -52,15 +52,26 @@ public:
     struct Properties {
         std::vector<std::string> asserted, assumed;
     };
+    // Cover properties are left out. Throws std::runtime_error if none is asserted.
     Properties properties();
+    static Properties parseProperties(const std::string& output);  // of EBMC
+
+    // Whether the design has a run of so many more cycles after the first one. If
+    // its reset or its assumptions allow none, everything can be proved of it.
+    // Nothing when out of time.
+    std::optional<bool> hasRun(int cycles, int seconds = 0);
 
     // The shortest counterexample that ends at most `bound` cycles after the
     // first one, which is in reset. Throws std::runtime_error when EBMC gives
     // no verdict other than for lack of time.
-    std::optional<std::string> refute(const Question& question, int bound);
+    std::optional<std::string> refute(const Question& question, int bound, int seconds = 0);
+
+    // The same, in up to 5 searches, each twice as deep as the one before. The time
+    // limit is for all of them.
+    std::optional<std::string> refuteFrom(const Question& question, int bound);
 
     // Races a search for counterexamples up to `bound` against k-induction and
-    // IC3. A counterexample is as short as possible. `seconds`: another limit.
+    // IC3. A counterexample is as short as possible. `seconds`: another time limit.
     Proof prove(const Question& question, int bound, int seconds = 0);
 
     const Design& design() const { return design_; }

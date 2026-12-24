@@ -84,11 +84,28 @@ void testContract() {
     check(contains(given, "contract: assume property (@(posedge clk) f0 && f1);") &&
               !contains(given, "assert") && contains(given, "s1 == {64'd1, 64'd5}"),
           "for the goal the facts are assumed, and frozen signals pinned");
+    check(!contains(monitorSource(design, interface, {}, true), "assume"),
+          "without facts nothing is assumed");
     const auto task = certificate(design, interface, facts, "/w/contract.sv", "top.m.p", 2);
     check(contains(task, "goal top.m.p\n") &&
               contains(task, "mode kind\ndepth 2\nuse contract\ncut m.v\ncut m.d\n") &&
               contains(task, "use fact0 fact1\ncut m.r\ncut m.v\ncut m.d\n"),
           "the Crisp task cuts the inputs for the goal and all ports for the contract");
+}
+
+// The lines EBMC prints for each property.
+void testProperties() {
+    const auto found = ModelChecker::parseProperties(
+        "Parsing\n[t.u.a] always (t.u.x): PROVED up to bound 0\n[t.u.c] cover (t.u.x): PROVED\n"
+        "[t.m] always !(t.y): ASSUMED\n");
+    check(found.asserted == std::vector<std::string>{"t.u.a"} &&
+              found.assumed == std::vector<std::string>{"t.m"},
+          "a cover property is no goal");
+    bool refused = false;
+    try {
+        ModelChecker::parseProperties("[t.u.c] cover (t.u.x): PROVED up to bound 0\n");
+    } catch (const std::runtime_error&) { refused = true; }
+    check(refused, "a design that only covers has nothing to prove");
 }
 
 struct Run {
@@ -97,10 +114,12 @@ struct Run {
 };
 
 Run prove(const std::string& file, const std::string& top, const std::string& child,
-          const std::string& work, const std::string& define) {
+          const std::string& work, const std::string& define,
+          const std::vector<std::string>& more) {
     std::vector<std::string> words = {"smart", file, "--top", top, "--ag", "--module", child,
                                       "--workdir", work, "-q", "--jobs", "8",
                                       "--define", define};
+    words.insert(words.end(), more.begin(), more.end());
     std::vector<char*> arguments;
     for (auto& word : words) arguments.push_back(word.data());
     pipeline::Options options;
@@ -114,11 +133,21 @@ void testProofs(const std::string& fixtures, const std::string& work) {
     const auto start = [&](const std::string& name, const std::string& child,
                            const std::string& define = "PATIENT") {
         return std::async(std::launch::async, prove, fixtures + "/" + name + ".sv", name + "_top",
-                          child, work + "/" + name + "-" + define, define);
+                          child, work + "/" + name + "-" + define, define,
+                          std::vector<std::string>());
     };
     auto handshake = start("handshake", "u_consumer"), dma = start("dma", "u_dma"),
          loop = start("loop", "u_a"), broken = start("handshake", "u_consumer", "HASTY"),
          trusting = start("handshake", "u_consumer", "TRUSTING");
+    const auto verdict = [&](const std::string& name, const std::vector<std::string>& more = {}) {
+        return std::async(std::launch::async, prove, fixtures + "/verdicts.sv", name + "_top", "u",
+                          work + "/" + name, "UNUSED", more);
+    };
+    auto signedReset = verdict("signedreset"), vacuous = verdict("broken"),
+         overdue = verdict("overdue"),
+         covered = verdict("covered"), late = verdict("late"),
+         instant = verdict("covered", {"--bound", "0", "--workdir", work + "/instant"}),
+         blind = verdict("covered", {"--traces", "0", "--workdir", work + "/blind"});
     const auto proved = [](const Run& run, std::size_t facts) {
         return run.code == pipeline::ExitCode::Success &&
                run.outcome.status == Outcome::Status::Proved && run.outcome.facts.size() == facts;
@@ -151,6 +180,18 @@ void testProofs(const std::string& fixtures, const std::string& work) {
     run = broken.get();
     check(run.code == pipeline::ExitCode::Failure && run.outcome.status == Outcome::Status::Refuted,
           "no contract for what the whole design violates");
+
+    const auto refuted = [](const Run& run) { return run.outcome.status == Outcome::Status::Refuted; };
+    check(refuted(signedReset.get()), "an active-high reset may be a signed bit");
+    for (auto* contradicted : {&vacuous, &overdue}) {
+        run = contradicted->get();
+        check(run.outcome.status == Outcome::Status::Unknown && contains(run.outcome.reason, "no run"),
+              "assumptions that the design contradicts, early or late, prove nothing");
+    }
+    check(refuted(covered.get()), "a cover property beside the goal is not taken for it");
+    check(refuted(late.get()), "a goal that fails later than the first search goes is refuted");
+    check(refuted(instant.get()), "a first search of no cycles ends");
+    check(blind.get().code == pipeline::ExitCode::UserError, "without simulation there is nothing to learn from");
 }
 
 }  // namespace
@@ -158,6 +199,7 @@ void testProofs(const std::string& fixtures, const std::string& work) {
 int main(int argc, char** argv) {
     if (argc == 1) {
         testContract();
+        testProperties();
     } else {
         if (!ModelChecker::supportsCuts(helper::ebmcExecutable())) {
             std::cout << "skipped: " << helper::ebmcExecutable() << " has no --cutpoint\n";

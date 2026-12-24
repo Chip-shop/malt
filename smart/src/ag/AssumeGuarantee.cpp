@@ -175,6 +175,7 @@ std::string report(const Design& design, const Interface& interface, const std::
         os << "\n**Not proved here:** the design itself assumes the following, and the "
               "result holds only if that is right.\n\n";
         for (const auto& name : outcome.assumed) os << "- " << name << "\n";
+        if (proved) os << "\nThe design has a run of " << outcome.run << " cycles in which all of it holds.\n";
     }
     if (proved && outcome.facts.empty()) os << "\nThe child needs no contract.\n";
     if (proved && !outcome.facts.empty()) {
@@ -201,7 +202,7 @@ std::string report(const Design& design, const Interface& interface, const std::
               "up to the previous cycle and, in the current one, those of a larger hop.\n"
               "3. Given the contract, the child alone satisfies the goal ("
            << engineName(outcome.goalDepth) << ").\n"
-              "4. Without any one of the facts, step 2 or 3 fails.\n";
+              "4. Without any one of the facts, step 2 or 3 could not be done.\n";
     }
 
     os << "\n## Search\n\n| | |\n|---|---|\n| signals of the interface | "
@@ -284,6 +285,8 @@ ExitCode run(const pipeline::Options& options, Outcome& outcome) {
     simgen::HarnessOptions harness;
     harness.cycles = given("cycles", 100);
     harness.traces = given("traces", 30);
+    if (harness.traces < 1 || harness.cycles < 1)
+        throw UserError("--ag learns from simulation: --traces and --cycles must be positive");
     harness.seed = static_cast<unsigned>(options.getInt("seed"));
     harness.clock = design.clock;
     harness.reset = reset;
@@ -323,7 +326,8 @@ ExitCode run(const pipeline::Options& options, Outcome& outcome) {
         if (port.isInput && keepsDriver(readers, design, net, port.width)) continue;
         for (const auto& slice : port.slices)
             interface.signals.push_back(
-                {port.name, port.name + slice.select, slice.width, slice.lsb, !port.isInput});
+                {port.name, port.name + slice.select, slice.width, slice.lsb, !port.isInput,
+                 slice.isSigned});
         if (localise) upstream.insert(upstream.end(), port.drivers.begin(), port.drivers.end());
     }
     std::sort(upstream.begin(), upstream.end());
@@ -350,6 +354,7 @@ ExitCode run(const pipeline::Options& options, Outcome& outcome) {
     EngineOptions engineOptions;
     engineOptions.bound = given("bound", engineOptions.bound);
     engineOptions.jobs = jobs;
+    engineOptions.assumes = !properties.assumed.empty();
     Engine engine(checker, interface,
                   foreignOutputs(instances, design.top, child, upstream), engineOptions, say);
     outcome = engine.run(goal, traces);

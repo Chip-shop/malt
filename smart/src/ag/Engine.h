@@ -43,6 +43,7 @@ struct EngineOptions {
     int jobs = 1;          // threads to learn a fact, and questions to EBMC
     int maxAlphabet = 4;  // signals in one fact
     int maxSize = 26;     // of a fact's description; see Engine::size
+    bool assumes = false;  // whether the design has assumptions of its own
     automaton::LearnerOptions learner;
 
     EngineOptions() {
@@ -65,6 +66,7 @@ struct Outcome {
     std::string counterexample;  // when Refuted
     std::vector<std::string> assumed;  // by the design itself, and not proved
     std::vector<Fact> facts;  // when Proved; it fails without any one of them
+    int run = 0;              // cycles for which the design's assumptions can hold
     int goalDepth = 0;        // of the goal's k-induction; 0: IC3
 
     int interfaceSignals = 0;
@@ -86,6 +88,8 @@ public:
     Outcome run(const std::string& goal, std::vector<Trace> simulated);
 
 private:
+    void search();  // for a contract; the outcome is Proved or Unknown
+
     // A counterexample that the whole design does not have, with the signals that
     // had to be cut for it.
     struct Spurious {
