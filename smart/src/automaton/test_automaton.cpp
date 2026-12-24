@@ -566,6 +566,32 @@ void testCanonicalStates() {
     check(sound == rounds, "canonical states: every automaton separates its traces");
 }
 
+// A negative trace that names the cycle in which it goes wrong.
+void testBadCycle() {
+    const Signals signals{{"a"}, {"b"}};
+    const Trace trace{{1, 0}, {0, 1}, {1, 1}};
+    for (std::size_t bad = 0; bad < 3; ++bad) {
+        SatAutomatonLearner learner(signals);
+        learner.addPositiveTrace({{0, 0}});
+        learner.addNegativeTrace(trace, bad);
+        const auto result = learner.learn();
+        check(result.status == LearnStatus::Separated && result.automaton.states == 1 &&
+                  result.automaton.firstViolation(TraceSet(signals), trace) == bad,
+              "a trace said to go wrong in cycle " + std::to_string(bad) + " is rejected there");
+    }
+    // Fine until its last cycle, so no other trace can go wrong earlier.
+    SatAutomatonLearner learner(signals);
+    learner.addNegativeTrace(trace, 2);
+    learner.addNegativeTrace({trace[0]});
+    const auto result = learner.learn();
+    check(result.status == LearnStatus::Indistinguishable &&
+              result.conflict == std::make_pair(std::size_t{0}, std::size_t{1}),
+          "a trace that goes wrong before another may is reported with that one");
+    bool refused = false;
+    try { learner.addNegativeTrace(trace, 3); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && learner.traces().traces().size() == 2, "a cycle the trace does not have is refused");
+}
+
 // Predicates that a shortcut in choosing them once lost.
 void testVocabulary() {
     LearnerOptions one;
@@ -1299,6 +1325,7 @@ int main(int argc, char** argv) {
         {"cegis_new_values", testCegisWithNewValues},
         {"brute_force", testMinimalityByBruteForce},
         {"canonical_states", testCanonicalStates},
+        {"bad_cycle", testBadCycle},
         {"vocabulary", testVocabulary},
         {"batches", testBatches},
         {"tiers", testTiers},
