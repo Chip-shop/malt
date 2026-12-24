@@ -61,6 +61,9 @@ struct LearnerOptions {
     // before one that needs a constant: with few negative traces, a constant
     // often just picks them out.
     int tierWeight = 0;
+    // Search only one of the automata that differ in the names of their states.
+    // Loses nothing; off for tests that show so.
+    bool canonicalStates = true;
     PredicateOptions predicates;
 };
 

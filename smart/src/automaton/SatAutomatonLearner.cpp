@@ -160,6 +160,13 @@ private:
 // later. What the traces demand is assumed, not asserted: that a positive
 // trace's last node is not dead, and that a negative one's is. Only the active
 // traces are encoded.
+//
+// Renaming the states other than 0 gives (states - 1)! copies of an automaton,
+// of which a canonical one is asked for: numbered as a breadth-first search
+// from state 0 finds the states, taking letters in the order of their slots.
+// But a state's number also decides which of two edges wins, and a cheapest
+// automaton may depend on that. Which state goes before which is therefore a
+// choice of its own, `swapped`, and automaton() numbers the states by it.
 class SatAutomatonLearner::Tier::Encoding {
 public:
     // Counts its solver calls in `solverCalls`.
@@ -180,6 +187,9 @@ public:
                          cubes_[cubesOf(0).back()].enabled});
         for (auto& off : kindOff_) off = solver_.newVariable();
         if (options.recurrent) requireRecurrence();
+        // Fewer states are refuted, so every state is reached, unless it is there
+        // for the sake of recurrence.
+        if (options.canonicalStates && !options.recurrent && states > 2) numberStates();
     }
 
     // Take in the new predicates, and what the active traces run through. Of
@@ -201,6 +211,7 @@ public:
             demands_.push_back(tier.traces_.traces()[t].positive ? -dead : dead);
         }
         if (states_ == 1) orderCubes(tier);
+        if (!swapped_.empty()) closeRows();
         std::sort(demands_.begin(), demands_.end());
         demands_.erase(std::unique(demands_.begin(), demands_.end()), demands_.end());
     }
@@ -264,8 +275,8 @@ public:
         result.violations.resize(states_);
         result.edges.assign(states_, std::vector<Guard>(states_));
         for (int q = 0; q < states_; ++q) {
-            result.violations[q] = guard(violation(q));
-            for (int r = 0; r < states_; ++r) result.edges[q][r] = guard(edge(q, r));
+            result.violations[rank_[q]] = guard(violation(q));
+            for (int r = 0; r < states_; ++r) result.edges[rank_[q]][rank_[r]] = guard(edge(q, r));
         }
         return result;
     }
@@ -305,6 +316,66 @@ private:
             }
         }
         for (const int reached : near) solver_.add({reached});
+    }
+
+    int pairOf(int q, int r) const { return q * states_ + r; }
+
+    // The variables for a canonical numbering, and what holds for any letters.
+    // Reading next[q][letter] row by row, state r + 1 may not occur before r has,
+    // and row r not begin before.
+    void numberStates() {
+        const auto pairs = static_cast<std::size_t>(states_ * states_);
+        swapped_.resize(pairs);
+        inRow_.resize(pairs);
+        soFar_.resize(pairs);
+        before_.resize(pairs);
+        for (int q = 1; q < states_; ++q)
+            for (int r = q + 1; r < states_; ++r) swapped_[pairOf(q, r)] = solver_.newVariable();
+        for (int q = 1; q < states_; ++q)  // no cycles
+            for (int r = q + 1; r < states_; ++r)
+                for (int s = r + 1; s < states_; ++s)
+                    for (const int sign : {1, -1})
+                        solver_.add({sign * swapped_[pairOf(q, r)], sign * swapped_[pairOf(r, s)],
+                                     -sign * swapped_[pairOf(q, s)]});
+        for (int q = 0; q < states_; ++q) {
+            for (int r = 1; r < states_; ++r) {
+                inRow_[pairOf(q, r)] = solver_.newVariable();
+                before_[pairOf(q, r)] = solver_.newVariable();  // in a row above q
+                Clause above{-before_[pairOf(q, r)]};
+                for (int p = 0; p < q; ++p) above.push_back(inRow_[pairOf(p, r)]);
+                solver_.add(above);
+            }
+            if (q > 0) solver_.add({before_[pairOf(q, q)]});
+        }
+    }
+
+    // The rows go on with one more letter.
+    void extendRows(std::size_t slot) {
+        for (int q = 0; q < states_; ++q) {
+            const auto& next = next_[slot * states_ + q];
+            for (int r = 2; r < states_; ++r) {
+                Clause clause{-next[r], before_[pairOf(q, r - 1)]};
+                if (slot > 0) clause.push_back(soFar_[pairOf(q, r - 1)]);
+                solver_.add(clause);
+            }
+            for (int r = 1; r < states_; ++r) {
+                const int now = solver_.newVariable();
+                Clause clause{-now, next[r]};
+                if (slot > 0) clause.push_back(soFar_[pairOf(q, r)]);
+                solver_.add(clause);
+                soFar_[pairOf(q, r)] = now;
+            }
+        }
+    }
+
+    // What a row has is what it has by now, until there are more letters.
+    void closeRows() {
+        if (closedAt_ == letters_.size()) return;
+        closedAt_ = letters_.size();
+        closed_ = solver_.newVariable();
+        for (int q = 0; q < states_; ++q)
+            for (int r = 1; r < states_; ++r)
+                solver_.add({-closed_, -inRow_[pairOf(q, r)], soFar_[pairOf(q, r)]});
     }
 
     bool isBlamed(int signal) const {
@@ -470,29 +541,40 @@ private:
         const int dead = states_;
         for (int q = 0; q < states_; ++q) {
             const auto next = oneOf(states_ + 1);
-            // reached by exactly the letters some cube of these guards fires on
-            const auto define = [&](std::vector<int> guards, int target, Clause unless) {
+            // Reached only by letters some cube of these guards fires on. Then the
+            // state does not stay, nor go where the edge loses to this one.
+            const auto define = [&](std::vector<int> guards, int target) {
                 Clause some{-next[target]};
                 for (const int guard : guards) {
                     for (const int c : cubesOf(guard)) {
-                        Clause clause = unless;
-                        clause.push_back(-cubes_[c].fires[slot]);
-                        clause.push_back(next[target]);
-                        solver_.add(clause);
-                        some.push_back(cubes_[c].fires[slot]);
+                        const int fires = cubes_[c].fires[slot];
+                        some.push_back(fires);
+                        if (target == dead) solver_.add({-fires, next[dead]});
+                        else solver_.add({-fires, -next[q]});
+                        for (int r = 0; target != dead && r < states_; ++r) {
+                            if (r == q || r == target) continue;
+                            Clause clause{-fires, -next[r]};
+                            if (wins(r, target, clause)) solver_.add(clause);
+                        }
                     }
                 }
                 solver_.add(some);
             };
-            define({0, violation(q)}, dead, {});
-            Clause earlier{next[dead]};
-            for (int r = 0; r < states_; ++r) {
-                if (r == q) continue;
-                define({edge(q, r)}, r, earlier);
-                earlier.push_back(next[r]);
-            }
+            define({0, violation(q)}, dead);
+            for (int r = 0; r < states_; ++r)
+                if (r != q) define({edge(q, r)}, r);
             next_.push_back(next);
         }
+        if (!swapped_.empty()) extendRows(slot);
+    }
+
+    // Adds to the clause that the edge to q wins over the one to r. False if it
+    // always does.
+    bool wins(int q, int r, Clause& clause) const {
+        const int low = std::min(q, r), high = std::max(q, r);
+        if (swapped_.empty() || low == 0) return q > r;
+        clause.push_back(q < r ? -swapped_[pairOf(low, high)] : swapped_[pairOf(low, high)]);
+        return true;
     }
 
     void addNode(const Tier& tier, int index) {
@@ -581,10 +663,20 @@ private:
     Solver::Answer solve(std::vector<int> assumptions, const Deadline& deadline,
                          int conflicts = 0) {
         assumptions.push_back(complete_);
+        if (closed_ != 0) assumptions.push_back(closed_);
         assumptions.insert(assumptions.end(), demands_.begin(), demands_.end());
         ++solverCalls_;
         const auto answer = solver_.solve(assumptions, deadline, conflicts);
         if (answer != Solver::Answer::Yes) return answer;
+        rank_.assign(states_, 0);
+        for (int q = 0; q < states_; ++q) {
+            for (int r = 0; r < states_; ++r) {
+                if (r == q) continue;
+                const int low = std::min(q, r), high = std::max(q, r);
+                const bool swapped = !swapped_.empty() && low > 0 && solver_.value(swapped_[pairOf(low, high)]);
+                rank_[q] += (r < q) != swapped;
+            }
+        }
         model_.assign(cubes_.size(), {});
         for (std::size_t c = 0; c < cubes_.size(); ++c) {
             model_[c].first = solver_.value(cubes_[c].enabled);
@@ -635,8 +727,17 @@ private:
     std::vector<int> demands_;
     std::vector<int> costs_;
 
+    // For a canonical numbering, and empty without: by pair of states q and r.
+    std::vector<int> swapped_;  // q < r, but the edge to r wins
+    std::vector<int> inRow_;    // some letter leads from q to r
+    std::vector<int> soFar_;    // one of those so far does
+    std::vector<int> before_;   // some letter leads to r from a state below q
+    int closed_ = 0;            // assume it: there are no letters but those so far
+    std::size_t closedAt_ = 0;
+
     // Per cube: whether it is used, and its literals.
     std::vector<std::pair<bool, std::vector<std::pair<int, bool>>>> model_;
+    std::vector<int> rank_;  // per state: its number in the automaton
     int minCost_ = 0;
     int& solverCalls_;
 };
