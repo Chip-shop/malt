@@ -6,6 +6,8 @@
 // them equal, and stay one whatever traces come. The grammar knows operators
 // and sizes, no protocol; bounds come from the traces' values.
 //
+// LazyLearner does without all of them being in the e-graph.
+//
 // A learner takes predicates as 1-bit signals named by their expression, and so
 // prints them as they are, see learn().
 
@@ -136,6 +138,58 @@ struct PoolResult {
 // predicates, chosen for these traces. Refreshes the pool.
 PoolResult learn(SvaPredicatePool& pool, const automaton::TraceSet& traces,
                  const automaton::LearnerOptions& options = {}, std::size_t most = 16);
+
+struct LazyOptions {
+    // As in PoolOptions, but a sum takes no constants, and any number of words.
+    std::vector<PoolOptions::Production> words = {{AddWide, {}}, {BitAnd, {1, 3, 7}}};
+    int junctionSize = 4;
+    // Of `guard |-> predicate`: signals, constants and operators, also `|->`.
+    int clauseSize = 13;
+    // Comparisons of a predicate with a guard, for each size. About 20 ns each.
+    std::size_t budget = 5000000;
+    SaturationLimits limits{30, 5000};
+};
+
+// Learns what learn() does, but the e-graph sees only the predicates that are
+// used. All others are compared by their values on the traces, 64 cycles at a
+// time, and forgotten.
+//
+// Clauses `guard |-> predicate` that hold in the positive traces are looked at by
+// size, a guard being made of 1-bit signals, of this cycle or the previous one. The
+// search ends as soon as no larger clause can be part of a smaller rule. If no few
+// clauses rule out all negative traces, SatAutomatonLearner looks for an automaton:
+// over the 1-bit signals, then also over the words and the best clauses' parts.
+//
+// Constants come from the positive traces: the bounds of a word, the bits of it that
+// never change, and the difference of two words that never does.
+class LazyLearner {
+public:
+    explicit LazyLearner(std::vector<automaton::InterfaceSignal> signals, LazyOptions options = {});
+
+    // The traces of the call before must be among these, and the options the same. A
+    // rule that still separates them is then still a smallest one, and is kept.
+    PoolResult learn(const automaton::TraceSet& traces, const automaton::LearnerOptions& options = {},
+                     std::size_t most = 16);
+
+    // The predicates of all rules so far, and those the automaton learner was given,
+    // for good: one for each e-class, whatever traces come.
+    const SvaPredicatePool& pool() const { return pool_; }
+
+    struct Census {
+        int size = 0;               // of the largest clauses looked at
+        std::uint64_t compared = 0;  // predicates with guards
+        std::size_t clauses = 0;    // kept: none as small rules out as much
+        bool complete = true;       // whether the budget sufficed
+    };
+    const Census& census() const { return census_; }  // of the last search
+
+private:
+    LazyOptions options_;
+    SvaPredicatePool pool_;
+    std::vector<int> chosen_;  // the predicates last_ has as signals
+    PoolResult last_;
+    Census census_;
+};
 
 }  // namespace egraph
 }  // namespace smart
