@@ -883,6 +883,188 @@ void testInsert() {
           "a negation is one also in a full e-graph");
 }
 
+// --- without an e-graph of everything -------------------------------------------------------
+
+Problem sumAtMostSum() {
+    return {"sum at most a sum", {{"a", 8}, {"b", 8}, {"c", 8}, {"d", 8}}, [](Random& random, const Trace&, bool keep) {
+                for (;;) {
+                    const Step step{random.below(256), random.below(256), random.below(256), random.below(256)};
+                    const auto left = step[0] + step[1], right = step[2] + step[3];
+                    // Mostly near the limit.
+                    if ((left <= right) == keep && (random.below(8) == 0 || left + 9 > right) && left < right + 9) return step;
+                }
+            }};
+}
+
+// Fixed bits anywhere in a word of any width. No constant of it is in the grammar.
+Problem fixedBits(int width, Data mask, Data value) {
+    return {"fixed bits of " + std::to_string(width), {{"en"}, {"op", width}},
+            [=](Random& random, const Trace&, bool keep) {
+                Step step{random.below(2)};
+                for (std::size_t limb = 0; limb < mask.size(); ++limb) {
+                    const int bits = std::min(64, width - 64 * static_cast<int>(limb));
+                    step.push_back((random.engine() & ones(bits)[0] & ~mask[limb]) | value[limb]);
+                }
+                if (!keep) {
+                    const int bit = random.upTo(width - 1);
+                    if ((mask[static_cast<std::size_t>(bit / 64)] >> (bit % 64) & 1) == 0) return Step{};
+                    step[1 + static_cast<std::size_t>(bit / 64)] ^= std::uint64_t{1} << (bit % 64);
+                }
+                return step;
+            }};
+}
+
+Problem offsetBy(std::uint64_t k) {
+    return {"offset", {{"x", 8}, {"y", 9}}, [k](Random& random, const Trace&, bool keep) {
+                const auto x = random.below(256);
+                return Step{x, x + k + (keep ? 0 : 1 + random.below(20))};
+            }};
+}
+
+// Two states: nothing may go after an error until it is cleared. The word is noise.
+Problem blocked() {
+    return {"blocked by an error", {{"err"}, {"clr"}, {"go"}, {"tag", 8}}, [](Random& random, const Trace& before, bool keep) {
+                bool stopped = false;
+                for (const auto& step : before) stopped = step[0] != 0 || (stopped && step[1] == 0);
+                if (!stopped && !keep) return Step{};
+                return Step{random.below(6) == 0, random.below(5) == 0, stopped ? !keep : random.below(2), random.below(256)};
+            }};
+}
+
+bool separates(const PoolResult& learned, const SvaPredicatePool& pool, const TraceSet& traces) {
+    if (learned.result.status != LearnStatus::Separated) return false;
+    std::vector<int> chosen;
+    for (std::size_t s = traces.signals().size(); s < learned.signals.size(); ++s)
+        for (std::size_t p = 0; p < pool.predicates().size(); ++p)
+            if (pool.predicates()[p].text == learned.signals[s].name) chosen.push_back(static_cast<int>(p));
+    const TraceSet layout(learned.signals);
+    return std::all_of(traces.traces().begin(), traces.traces().end(), [&](const TraceSet::Trace& trace) {
+        const auto steps = pool.extend(traces.steps(trace), chosen);
+        return learned.result.automaton.firstViolation(layout, steps).has_value() != trace.positive;
+    });
+}
+
+std::string written(const PoolResult& learned) {
+    if (learned.result.status != LearnStatus::Separated) return "nothing";
+    std::string text;
+    for (const auto& property : smart::automaton::toSva(learned.signals, learned.result.automaton).properties)
+        text += (text.empty() ? "" : "; ") + property;
+    return text;
+}
+
+void testLazy() {
+    const std::vector<std::pair<Problem, std::string>> problems = {
+        {sumAtMostSum(), "({1'd0, a} + b <= c + d)"},
+        {fixedBits(8, {0x64}, {0x24}), "((op & 8'd100) == 8'd36)"},
+        {fixedBits(32, {3}, {0}), "((op & 32'd3) == 32'd0)"},
+        {fixedBits(70, {0xf0f, 0x21}, {0x505, 0x20}),
+         "((op & 70'h210000000000000f0f) == 70'h200000000000000505)"},
+        {offsetBy(37), "(y == x + 9'd37)"},
+        {sumOfFour(), "(len0 + len1 + len2 + len3 <= 10'd192)"},
+        {aligned(), "(valid) |-> (((addr & 32'd3) == 32'd0))"},
+        {credits(), "(used + free == 6'd16)"},
+        {counter(), "##1 ((count == $past(count + 7'd1)))"},
+        {monotonic(), "##1 (($past(cnt) <= cnt))"},
+        {stableUntilReady(), "##1 (!($past(valid && !ready)) || valid); "
+                             "##1 (!($past(valid && !ready)) || ($stable(data)))"},
+        {grantAfterRequest(), "##1 (!($past(req)) || gnt)"}};
+    for (const auto& [problem, wanted] : problems) {
+        LazyLearner learner(problem.signals);
+        const auto traces = problem.traces(5);
+        const auto learned = learner.learn(traces);
+        const auto text = written(learned);
+        check(text == wanted && separates(learned, learner.pool(), traces),
+              "lazily, " + problem.name + ": " + text + (text == wanted ? "" : ", not " + wanted) + ", e-graph of " +
+                  std::to_string(learner.pool().graph().nodeCount()) + " nodes");
+    }
+    LazyLearner learner(blocked().signals);
+    const auto traces = blocked().traces(5);
+    const auto learned = learner.learn(traces);
+    check(learned.result.automaton.states == 2 && separates(learned, learner.pool(), traces),
+          "lazily, " + blocked().name + ": an automaton of 2 states: " + written(learned));
+}
+
+// Whatever the traces, what is learned separates them: the values it was chosen by
+// are those of the expressions it is made of.
+void testLazyOnAnyTraces() {
+    Random random(12);
+    int solved = 0, wrong = 0;
+    constexpr int kSets = 100;
+    for (int i = 0; i < kSets; ++i) {
+        Signals signals;
+        for (int s = 0, count = 2 + random.upTo(3); s < count; ++s)
+            signals.push_back({"s" + std::to_string(s), std::vector<int>{1, 1, 3, 8, 32, 64, 70}[random.below(7)]});
+        LazyOptions options;
+        options.words = {{AddWide, {}}, {BitAnd, {3}}, {BitOr, {}}, {BitXor, {}}, {Add, {1}}, {BitNot, {}}, {Slice, {}}};
+        options.clauseSize = 8;
+        options.budget = 20000;
+        if (i % 2 == 0) options.limits.nodes = 1;  // so that no rule is applied
+        TraceSet traces(signals);
+        const auto shortest = 1 + random.below(3) * 60;  // some of several blocks
+        for (int t = 0, count = 2 + random.upTo(8); t < count; ++t)
+            traces.add(t % 2 == 0, randomTrace(signals, shortest + random.below(20), random));
+        LazyLearner learner(signals, options);
+        LearnerOptions limits;
+        limits.maxStates = 1;
+        limits.timeoutMs = 50;
+        const auto learned = learner.learn(traces, limits);
+        solved += learned.result.status == LearnStatus::Separated;
+        wrong += learned.result.status == LearnStatus::Separated && !separates(learned, learner.pool(), traces);
+    }
+    check(wrong == 0 && solved > kSets / 2, std::to_string(solved) + " of " + std::to_string(kSets) +
+                                                " sets of random traces separated, and in truth");
+
+    const auto problem = sumOfFour();
+    LazyOptions poor;
+    poor.budget = 1;
+    LazyLearner stopped(problem.signals, poor);
+    const auto traces = problem.traces(5);
+    LearnerOptions limits;
+    limits.timeoutMs = 500;
+    const auto learned = stopped.learn(traces, limits);
+    check(!stopped.census().complete && (learned.result.status == LearnStatus::TimedOut || separates(learned, stopped.pool(), traces)),
+          "a search that was stopped says so");
+    TraceSet none(problem.signals);
+    none.add(true, {{1, 2, 3, 4}});
+    check(written(LazyLearner(problem.signals).learn(none)).empty(), "no negative trace, no rule");
+}
+
+// Rounds of new traces, as from a model checker: a predicate once used stays what it is.
+void testLazyPermanence() {
+    int rounds = 0, changed = 0, kept = 0;
+    bool same = true, apart = true, right = true;
+    std::string last;
+    for (const auto& problem : {sumOfFour(), stableUntilReady(), sumAtMostSum(), fixedBits(8, {0x64}, {0x24}), blocked()}) {
+        LazyLearner learner(problem.signals);
+        TraceSet traces(problem.signals);
+        std::vector<std::pair<ClassId, std::string>> before;
+        std::string rule;
+        for (int round = 0; round < 10; ++round, ++rounds) {
+            const auto more = problem.traces(static_cast<std::uint64_t>(round) + 40, 4);
+            for (const auto& trace : more.traces()) traces.add(trace.positive, more.steps(trace));
+            const auto learned = learner.learn(traces);
+            right = right && separates(learned, learner.pool(), traces);
+            const auto& predicates = learner.pool().predicates();
+            for (std::size_t p = 0; p < before.size(); ++p)
+                same = same && predicates[p].text == before[p].second &&
+                       learner.pool().graph().find(predicates[p].id) == learner.pool().graph().find(before[p].first);
+            before.clear();
+            std::set<ClassId> classes;
+            for (const auto& predicate : predicates) {
+                before.emplace_back(predicate.id, predicate.text);
+                apart = apart && classes.insert(learner.pool().graph().find(predicate.id)).second;
+            }
+            changed += round > 0 && written(learned) != rule;
+            rule = written(learned);
+        }
+        kept += static_cast<int>(before.size());
+        last += (last.empty() ? "" : " | ") + rule;
+    }
+    check(same && apart && right && changed > 0,
+          std::to_string(rounds) + " rounds of traces, in " + std::to_string(changed) + " another rule, " +
+              std::to_string(kept) + " predicates in the end and none lost: " + last);
+}
+
 // Every operator in the grammar, and a limit that stops it.
 void testGrammar() {
     PoolOptions options;
@@ -1015,6 +1197,9 @@ int main(int argc, char** argv) {
         {"permanence", testPermanence},
         {"synthesis", testSynthesis},
         {"insert", testInsert},
+        {"lazy", testLazy},
+        {"lazy_any_traces", testLazyOnAnyTraces},
+        {"lazy_permanence", testLazyPermanence},
         {"ebmc", testPrintingWithEbmc},
     };
     std::size_t ran = 0;
