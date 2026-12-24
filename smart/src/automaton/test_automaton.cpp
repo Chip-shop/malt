@@ -13,11 +13,13 @@
 #include "VCDValue.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -737,6 +739,29 @@ void testTraceReader(const fs::path& scratch) {
     bool refused = false;
     try { VcdTraceReader bad((scratch / "bad.vcd").string()); } catch (const std::runtime_error&) { refused = true; }
     check(refused, "a file that is no waveform is an error");
+    refused = false;
+    try { VcdTraceReader none((scratch / "none.vcd").string()); } catch (const std::runtime_error&) { refused = true; }
+    check(refused, "so is one that does not exist");
+
+    // The parser keeps nothing between files, not even one it gave up in, and
+    // may read several at the same time.
+    std::vector<std::future<bool>> readers;
+    for (int thread = 0; thread < 8; ++thread)
+        readers.push_back(std::async(std::launch::async, [&, thread] {
+            const auto file = scratch / ("parallel" + std::to_string(thread) + ".vcd");
+            for (int round = 0; round < 50; ++round) {
+                const std::uint64_t value = static_cast<std::uint64_t>(thread * 50 + round);
+                std::ofstream(file) << "$scope module m $end\n$var wire 16 a a [15:0] $end\n$upscope $end\n"
+                                       "$enddefinitions $end\n#0\nb" << std::bitset<16>(value) << " a\n#1\nb"
+                                    << std::bitset<16>(value + 1) << " a\n";
+                try { VcdTraceReader bad((scratch / "bad.vcd").string()); return false; } catch (const std::runtime_error&) {}
+                if (VcdTraceReader(file.string()).read({{"m.a", 16}}) != Trace({{value}, {value + 1}})) return false;
+            }
+            return true;
+        }));
+    bool all = true;
+    for (auto& reader : readers) all = reader.get() && all;
+    check(all, "waveforms are read in parallel, and after a broken one");
 }
 
 // The options that keep a learner with few counterexamples to the point.

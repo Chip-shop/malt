@@ -26,7 +26,10 @@ VCDFile *VCDFileParser::parse_file(const std::string &filepath)
 
     this->filepath = filepath;
 
-    scan_begin();
+    if (!scan_begin()) return nullptr;
+    this->current_time = 0;
+    this->scan_location = VCDParser::location();
+    this->scopes = {};
 
     this->fh = new VCDFile();
     VCDFile *tr = this->fh;
@@ -63,8 +66,8 @@ VCDFile *VCDFileParser::parse_file(const std::string &filepath)
     }
     else
     {
-        tr = nullptr;
         delete this->fh;
+        this->fh = nullptr;
         return nullptr;
     }
     

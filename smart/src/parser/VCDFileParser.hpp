@@ -16,10 +16,12 @@
 #include "VCDTypes.hpp"
 #include "VCDFile.hpp"
 
+// The scanner keeps its state in `yyscanner`, and the parser in the driver, so
+// that files can be parsed at the same time and none starts where another ended.
 #define YY_DECL \
-    VCDParser::parser::symbol_type yylex (VCDFileParser & /*driver*/)
+    VCDParser::parser::symbol_type scanVCD(VCDFileParser& driver, void* yyscanner)
 
-YY_DECL;
+VCDParser::parser::symbol_type yylex(VCDFileParser& driver);
 
 
 /*!
@@ -66,11 +68,18 @@ class VCDFileParser {
         
         //! Current stack of scopes being parsed.
         std::stack<VCDScope*> scopes;
+
+        //! Current time in the file.
+        VCDTime current_time = 0;
+
+        //! The scanner's own state, and its place in the file.
+        void* scanner = nullptr;
+        VCDParser::location scan_location;
         
     protected:
 
-        //! Utility function for starting parsing.
-        void scan_begin ();
+        //! Utility function for starting parsing. False if there is no such file.
+        bool scan_begin ();
         
         //! Utility function for stopping parsing.
         void scan_end   ();
