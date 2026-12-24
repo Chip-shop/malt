@@ -549,6 +549,12 @@ void testVocabulary() {
     check(two.status == LearnStatus::Separated && two.automaton.states == 2 && two.cost == 6 &&
               !two.boundsDropped,
           phases.name + ": two states, cost " + std::to_string(two.cost));
+    LearnerOptions sparse;
+    sparse.predicates.pureBounds = false;
+    const auto collided = learn(phases, sparse);
+    check(collided.status == LearnStatus::Separated && collided.boundsDropped &&
+              collided.automaton.states == 3,
+          phases.name + ": without such bounds only with one state more");
 }
 
 // The same traces in one call and in two. The first of two learns `x == 1`,

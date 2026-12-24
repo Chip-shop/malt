@@ -30,6 +30,7 @@ namespace {
 
 using Clause = std::vector<int>;
 
+constexpr int kAnyCost = std::numeric_limits<int>::max();
 constexpr int kKinds = static_cast<int>(Atom::Kind::SumAtMostConst) + 1;
 
 class Solver {
@@ -99,8 +100,9 @@ public:
     }
 
     // Whether an automaton with exactly this many states separates the traces,
-    // fewer being refuted. If so, `result` has a cheapest one.
-    bool solve(int states, const Deadline& deadline, LearnResult& result);
+    // fewer being refuted. If so, and if that costs no more than `most`,
+    // `result` has a cheapest one.
+    bool solve(int states, int most, const Deadline& deadline, LearnResult& result);
 
     void describe(LearnResult& result) const {
         result.candidates = predicates_.candidates();
@@ -203,30 +205,33 @@ public:
         demands_.erase(std::unique(demands_.begin(), demands_.end()), demands_.end());
     }
 
-    // Whether an automaton exists; if so, leaves a cheapest one in the model.
-    // No automaton costs less than `knownMin`.
+    enum class Found { None, OnlyCostlier, Cheapest };
+    // Whether an automaton exists; leaves a cheapest one in the model, unless it
+    // costs more than `most`. No automaton costs less than `knownMin`.
     //
     // Costs are tried upwards: with a tight bound the solver refutes quickly,
     // while a cheaper automaton under a loose one takes it long to find. A
     // refutation that did not need the bound refutes the state count. As the
     // solver may use the bound without need, the question without a bound is
     // put too, for a slowly growing number of conflicts, until it is answered.
-    bool minimise(int knownMin, const Deadline& deadline) {
+    // It is not when few costs are of interest.
+    Found minimise(int knownMin, int most, const Deadline& deadline) {
         using Answer = Solver::Answer;
         int upper = -1;  // the cost of some automaton, once one is known
         int conflicts = 1000;
         for (int cost = knownMin;; ++cost) {
-            if (upper < 0) {
+            minCost_ = cost;
+            if (cost > most) return Found::OnlyCostlier;
+            if (upper < 0 && most == kAnyCost) {
                 const auto any = solve({}, deadline, conflicts);
-                if (any == Answer::No) return false;
+                if (any == Answer::No) return Found::None;
                 if (any == Answer::Yes) upper = modelCost();
                 conflicts += std::min(conflicts / 4, std::numeric_limits<int>::max() - conflicts);
             }
-            minCost_ = cost;
             if (cost == upper) break;
             const int bound = atMost(cost);
             if (solve({bound}, deadline) == Answer::Yes) break;
-            if (!solver_.failed(bound)) return false;
+            if (!solver_.failed(bound)) return Found::None;
         }
         // Among the cheapest, do without the least simple kinds of predicate.
         std::vector<int> fixed{atMost(minCost_)};
@@ -234,7 +239,7 @@ public:
             fixed.push_back(kindOff_[kind]);
             if (usesKind(kind) && solve(fixed, deadline) != Answer::Yes) fixed.pop_back();
         }
-        return true;
+        return Found::Cheapest;
     }
 
     int minCost() const { return minCost_; }
@@ -690,25 +695,31 @@ void SatAutomatonLearner::Tier::project(const Deadline& deadline) {
     bool history = false;
     for (int p = 0; p < predicates_.size(); ++p)
         history = history || predicates_.atom(p).isHistory();
-    const auto valuation = [&](std::size_t step) {
-        std::vector<bool> bits(predicates_.size() + 1);
-        for (int p = 0; p < predicates_.size(); ++p) bits[p] = predicates_.value(p, step);
-        bits.back() = history && traces_.isFirst(step);
-        return bits;
-    };
-    std::map<std::vector<bool>, int> letterOf;
+    // What each step looks like, a bit for each predicate.
+    const std::size_t width = static_cast<std::size_t>(predicates_.size()) / 64 + 1;
+    std::vector<std::vector<std::uint64_t>> looks(traces_.stepCount(), std::vector<std::uint64_t>(width));
+    for (int p = 0; p < predicates_.size(); ++p) {
+        deadline.check();
+        for (std::size_t step = 0; step < looks.size(); ++step)
+            looks[step][p / 64] |= std::uint64_t{predicates_.value(p, step)} << (p % 64);
+    }
+    if (history)
+        for (const auto& trace : traces_.traces())
+            if (trace.begin < trace.end)
+                looks[trace.begin].back() |= std::uint64_t{1} << (predicates_.size() % 64);
+    std::map<std::vector<std::uint64_t>, int> letterOf;
     for (std::size_t i = 0; i < letters_.size(); ++i)
-        letterOf.emplace(valuation(letters_[i]), static_cast<int>(i));
+        letterOf.emplace(looks[letters_[i]], static_cast<int>(i));
     std::map<std::pair<int, int>, int> nodeOf;
     for (std::size_t i = 0; i < nodes_.size(); ++i)
         nodeOf.emplace(std::make_pair(nodes_[i].parent, nodes_[i].letter), static_cast<int>(i));
 
     ends_.clear();
     for (const auto& trace : traces_.traces()) {
+        deadline.check();
         int node = -1;
         for (std::size_t step = trace.begin; step < trace.end; ++step) {
-            deadline.check();
-            const auto letter = letterOf.emplace(valuation(step), static_cast<int>(letters_.size()));
+            const auto letter = letterOf.emplace(looks[step], static_cast<int>(letters_.size()));
             if (letter.second) letters_.push_back(step);
             const Node child{node, letter.first->second};
             const auto found = nodeOf.emplace(std::make_pair(child.parent, child.letter),
@@ -747,7 +758,8 @@ bool SatAutomatonLearner::Tier::activateWrong(const SafetyAutomaton& automaton,
     return wrong[0] || wrong[1];
 }
 
-bool SatAutomatonLearner::Tier::solve(int states, const Deadline& deadline, LearnResult& result) {
+bool SatAutomatonLearner::Tier::solve(int states, int most, const Deadline& deadline,
+                                      LearnResult& result) {
     // Traces only ever raise the minimum, so a smallest automaton for some of
     // them that agrees with all of them is a smallest one for all, and one
     // from an earlier call that still agrees is still a smallest one.
@@ -759,7 +771,7 @@ bool SatAutomatonLearner::Tier::solve(int states, const Deadline& deadline, Lear
         return true;
     };
     if (states_ > states) return false;
-    if (last_ && !activateWrong(*last_, deadline)) return separated(*last_);
+    if (last_ && !activateWrong(*last_, deadline)) return minCost_ <= most && separated(*last_);
     last_.reset();
     while (states_ == states) {
         // A Timeout in extend() leaves an encoding half built, so that one is
@@ -768,13 +780,15 @@ bool SatAutomatonLearner::Tier::solve(int states, const Deadline& deadline, Lear
                                   : std::make_unique<Encoding>(states_, options_, solverCalls_);
         encoding->extend(*this, deadline);
         encoding_ = std::move(encoding);
-        if (!encoding_->minimise(minCost_, deadline)) {
+        const auto found = encoding_->minimise(minCost_, most, deadline);
+        if (found == Encoding::Found::None) {
             ++states_;
             minCost_ = 0;
             encoding_.reset();
             return false;
         }
         minCost_ = encoding_->minCost();
+        if (found == Encoding::Found::OnlyCostlier) return false;
         auto automaton = encoding_->automaton();
         if (activateWrong(automaton, deadline)) continue;
         last_ = std::make_unique<SafetyAutomaton>(std::move(automaton));
@@ -828,7 +842,8 @@ void SatAutomatonLearner::search(const Deadline& deadline, const Worth& worth, L
         for (int t = 0; t < count; ++t) {
             const int states = weight - options_.tierWeight * t;
             if (states < 1 || states > options_.maxStates) continue;
-            if (worth && !worth(states, t)) continue;
+            const int most = worth ? worth(states, t) : kAnyCost;
+            if (most <= 0) continue;
             auto& tier = *tiers_[t];
             if (!useful[t]) {
                 const auto conflict = tier.absorbTraces(deadline);
@@ -840,7 +855,7 @@ void SatAutomatonLearner::search(const Deadline& deadline, const Worth& worth, L
                 }
                 useful[t] = !conflict && (t == 0 || tier.addsPredicates());
             }
-            if (!*useful[t] || !tier.solve(states, deadline, result)) continue;
+            if (!*useful[t] || !tier.solve(states, most, deadline, result)) continue;
             result.tier = t;
             tier.describe(result);
             return;

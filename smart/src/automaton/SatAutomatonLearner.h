@@ -101,9 +101,10 @@ public:
     void addNegativeTrace(const std::vector<Step>& steps) { traces_.add(false, steps); }
     const TraceSet& traces() const { return traces_; }
 
-    // Looks only for automata with so many states in such a tier that `worth`
-    // says yes to, if given. It is asked right before each search.
-    using Worth = std::function<bool(int states, int tier)>;
+    // Looks only for automata with so many states in such a tier that cost at
+    // most what `worth` says, if given. It is asked right before each search,
+    // and 0 is for none.
+    using Worth = std::function<int(int states, int tier)>;
     LearnResult learn(const Worth& worth = {});
 
 private:
