@@ -5,7 +5,7 @@
 // allows and the predicates offered: fewest states first, then the lowest
 // predicate tier, then fewest cubes plus literals. Every smaller state count was
 // refuted by the solver, not skipped. Among equals, the simplest kinds of
-// predicate are preferred.
+// predicate are preferred, as far as that is not hard to tell.
 //
 // The tiers are the predicates without constants, those that compare one
 // signal with a constant, and those that do so with a sum. Each includes the
