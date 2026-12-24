@@ -255,6 +255,15 @@ add_executable(test_egraph ${SMART_SRC}/egraph/test_egraph.cpp)
 target_include_directories(test_egraph PRIVATE ${SMART_SRC}/helper)
 target_link_libraries(test_egraph PRIVATE smart_egraph smart_ebmc)
 
+# --- counter: what is conserved at an interface, from traces -----------------
+add_library(smart_counter STATIC ${SMART_SRC}/counter/BoundedCounterDiscovery.cpp)
+target_include_directories(smart_counter PUBLIC ${SMART_SRC}/counter)
+target_link_libraries(smart_counter PUBLIC smart_egraph)
+
+add_executable(test_counter ${SMART_SRC}/counter/test_counter.cpp)
+target_include_directories(test_counter PRIVATE ${SMART_SRC}/helper)
+target_link_libraries(test_counter PRIVATE smart_counter smart_ebmc)
+
 add_executable(test_emit ${SMART_SRC}/emit/test_emit.cpp)
 target_link_libraries(test_emit PRIVATE smart_emit)
 
@@ -308,6 +317,7 @@ add_test(NAME emit COMMAND test_emit)
 add_test(NAME mus COMMAND test_mus)
 add_test(NAME automaton COMMAND test_automaton)
 add_test(NAME egraph COMMAND test_egraph)
+add_test(NAME counter COMMAND test_counter)
 add_test(NAME trace COMMAND test_trace)
 add_test(NAME blocks COMMAND test_blocks)
 add_test(NAME smt_parser COMMAND test_smt_parser)
