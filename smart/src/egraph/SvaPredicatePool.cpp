@@ -271,6 +271,29 @@ void SvaPredicatePool::offer(const std::vector<ClassId>& ids) {
     }
 }
 
+std::vector<std::pair<int, bool>> SvaPredicatePool::insert(const std::vector<TermPtr>& terms) {
+    std::vector<ClassId> ids;
+    for (const auto& term : terms) {
+        ids.push_back(graph_.add(*term));
+        // !!x is x. Not left to the rules, which a full e-graph no longer applies.
+        const Term* inner = term.get();
+        while (inner->op == Not) inner = inner->children[0].get();
+        const ClassId x = graph_.add(*inner);
+        graph_.merge(x, add(Not, {}, {add(Not, {}, {x})}));
+    }
+    offer(ids);
+    std::vector<std::pair<int, bool>> result;
+    for (const ClassId id : ids) {
+        const ClassId itself = graph_.find(id), negation = add(Not, {}, {id});
+        const auto found = std::find_if(predicates_.begin(), predicates_.end(), [&](const Predicate& p) {
+            return graph_.find(p.id) == itself || graph_.find(p.id) == negation;
+        });
+        if (found == predicates_.end()) throw std::invalid_argument("not a predicate of two cycles");
+        result.emplace_back(static_cast<int>(found - predicates_.begin()), graph_.find(found->id) == itself);
+    }
+    return result;
+}
+
 void SvaPredicatePool::refresh(const TraceSet& traces) {
     Evaluator evaluate(traces);
     const auto positive = cyclesWhere(traces, [](const TraceSet& t, std::size_t s) { return t.isPositive(s); });
