@@ -110,14 +110,6 @@ const char* statusName(BlockStatus status) {
     return "unknown";
 }
 
-std::string readFile(const std::string& path) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot read " + path);
-    std::ostringstream text;
-    text << in.rdbuf();
-    return text.str();
-}
-
 void writeFile(const std::string& path, const std::string& content) {
     std::ofstream out(path);
     if (!out) throw std::runtime_error("cannot write " + path);

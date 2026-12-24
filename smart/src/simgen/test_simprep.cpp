@@ -51,14 +51,6 @@ void writeFile(const fs::path& path, const std::string& content) {
     out << content;
 }
 
-std::string readFile(const fs::path& path) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot read " + path.string());
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-}
-
 std::map<std::string, long long> finalValues(const std::string& path) {
     std::ifstream in(path);
     std::map<std::string, std::string> names;

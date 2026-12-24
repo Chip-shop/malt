@@ -305,7 +305,6 @@ std::vector<CheckResult> checkAssertions(const std::string& designFile,
         fallbackOpts.includeDirs =
             appendIncludeDir(origIncludeDirs, fs::path(actualDesignFile).parent_path());
 
-        const bool hasEarlierFiles = fallbackOpts.designFileIndex > 0;
         const fs::path origFilename = fs::path(actualDesignFile).filename();
 
         if (!fallbackOpts.assumes.empty()) {
