@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace smart {
@@ -67,6 +68,11 @@ public:
     // positive cycles, or in those of them where some 1-bit signal is 1, or 0,
     // if a negative cycle goes beyond.
     void refresh(const automaton::TraceSet& traces);
+
+    // Make these truth values predicates, unless they are: for each, the one it
+    // is, and whether that is it or its negation. None may be a constant or look
+    // back over more than one cycle.
+    std::vector<std::pair<int, bool>> insert(const std::vector<TermPtr>& terms);
 
     // Predicates p, for some guard g, or none, such that g |-> p or g |-> !p
     // holds in every positive cycle and fails in some negative trace. A guard is

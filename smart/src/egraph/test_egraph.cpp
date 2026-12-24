@@ -846,6 +846,43 @@ void testPermanence() {
               std::to_string(fresh.predicates().size()) + " predicates, no two of the same value");
 }
 
+// A pool that is told its predicates, one by one.
+void testInsert() {
+    const Signals signals{{"a", 8}, {"b", 8}, {"p"}};
+    PoolOptions empty;
+    empty.words.clear();
+    empty.wordSize = empty.relationSize = empty.junctionSize = 0;
+    empty.previous = false;
+    SvaPredicatePool pool(signals, empty);
+    const auto a = var(0, 8), b = var(1, 8), p = var(2, 1);
+    // The first two are equal on the traces below, and two all the same.
+    const auto first = pool.insert({binary(AtMost, a, b), binary(Less, a, b), binary(Less, b, a), unary(Not, p)});
+    TraceSet traces(signals);
+    traces.add(true, {{1, 2, 0}, {7, 3, 1}});
+    const auto holds = [&](const std::pair<int, bool>& literal) {  // in the two cycles
+        return pool.values(traces, literal.first)[0] % 4 == (literal.second ? 1 : 2);
+    };
+    const bool alike = holds(first[0]) && holds(first[1]);
+    check(alike && first[0].first != first[1].first && first[2] == std::make_pair(first[0].first, !first[0].second) &&
+              !first[3].second && pool.insert({unary(Not, binary(Less, b, a))}) == std::vector<std::pair<int, bool>>{first[0]},
+          "an expression inserted again, or its negation, is the predicate it was");
+    bool refused = false;
+    try {
+        pool.insert({binary(AtMost, a, constant(255))});
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "what always holds is no predicate");
+
+    // An e-graph that is full, so that no rule is applied any more.
+    empty.limits.nodes = 1;
+    SvaPredicatePool full(signals, empty);
+    const auto less = full.insert({binary(Less, a, b)})[0];
+    const auto notLess = full.insert({unary(Not, binary(Less, a, b))})[0], notP = full.insert({unary(Not, p)})[0];
+    check(notLess == std::make_pair(less.first, !less.second) && !notP.second && full.insert({p})[0].first == notP.first,
+          "a negation is one also in a full e-graph");
+}
+
 // Every operator in the grammar, and a limit that stops it.
 void testGrammar() {
     PoolOptions options;
@@ -977,6 +1014,7 @@ int main(int argc, char** argv) {
         {"grammar", testGrammar},
         {"permanence", testPermanence},
         {"synthesis", testSynthesis},
+        {"insert", testInsert},
         {"ebmc", testPrintingWithEbmc},
     };
     std::size_t ran = 0;
