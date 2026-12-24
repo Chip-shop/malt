@@ -37,6 +37,7 @@ struct PortSlice {
     std::string select;  // "" for the whole port, "[1]", ".data", "[0].last"
     int width;
     int lsb;  // position in the port, from its low end
+    bool isSigned = false;
 };
 
 struct InstancePort {

@@ -221,7 +221,7 @@ void appendSlices(const Type& type, const std::string& select, int lsb,
         slices.insert(slices.end(), fields.begin(), fields.end());
         return;
     }
-    slices.push_back({select, width, lsb});
+    slices.push_back({select, width, lsb, canonical.isIntegral() && canonical.isSigned()});
 }
 
 // Which values of a module body feed which others, and which instances drive
