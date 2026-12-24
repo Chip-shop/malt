@@ -31,6 +31,7 @@ namespace {
 using Clause = std::vector<int>;
 
 constexpr int kAnyCost = std::numeric_limits<int>::max();
+constexpr int kProbe = 16000;  // conflicts for a question that may stay open
 constexpr int kKinds = static_cast<int>(Atom::Kind::SumAtMostConst) + 1;
 
 class Solver {
@@ -142,6 +143,7 @@ private:
 
     int states_ = 1;  // fewer are refuted
     int minCost_ = 0;  // with states_ states; cheaper is refuted
+    bool probing_ = true;  // with states_ states, see solve()
     int& solverCalls_;
     std::unique_ptr<Encoding> encoding_;  // for states_
     // A smallest one for all traces of the last call, if that found one.
@@ -216,6 +218,10 @@ public:
         demands_.erase(std::unique(demands_.begin(), demands_.end()), demands_.end());
     }
 
+    // Whether an automaton exists, at any cost, if that is not too hard to tell.
+    // Leaves one in the model on a Yes.
+    Solver::Answer exists(const Deadline& deadline) { return solve({}, deadline, kProbe); }
+
     enum class Found { None, OnlyCostlier, Cheapest };
     // Whether an automaton exists; leaves a cheapest one in the model, unless it
     // costs more than `most`. No automaton costs less than `knownMin`.
@@ -244,11 +250,12 @@ public:
             if (solve({bound}, deadline) == Answer::Yes) break;
             if (!solver_.failed(bound)) return Found::None;
         }
-        // Among the cheapest, do without the least simple kinds of predicate.
+        // Among the cheapest, do without the least simple kinds of predicate, unless
+        // it takes long to tell whether that is possible.
         std::vector<int> fixed{atMost(minCost_)};
         for (int kind = kKinds - 1; kind > 0; --kind) {
             fixed.push_back(kindOff_[kind]);
-            if (usesKind(kind) && solve(fixed, deadline) != Answer::Yes) fixed.pop_back();
+            if (usesKind(kind) && solve(fixed, deadline, kProbe) != Answer::Yes) fixed.pop_back();
         }
         return Found::Cheapest;
     }
@@ -787,6 +794,7 @@ SatAutomatonLearner::Tier::Conflict SatAutomatonLearner::Tier::absorbTraces(cons
 void SatAutomatonLearner::Tier::restart() {
     states_ = 1;
     minCost_ = 0;
+    probing_ = true;
     encoding_.reset();
     last_.reset();
 }
@@ -881,10 +889,22 @@ bool SatAutomatonLearner::Tier::solve(int states, int most, const Deadline& dead
                                   : std::make_unique<Encoding>(states_, options_, solverCalls_);
         encoding->extend(*this, deadline);
         encoding_ = std::move(encoding);
-        const auto found = encoding_->minimise(minCost_, most, deadline);
+        // That an automaton exists is mostly far easier to tell than what a
+        // cheapest one costs. So get to know the traces by asking only that, until
+        // some automaton is right on all of them or the answer takes long: many
+        // predicates of no meaning tell any few traces apart.
+        auto exists = Solver::Answer::GaveUp;
+        if (probing_ && states_ > 1 && most == kAnyCost) {
+            exists = encoding_->exists(deadline);
+            if (exists == Solver::Answer::Yes && activateWrong(encoding_->automaton(), deadline)) continue;
+            probing_ = false;
+        }
+        const auto found = exists == Solver::Answer::No ? Encoding::Found::None
+                                                        : encoding_->minimise(minCost_, most, deadline);
         if (found == Encoding::Found::None) {
             ++states_;
             minCost_ = 0;
+            probing_ = true;
             encoding_.reset();
             return false;
         }
