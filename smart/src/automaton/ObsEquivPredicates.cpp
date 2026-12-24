@@ -43,7 +43,7 @@ Constants observe(const TraceSet& traces, const PredicateOptions& options,
                           a.negative == b.negative;
         (same ? pure : result.bounds).push_back(constant(it->first));
     }
-    result.dropped = result.bounds.size() + pure.size() > options.maxBounds;
+    const std::size_t all = result.bounds.size() + pure.size();
     const auto thin = [](std::vector<Limbs>& bounds, std::size_t most) {
         if (bounds.size() <= most) return;
         for (std::size_t i = 0; i < most; ++i) bounds[i] = bounds[i * bounds.size() / most];
@@ -51,7 +51,9 @@ Constants observe(const TraceSet& traces, const PredicateOptions& options,
     };
     thin(result.bounds, options.maxBounds);
     thin(pure, options.maxBounds - result.bounds.size());
+    if (!options.pureBounds && seen.size() > options.exhaustiveValues) pure.clear();
     result.bounds.insert(result.bounds.end(), pure.begin(), pure.end());
+    result.dropped = result.bounds.size() < all;
     return result;
 }
 

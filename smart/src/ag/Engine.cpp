@@ -158,7 +158,8 @@ std::optional<std::pair<int, automaton::SafetyAutomaton>> Engine::learn(
         auto result = learner.learn([&](int states, int t) {
             // A cube and a literal to enter each state but the first, and to
             // reject; two more with a constant, three with one of a sum.
-            return t == tier && signals + 3 * states + (tier > 0 ? tier + 1 : 0) <= most;
+            if (t != tier || signals + 3 * states + (tier > 0 ? tier + 1 : 0) > most) return 0;
+            return most - signals - states - tier;  // size() counts each cube and literal
         });
         if (result.status != LearnStatus::Separated) continue;
         auto learned = fact;

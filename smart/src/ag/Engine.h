@@ -50,6 +50,7 @@ struct EngineOptions {
         learner.recurrent = true;
         learner.predicates.onlyLikeWords = true;
         learner.predicates.stableWords = false;  // each signal comes with its past
+        learner.predicates.pureBounds = false;  // random data has hundreds
         learner.timeoutMs = 50;
     }
 };

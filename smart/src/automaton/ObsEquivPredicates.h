@@ -57,6 +57,11 @@ struct PredicateOptions {
     // positive and negative cycles meet come first, then the others, each
     // evenly spread; see boundsDropped() and separate().
     std::size_t maxBounds = 256;
+    // Offer bounds between two values that only cycles of one kind have, for
+    // signals of more than exhaustiveValues too. Without, separate() still finds
+    // those that are needed to tell two traces apart, but a smaller automaton
+    // may be missed.
+    bool pureBounds = true;
 };
 
 class ObsEquivPredicates {
