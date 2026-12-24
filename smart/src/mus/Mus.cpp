@@ -642,6 +642,7 @@ MinimiseResult minimiseAssertions(const std::string& inSl, const std::string& ou
             solver.pop();
             return answer.isUnsat();
         } catch (const std::exception&) {
+            solver.resetAssertions();  // what was pushed must not decide the next one
             return false;  // Keep anything the solver chokes on.
         }
     };
