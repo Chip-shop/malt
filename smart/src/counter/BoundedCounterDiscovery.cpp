@@ -234,8 +234,11 @@ Discovery discover(const TraceSet& traces, const std::vector<Event>& events,
                    const CounterOptions& options) {
     if (options.maxBound > 32767 || events.size() % 2 != 0)
         throw std::invalid_argument("counters need a bound of 15 bits, and events in pairs");
-    const auto bound = static_cast<std::uint16_t>(options.maxBound);
     const std::size_t cycles = traces.stepCount();
+    std::size_t longest = 0;
+    for (const auto& trace : traces.traces()) longest = std::max(longest, trace.end - trace.begin);
+    const auto bound = static_cast<std::uint16_t>(
+        options.maxBound != 0 ? options.maxBound : std::clamp<std::size_t>(longest / 16, 32, 32767));
 
     // p - q is !q - !p: of the two, the cheaper one is tried.
     const auto isDual = [&](int p, int q) {
@@ -325,7 +328,7 @@ Discovery discover(const TraceSet& traces, const std::vector<Event>& events,
     std::vector<std::pair<std::size_t, std::size_t>> parts(kept.size());
     std::vector<std::size_t> number(kept.size());
     for (std::size_t i = 0; i < kept.size(); ++i) {
-        for (std::size_t j = 0; j < kept.size() && parts[i].first == parts[i].second; ++j)
+        for (std::size_t j = 0; !options.keepSums && j < kept.size() && parts[i].first == parts[i].second; ++j)
             if (const auto rest = index.find(hashes[i] - hashes[j]); rest != index.end() && rest->second >= j)
                 parts[i] = {j, rest->second};
         if (parts[i].first != parts[i].second) continue;

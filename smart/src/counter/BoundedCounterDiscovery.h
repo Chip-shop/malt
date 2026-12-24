@@ -43,12 +43,17 @@ struct Event {
 std::vector<Event> events(const egraph::SvaPredicatePool& pool, const automaton::TraceSet& traces);
 
 struct CounterOptions {
-    std::uint64_t maxBound = 32;  // at most 32767
+    // At most 32767. 0: as much as can be crossed from end to end 16 times in the
+    // longest trace, but at least 32. Longer traces find deeper queues.
+    std::uint64_t maxBound = 0;
     // By chance alone, some pair passes with a probability of about 2^-confidence.
     double confidence = 10;
     // Each of these may be what sets a counter to 0, whatever else happens in
     // the cycle. The start of a trace always does.
     std::vector<Event> clears;
+    // List counters that are the sum of two others too, instead of Discovery::sums.
+    // laws() then says that they are, and a proof can speak of them as registers.
+    bool keepSums = false;
 };
 
 struct Counter {
@@ -77,9 +82,10 @@ struct Sum {
 };
 
 struct Discovery {
-    // Different in some positive cycle, none the sum of two others there. Those
-    // without a clear come first, then those that reject the most negative traces,
-    // then the simplest. Of several that are the same, the first is kept.
+    // Different in some positive cycle, none the sum of two others there unless
+    // keepSums. Those without a clear come first, then those that reject the most
+    // negative traces, then the simplest. Of several that are the same, the first
+    // is kept.
     std::vector<Counter> counters;
     std::vector<Sum> sums;
     std::uint64_t pairs = 0;      // of events that are not the same counter by definition

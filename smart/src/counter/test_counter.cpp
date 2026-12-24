@@ -7,6 +7,7 @@
 #include "BoundedCounterDiscovery.h"
 
 #include "Ebmc.h"
+#include "LinearLaws.h"
 #include "SatAutomatonLearner.h"
 
 #include <algorithm>
@@ -238,6 +239,111 @@ void testSharedRoom() {
           "two queues that share credits: " + only(found) + "; " + facts.back());
 }
 
+// Two queues in a row, deeper than any default, and the words that say how full
+// they are: what goes in, moves and goes out is one law, whatever the names.
+void testLaws() {
+    constexpr std::uint64_t kDepth = 100;
+    Random random(6);
+    Run run{{"in", "move", "out", "full"}, {}, {}};
+    std::vector<Trace> words;  // all in it, those in the second queue
+    for (int i = 0; i < 24; ++i) {
+        run.traces.emplace_back();
+        words.emplace_back();
+        std::uint64_t first = 0, second = 0, percent[3] = {50, 50, 50};
+        for (int t = 0; t < 4096; ++t) {
+            if (t % 512 == 0)
+                for (auto& p : percent) p = random.below(2) == 0 ? 10 : 90;
+            const bool full = first + second == kDepth;
+            const bool in = !full && random.percent(percent[0]), move = first > 0 && random.percent(percent[1]);
+            const bool out = second > 0 && random.percent(percent[2]);
+            run.traces.back().push_back({in, move, out, full});
+            words.back().push_back({first + second, second});
+            first += static_cast<std::uint64_t>(in) - static_cast<std::uint64_t>(move);
+            second += static_cast<std::uint64_t>(move) - static_cast<std::uint64_t>(out);
+        }
+    }
+    CounterOptions options;
+    options.keepSums = true;
+    const auto traces = traceSet(run);
+    const auto found = discover(traces, eventsOf(traces), options);
+    const auto counted = withCounters(traces, found.counters);
+    auto signals = counted.signals();
+    signals.insert(signals.begin(), {{"level", 7}, {"later", 7}});
+    TraceSet all(signals);
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        auto steps = counted.steps(counted.traces()[i]);
+        for (std::size_t t = 0; t < steps.size(); ++t)
+            steps[t].insert(steps[t].begin(), words[i][t].begin(), words[i][t].end());
+        all.add(true, steps);
+    }
+    std::set<std::string> texts;
+    std::string together;
+    for (const auto& law : laws(all)) texts.insert(text(law, signals)), together += "; " + text(law, signals);
+    std::map<std::string, std::string> name;  // of the counters, by what they count
+    for (std::size_t i = 0; i < found.counters.size(); ++i)
+        name[found.counters[i].up.text + "-" + found.counters[i].down.text] = "ag_cnt" + std::to_string(i);
+    const auto a = name["in-move"], b = name["move-out"], c = name["in-out"];
+    const auto sum = [](const std::string& x, const std::string& y) { return "{1'd0, " + x + "} + {1'd0, " + y + "}"; };
+    check(found.counters.size() == 3 && found.sums.empty() && texts.size() == 3 && texts.count("level == " + c) == 1 &&
+              texts.count("later == " + b) == 1 &&
+              texts.count(sum(a, b) + " == {1'd0, " + c + "}") + texts.count(sum(b, a) + " == {1'd0, " + c + "}") == 1,
+          "what is in two queues: " + only(found) + together);
+    const auto ends = factsAtEnds(all);
+    const auto says = [&](const std::string& fact) { return std::count(ends.begin(), ends.end(), fact) == 1; };
+    check(says("(" + c + " == 7'd100) |-> full") && says("(" + c + " != 7'd100) |-> !full") &&
+              says("(" + c + " == 7'd100) |-> !in") && says("(" + b + " == 7'd0) |-> !out") &&
+              !says("(" + c + " == 7'd0) |-> !in"),
+          "and what holds when they are full or empty");
+}
+
+// As many laws as columns that were made from others, whatever their factors.
+void testNullSpace() {
+    Random random(12);
+    bool right = true;
+    for (int round = 0; round < 200; ++round) {
+        const std::size_t free = 1 + random.below(6), made = random.below(5);
+        std::vector<std::vector<std::int64_t>> factors(made, std::vector<std::int64_t>(free + 1));
+        for (auto& row : factors)
+            for (auto& factor : row) factor = random.percent(50) ? 0 : static_cast<std::int64_t>(random.below(19)) - 9;
+        std::vector<InterfaceSignal> signals;
+        for (std::size_t i = 0; i < free + made; ++i) signals.push_back({"x" + std::to_string(i), 24});
+        std::vector<std::size_t> order(signals.size());
+        for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+        for (std::size_t i = order.size(); i > 1; --i) std::swap(order[i - 1], order[random.below(i)]);
+        Trace trace;
+        for (int t = 0; t < 300; ++t) {
+            std::vector<std::int64_t> row;
+            for (std::size_t i = 0; i < free; ++i) row.push_back(static_cast<std::int64_t>(random.below(t < 290 ? 2 : 50000)));
+            for (const auto& factor : factors) {
+                std::int64_t value = 1 << 23;
+                for (std::size_t i = 0; i < free; ++i) value += factor[i] * row[i];
+                row.push_back(value + factor[free]);
+            }
+            Step step;
+            for (const auto i : order) step.push_back(static_cast<std::uint64_t>(row[i]));
+            trace.push_back(step);
+        }
+        TraceSet traces(signals);
+        traces.add(true, trace);
+        traces.add(false, {Step(signals.size(), 77)});  // breaks laws, but does not count
+        const auto found = laws(traces);
+        right = right && found.size() == made;
+        for (const auto& law : found) {
+            for (const auto& step : trace) {
+                std::int64_t sum = -law.constant;
+                for (const auto& [signal, factor] : law.terms) sum += factor * static_cast<std::int64_t>(step[signal]);
+                right = right && sum == 0;
+            }
+        }
+    }
+    check(right, "200 random sets of columns: as many laws as there are dependent ones, all true");
+    TraceSet few({{"a", 4}, {"b", 1}, {"c", 6}});
+    few.add(true, {{1, 0, 7}, {2, 1, 9}, {5, 1, 15}, {9, 0, 23}, {15, 1, 35}});
+    const auto found = laws(few);
+    check(found.size() == 1 && text(found[0], few.signals()) == "6'd2 * {2'd0, a} + 6'd5 == c",
+          "a law with a factor and a constant" + (found.empty() ? "" : ": " + text(found[0], few.signals())));
+}
+
 // Many signals: the queue is found, nothing else is, and soon.
 void testNoise() {
     for (const std::size_t noise : {16, 32}) {
@@ -246,11 +352,13 @@ void testNoise() {
         const auto begin = std::chrono::steady_clock::now();
         const auto offered = eventsOf(traces);
         const auto middle = std::chrono::steady_clock::now();
+        CounterOptions shallow;  // the time is that of a search for small counters
+        shallow.maxBound = 32;
         double best = 1e9;  // of a few, as other work on the machine only adds to it
         Discovery found;
         for (int i = 0; i < 5; ++i) {
             const auto start = std::chrono::steady_clock::now();
-            found = discover(traces, offered);
+            found = discover(traces, offered, shallow);
             best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         }
         const bool right = found.counters.size() == 1 && found.counters[0].bound == 4 &&
@@ -263,6 +371,7 @@ void testNoise() {
                     static_cast<unsigned long long>(found.surprising),
                     std::chrono::duration<double, std::milli>(middle - begin).count(), best);
         check(right && wrong < 1e-3, "a queue among " + std::to_string(noise) + " other signals: " + only(found));
+        check(only(discover(traces, offered)) == only(found), "the same without a bound given");
 #if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__)
         check(best < 100, "in less than 100 ms");
 #endif
@@ -428,6 +537,8 @@ int main(int argc, char** argv) {
         {"inflight", testInflight},
         {"credits", testCredits},
         {"shared_room", testSharedRoom},
+        {"laws", testLaws},
+        {"null_space", testNullSpace},
         {"noise", testNoise},
         {"nothing", testNothing},
         {"plain_count", testAgainstPlainCount},
