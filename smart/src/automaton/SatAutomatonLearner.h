@@ -21,6 +21,10 @@
 // The price is that predicates pile up over the calls, see
 // ObsEquivPredicates::refresh(), and with them what "smallest" ranges over.
 // LearnerOptions::rebuild makes the result one of the traces alone.
+//
+// Among many signals of no meaning, the smallest automaton is hard to find and
+// likely a coincidence. A search that takes long therefore takes turns with ones
+// over a few predicates, see LearnerOptions::focus.
 
 #ifndef SMART_AUTOMATON_SATAUTOMATONLEARNER_H
 #define SMART_AUTOMATON_SATAUTOMATONLEARNER_H
@@ -64,6 +68,15 @@ struct LearnerOptions {
     // Search only one of the automata that differ in the names of their states.
     // Loses nothing; off for tests that show so.
     bool canonicalStates = true;
+    // When the search takes long, also search among the few predicates that best
+    // tell the ends of negative traces from what positive ones do. Many signals
+    // of no meaning otherwise bury the solver in ways to tell the traces apart
+    // by chance. What is found that way separates all the traces, but need not be
+    // smallest over all predicates; LearnResult::focus tells. Not with `worth`.
+    bool focus = true;
+    // For signals that are predicates: the kind of each, by which to prefer the
+    // simpler ones among equals.
+    std::vector<Atom::Kind> standsFor;
     PredicateOptions predicates;
 };
 
@@ -88,6 +101,10 @@ struct LearnResult {
     int predicates = 0;          // distinct ones on offer, with those of earlier calls
     int letters = 0;             // distinct predicate valuations of a cycle
     int solverCalls = 0;         // made by this learn()
+    // If not 0, the search was cut short, see LearnerOptions::focus: the automaton
+    // is a smallest one over so many of the predicates, but others were not all
+    // refuted. `tier` is then only told with one state.
+    int focus = 0;
     std::size_t activeTraces = 0;  // traces the solver needed to see
     // maxBounds left out some bounds, so that a smaller automaton, or one at
     // all, may exist with more of them.
@@ -123,13 +140,27 @@ private:
     // The search over one tier's predicates, with a solver of its own.
     class Tier;
 
+    struct Effort {
+        int solverCalls = 0;  // in this learn()
+        long patience = 0;    // what is left before a search gives way to others
+    };
+    // A learner with these predicates for signals.
+    struct Focus {
+        std::vector<Atom> atoms;
+        std::unique_ptr<SatAutomatonLearner> learner;
+    };
+
     void search(const Deadline& deadline, const Worth& worth, LearnResult& result);
+    bool within(long patience, const std::function<void()>& search);
+    bool searchFocused(long patience, const Deadline& deadline, LearnResult& result);
 
     TraceSet traces_;
     std::vector<bool> pinned_;  // per trace: rejected in its last cycle, not before
     LearnerOptions options_;
-    int solverCalls_ = 0;  // in this learn()
+    Effort effort_;
     std::vector<std::unique_ptr<Tier>> tiers_;
+    std::vector<Focus> focused_;  // for the first focusedSteps_ cycles
+    std::size_t focusedSteps_ = 0;
 };
 
 }  // namespace automaton
