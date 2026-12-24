@@ -64,6 +64,14 @@ std::vector<OptionSpec> buildTable() {
         {"hierarchical", "hierarchical", 0, T::Bool, false, "", "",
          "submodule signals are candidates too when mining the top module "
          "(off by default; pays on behavioral RTL, not on netlists)"},
+        {"ag", "ag", 0, T::Bool, false, "", "",
+         "prove --goal of the child --module with a learned contract between "
+         "the child and the rest of the design; needs an EBMC with --cutpoint"},
+        {"goal", "goal", 0, T::String, std::string(""), "", "NAME",
+         "with --ag: the assertion to prove (default: the only one in the child)"},
+        {"upstream", "upstream", 0, T::StringList, std::vector<std::string>{}, "", "INSTANCE",
+         "with --ag: an instance that drives the child, repeatable "
+         "(default: found from the connections)"},
         {"output", "output", 'o', T::String, std::string(""), "", "FILE",
          "output file (default: <top>_assertion.sv next to the input)"},
         {"workdir", "workdir", 0, T::String, std::string(""), "", "DIR",

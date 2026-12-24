@@ -265,6 +265,19 @@ add_executable(test_counter ${SMART_SRC}/counter/test_counter.cpp)
 target_include_directories(test_counter PRIVATE ${SMART_SRC}/helper)
 target_link_libraries(test_counter PRIVATE smart_counter smart_ebmc)
 
+# --- ag: contracts between a child and its environment (smart --ag) --------
+add_library(smart_ag STATIC
+    ${SMART_SRC}/ag/AssumeGuarantee.cpp
+    ${SMART_SRC}/ag/Contract.cpp
+    ${SMART_SRC}/ag/Engine.cpp
+    ${SMART_SRC}/ag/ModelChecker.cpp)
+target_include_directories(smart_ag PUBLIC ${SMART_SRC}/ag)
+target_link_libraries(smart_ag PUBLIC smart_automaton smart_mus smart_pipeline
+    PRIVATE smart_core smart_simgen smart_slang_frontend)
+
+add_executable(test_ag ${SMART_SRC}/ag/test_ag.cpp)
+target_link_libraries(test_ag PRIVATE smart_ag smart_core)
+
 add_executable(test_emit ${SMART_SRC}/emit/test_emit.cpp)
 target_link_libraries(test_emit PRIVATE smart_emit)
 
@@ -277,7 +290,7 @@ add_executable(smart
     ${SMART_SRC}/pipeline/BlockRunner.cpp
     ${SMART_SRC}/pipeline/WorkDir.cpp)
 target_link_libraries(smart PRIVATE
-    smart_blocks smart_core smart_pipeline smart_simgen smart_emit smart_mus
+    smart_ag smart_blocks smart_core smart_pipeline smart_simgen smart_emit smart_mus
     smart_slang_frontend)
 # The product sits at the top of the build tree, not among the dev tools.
 set_target_properties(smart PROPERTIES
@@ -319,6 +332,16 @@ add_test(NAME mus COMMAND test_mus)
 add_test(NAME automaton COMMAND test_automaton)
 add_test(NAME egraph COMMAND test_egraph)
 add_test(NAME counter COMMAND test_counter)
+
+add_test(NAME ag COMMAND test_ag)
+# Cutting nets needs a newer EBMC than the one the other tests are pinned to.
+set(SMART_AG_EBMC "" CACHE FILEPATH "EBMC with --cutpoint for the tests of smart --ag")
+add_test(NAME ag_proofs COMMAND test_ag ${SMART_SRC}/ag/testdata
+         ${CMAKE_CURRENT_BINARY_DIR}/ag-proofs-test)
+set_tests_properties(ag_proofs PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+if(SMART_AG_EBMC)
+    set_tests_properties(ag_proofs PROPERTIES ENVIRONMENT "SMART_EBMC=${SMART_AG_EBMC}")
+endif()
 add_test(NAME trace COMMAND test_trace)
 add_test(NAME blocks COMMAND test_blocks)
 add_test(NAME smt_parser COMMAND test_smt_parser)

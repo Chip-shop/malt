@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "AssumeGuarantee.h"
 #include "BlockRunner.h"
 #include "SlangFrontend.h"
 #include "Options.h"
@@ -157,6 +158,15 @@ int main(int argc, char* argv[]) {
         } catch (const std::exception& e) {
             std::cerr << "smart: " << e.what() << "\n";
             return static_cast<int>(ExitCode::UserError);
+        }
+    }
+
+    if (options.getBool("ag")) {
+        try {
+            return static_cast<int>(smart::ag::proveWithContract(options));
+        } catch (const std::exception& e) {
+            std::cerr << "smart: " << e.what() << "\n";
+            return static_cast<int>(ExitCode::Failure);
         }
     }
 
