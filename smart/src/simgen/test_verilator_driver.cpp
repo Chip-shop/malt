@@ -5,6 +5,7 @@
 #include "Harness.h"
 #include "Trace.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace {
@@ -368,9 +370,34 @@ int main() {
         const auto source = scratch / "top.sv";
         std::ofstream(source) << kDesign;
         try {
-            const auto result = smart::simgen::runSimulations(
-                info, {source.string()}, (scratch / "work").string(),
-                (scratch / "out").string(), opts);
+            // What is in this program's output buffer is written once, and not
+            // by the processes that simulate as well.
+            std::cout.flush();
+            const int console = dup(STDOUT_FILENO);
+            const auto captured = scratch / "stdout.txt";
+            const int file = open(captured.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+            dup2(file, STDOUT_FILENO);
+            std::fputs("pending", stdout);
+            const auto restore = [&] {
+                std::fflush(stdout);
+                dup2(console, STDOUT_FILENO);
+                close(console);
+                close(file);
+            };
+            smart::simgen::SimResult result;
+            try {
+                result = smart::simgen::runSimulations(
+                    info, {source.string()}, (scratch / "work").string(),
+                    (scratch / "out").string(), opts);
+            } catch (...) {
+                restore();
+                throw;
+            }
+            restore();
+            std::ifstream printed(captured);
+            std::stringstream output;
+            output << printed.rdbuf();
+            check(output.str() == "pending", "a simulation does not repeat buffered output");
             check(result.vcdPaths.size() == 1, "the driven design simulates");
             if (!result.vcdPaths.empty()) {
                 const auto values = finalValues(result.vcdPaths.front());

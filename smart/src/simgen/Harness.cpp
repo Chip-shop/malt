@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -123,8 +124,9 @@ std::string runWithDeadline(const std::string& command, int seconds,
     if (pid < 0) { exitCode = -1; return "fork failed"; }
     if (pid == 0) {
         setpgid(0, 0);
-        freopen(tmp.c_str(), "w", stdout);
-        dup2(STDOUT_FILENO, STDERR_FILENO);
+        // Not freopen(), which would write what the parent has buffered again.
+        const int out = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (out < 0 || dup2(out, STDOUT_FILENO) < 0 || dup2(out, STDERR_FILENO) < 0) _exit(127);
         execl("/bin/sh", "sh", "-c", command.c_str(), nullptr);
         _exit(127);
     }
