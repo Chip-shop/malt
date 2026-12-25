@@ -4,17 +4,18 @@ MALT mines SystemVerilog assertions and conservation laws from labeled traces or
 
 ## Build on Linux
 
-Use Rust 2024 with Cargo resolver 3 and the C++20 toolchain matching the static archives. This checkout uses GCC Toolset 14 under `/opt/rh` and links Slang executables without PIE. Run Cargo from this directory so it reads `.cargo/config.toml`.
+Use Rust 2024 with Cargo resolver 3 and a C++20 compiler matching the prebuilt `libsvlang.a` archive (set `CXX`, and put the matching C/C++ toolchain on `PATH` or set `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` if linking against a non-default GCC ABI). Run Cargo from this directory so it reads `.cargo/config.toml`.
 
 ```sh
 export SLANG_ROOT=/path/to/slang
 export SLANG_BUILD_DIR="$SLANG_ROOT/build"
 export CADICAL_LIB_DIR=/path/to/cadical/lib
+export CXX=g++
 cargo build --locked --release -j 4
 export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
 ```
 
-Slang needs source headers, generated headers under `source/`, fmt headers under `_deps/fmt-src/include/`, and `lib64/{libsvlang,libfmt}.a` in the build tree. The CaDiCaL directory must contain `libcadical.a`. For RTL conservation put Verilator, `ebmc-slang`, Crisp and Lean 4 `vmc-check` on PATH. Use trusted, unmodified tools.
+Slang needs source headers, generated headers under `source/`, fmt headers under `_deps/fmt-src/include/`, and `libsvlang.a` + `libfmt.a` under `lib/` or `lib64/` in the build tree. The CaDiCaL directory must contain `libcadical.a`. For RTL conservation put Verilator, `ebmc-slang`, Crisp and Lean 4 `vmc-check` on PATH. Use trusted, unmodified tools.
 
 ## CLI
 

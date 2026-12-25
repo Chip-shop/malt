@@ -1,16 +1,32 @@
 use std::{env, path::PathBuf, process::Command};
+
 fn main() {
     println!("cargo:rustc-link-arg=-no-pie");
-    for key in ["SLANG_ROOT", "SLANG_BUILD_DIR"] {
+    for key in ["SLANG_ROOT", "SLANG_BUILD_DIR", "CXX"] {
         println!("cargo:rerun-if-env-changed={key}");
     }
     println!("cargo:rerun-if-changed=bridge.cpp");
-    let root=PathBuf::from(env::var("SLANG_ROOT").unwrap_or_else(|_|"/home/magna/Projects/Crisp/experiment/crisp-engineer-sol1-high/chip-shop-submodules-20261204/verify-crisp/src/components/slang".into()));
+
+    let root = env::var_os("SLANG_ROOT")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR")?);
+            let repo = manifest.parent()?.parent()?.parent()?;
+            [repo.join(".deps/slang"), repo.join("../slang")]
+                .into_iter()
+                .find(|p| p.join("include/slang/syntax/SyntaxTree.h").is_file())
+        })
+        .expect(
+            "SLANG_ROOT is not set and slang was not found under .deps/slang; \
+             set SLANG_ROOT to a built slang checkout",
+        );
     let build = env::var_os("SLANG_BUILD_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("build"));
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let mut cc = Command::new("/opt/rh/gcc-toolset-14/root/usr/bin/g++");
+    let cxx = env::var("CXX").unwrap_or_else(|_| "c++".into());
+
+    let mut cc = Command::new(&cxx);
     cc.args([
         "-std=c++20",
         "-O1",
@@ -32,7 +48,7 @@ fn main() {
         cc.args(["-c", "bridge.cpp", "-o"])
             .arg(out.join("bridge.o"))
             .status()
-            .unwrap()
+            .unwrap_or_else(|e| panic!("failed to invoke C++20 compiler `{cxx}`: {e}"))
             .success()
     );
     assert!(
@@ -44,10 +60,11 @@ fn main() {
             .success()
     );
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!(
-        "cargo:rustc-link-search=native={}",
-        build.join("lib64").display()
-    );
+    for libdir in [build.join("lib64"), build.join("lib")] {
+        if libdir.is_dir() {
+            println!("cargo:rustc-link-search=native={}", libdir.display());
+        }
+    }
     for lib in ["bridge", "svlang", "fmt"] {
         println!("cargo:rustc-link-lib=static={lib}");
     }

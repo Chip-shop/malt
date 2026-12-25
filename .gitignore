@@ -53,3 +53,7 @@ __pycache__/
 *~
 *.orig
 *.rej
+
+# Rust build artifacts
+target/
+rust/target/
