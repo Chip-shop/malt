@@ -1,0 +1,162 @@
+use crate::{formal::Oracle, process::run};
+use slang_sys::ModuleInfo;
+use std::{fs, io, path::Path, process::Command};
+/// Testbench samples just before the active edge. Results are candidates
+/// only. Proof queries always use the original input paths.
+pub fn simulate(
+    o: &Oracle,
+    info: &ModuleInfo,
+    tool: &Path,
+    signals: &[(String, u8)],
+    traces: u32,
+    cycles: u32,
+) -> io::Result<Vec<Vec<Vec<u64>>>> {
+    let d = &o.design;
+    let mut c = Command::new(tool);
+    c.current_dir(&o.work)
+        .args([
+            "--binary",
+            "--timing",
+            "--no-assert",
+            "-Wno-fatal",
+            "--top-module",
+            "malt_tb",
+            "-j",
+        ])
+        .arg(o.jobs.clamp(1, 4).to_string());
+    for p in &d.includes {
+        c.arg(format!("-I{}", p.display()));
+    }
+    for def in &d.defines {
+        c.arg(format!("-D{def}"));
+    }
+    for (i, f) in d.files.iter().enumerate() {
+        if let Some(p) = f.parent() {
+            c.arg(format!("-I{}", p.display()));
+        }
+        if let Ok(plain) = info.strip(f) {
+            let copy = o.work.join(format!("sim_{i}.sv"));
+            fs::write(&copy, plain)?;
+            c.arg(copy);
+        } else {
+            c.arg(f);
+        }
+    }
+    let top = info.top().ok_or_else(|| io::Error::other("no top"))?;
+    let mut tb = "module malt_tb;\n".to_owned();
+    let mut drives = String::new();
+    let mut ports = vec![];
+    for p in &top.ports {
+        if p.direction != "input" {
+            continue;
+        }
+        if p.width == 0 {
+            return Err(io::Error::other("non-integral simulation input"));
+        }
+        let name = &p.name;
+        tb += &format!("logic [{}:0] {name} = '0;\n", p.width - 1);
+        ports.push(format!(".{name}({name})"));
+        if name != &d.clock && !d.reset.as_ref().is_some_and(|(r, _)| r == name) {
+            if cycles >= 1024 && p.width > 32 {
+                tb += &format!("logic [{}:0] bias_{name};\n", p.width - 1);
+                drives += &format!(
+                    "if ($urandom_range(31)==0) bias_{name}={}'({{{}{{$urandom}}}}); foreach ({name}[i]) {name}[i] = $urandom_range(99) < (bias_{name}[i] ? 95 : 5);\n",
+                    p.width,
+                    p.width.div_ceil(32)
+                );
+                continue;
+            }
+            drives += &format!(
+                "{name} = {}'({{{}{{$urandom}}}});\n",
+                p.width,
+                p.width.div_ceil(32)
+            );
+            if p.width == 1 {
+                // Burst and stall traces make occupancy boundaries observable.
+                tb += &format!("integer bias_{name};\n");
+                drives += &format!("if (trial>=2) {name}=($urandom_range(99) < bias_{name});\n");
+            } else {
+                if cycles >= 1024 {
+                    drives += &format!("if (trial%3!=0) {name} = {name} >> (trial%{});\n", p.width);
+                }
+                drives += &format!(
+                    "case ($urandom_range({})) 0: {name}='0; 1: {name}='1; default: ; endcase\n",
+                    if cycles >= 1024 { 4095 } else { 7 }
+                );
+            }
+        }
+    }
+    let clock = &d.clock;
+    tb += &format!(
+        "{} dut({});\ninitial begin for(int trial=0;trial<{traces};trial++) begin\n",
+        d.top,
+        ports.join(",")
+    );
+    for p in &top.ports {
+        let name = &p.name;
+        if p.direction == "input"
+            && p.width == 1
+            && name != clock
+            && !d.reset.as_ref().is_some_and(|(r, _)| r == name)
+        {
+            tb += &format!("bias_{name} = $urandom_range(1) ? 90 : 10;\n");
+        }
+    }
+    if let Some((r, low)) = &d.reset {
+        tb += &format!(
+            "{r} = {}; repeat(2) begin #1 {clock}=1; #1 {clock}=0; end {r} = {};\n",
+            u8::from(!low),
+            u8::from(*low)
+        )
+    }
+    let sample = signals
+        .iter()
+        .map(|(name, _)| format!("dut.{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tb += &format!(
+        "$display(\"TRACE\"); repeat({cycles}) begin\n{drives}#1 $display(\"ROW{}\", {sample}); {clock}=1; #1 {clock}=0; end end $finish; end endmodule\n",
+        " %h".repeat(signals.len())
+    );
+    let path = o.work.join("malt_tb.sv");
+    fs::write(&path, tb)?;
+    let build = run(c.arg(path), o.timeout)?;
+    fs::write(
+        o.work.join("verilator.log"),
+        format!("{}\n{}", build.stdout, build.stderr),
+    )?;
+    if !build.status.success() {
+        return Err(io::Error::other("Verilator build failed"));
+    }
+    let output = run(
+        Command::new(o.work.join("obj_dir/Vmalt_tb")).current_dir(&o.work),
+        o.timeout,
+    )?;
+    if !output.status.success() {
+        return Err(io::Error::other("simulation failed"));
+    }
+    let mut result: Vec<Vec<Vec<u64>>> = vec![];
+    for line in output.stdout.lines() {
+        if line == "TRACE" {
+            result.push(vec![])
+        }
+        if let Some(s) = line.strip_prefix("ROW ") {
+            let row = s
+                .split_ascii_whitespace()
+                .map(|v| u64::from_str_radix(v, 16))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?;
+            if row.len() != signals.len() {
+                return Err(io::Error::other("sample width"));
+            }
+            result
+                .last_mut()
+                .ok_or_else(|| io::Error::other("sample outside trace"))?
+                .push(row)
+        }
+    }
+    if result.len() != traces as usize || result.iter().any(|t| t.len() != cycles as usize) {
+        return Err(io::Error::other("incomplete simulation"));
+    }
+    Ok(result)
+}

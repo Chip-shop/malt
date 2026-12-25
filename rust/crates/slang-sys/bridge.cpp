@@ -1,0 +1,310 @@
+#include <deque>
+#include <set>
+#include <map>
+#include "slang/ast/ASTVisitor.h"
+#include "slang/ast/expressions/SelectExpressions.h"
+#include "slang/ast/Compilation.h"
+#include "slang/ast/expressions/AssignmentExpressions.h"
+#include "slang/ast/expressions/MiscExpressions.h"
+#include "slang/ast/statements/MiscStatements.h"
+#include "slang/ast/symbols/AttributeSymbol.h"
+#include "slang/ast/symbols/BlockSymbols.h"
+#include "slang/ast/symbols/CompilationUnitSymbols.h"
+#include "slang/ast/symbols/InstanceSymbols.h"
+#include "slang/ast/symbols/MemberSymbols.h"
+#include "slang/ast/symbols/ParameterSymbols.h"
+#include "slang/ast/symbols/PortSymbols.h"
+#include "slang/ast/symbols/VariableSymbols.h"
+#include "slang/ast/types/AllTypes.h"
+#include "slang/diagnostics/DiagnosticEngine.h"
+#include "slang/parsing/Preprocessor.h"
+#include "slang/syntax/SyntaxTree.h"
+#include "slang/syntax/SyntaxVisitor.h"
+#include "slang/text/SourceManager.h"
+
+using namespace slang;
+using namespace slang::ast;
+using namespace slang::syntax;
+using std::string;
+
+// The row array and every string it references have a single owner.
+struct Row {
+    const char *tag, *owner, *name, *value;
+    uint64_t a, b;
+};
+struct Result {
+    std::deque<string> strings;
+    std::vector<Row> rows;
+    const char* save(std::string_view s) { return strings.emplace_back(s).c_str(); }
+    void add(const char* tag, std::string_view owner, std::string_view name,
+             std::string_view value = {}, uint64_t a = 0, uint64_t b = 0) {
+        rows.push_back({tag, save(owner), save(name), save(value), a, b});
+    }
+};
+
+struct Locations : SyntaxVisitor<Locations> {
+    SourceManager& sm;
+    Result& out;
+    Locations(SourceManager& sm, Result& out) : sm(sm), out(out) {}
+    void handle(const ModuleDeclarationSyntax& node) {
+        auto start = node.header->moduleKeyword.location();
+        auto end = node.endmodule.location();
+        if (node.kind == SyntaxKind::ModuleDeclaration && sm.isFileLoc(start) &&
+            sm.isFileLoc(end) && start.buffer() == end.buffer() && !node.endmodule.isMissing())
+            out.add("module", sm.getFullPath(start.buffer()).string(), node.header->name.valueText(),
+                    "", start.offset(), end.offset());
+        visitDefault(node);
+    }
+    void strip(const SyntaxNode& n, bool member) {
+        auto r = n.sourceRange();
+        auto start = r.start(), end = r.end();
+        if (!sm.isFileLoc(start) || !sm.isFileLoc(end) || start.buffer() != end.buffer()) {
+            out.add("macro", "", "");
+            return;
+        }
+        out.add("strip", sm.getFullPath(start.buffer()).string(), member ? "member" : "stmt",
+                toString(n.kind), start.offset(), end.offset());
+    }
+    void handle(const ConcurrentAssertionMemberSyntax& n) { strip(n,true); }
+    void handle(const ImmediateAssertionMemberSyntax& n) { strip(n,true); }
+    void handle(const ConcurrentAssertionStatementSyntax& n) { strip(n,false); }
+    void handle(const ImmediateAssertionStatementSyntax& n) { strip(n,false); }
+    void handle(const PropertyDeclarationSyntax& n) { strip(n,true); }
+    void handle(const SequenceDeclarationSyntax& n) { strip(n,true); }
+};
+
+using Symbols = std::set<const Symbol*>;
+struct Uses : ASTVisitor<Uses, VisitFlags::AllGood> {
+    Symbols reads, writes, state;
+    std::vector<std::pair<const Symbol*, uint64_t>> indexes;
+    void handle(const ElementSelectExpression& e) {
+        if (auto* v = e.selector().getSymbolReference()) {
+            if (auto* t = e.value().type->getCanonicalType().as_if<PackedArrayType>())
+                indexes.emplace_back(v, t->range.width());
+        }
+        visitDefault(e);
+    }
+    void handle(const ConcurrentAssertionStatement&) {}
+    void handle(const ImmediateAssertionStatement&) {}
+    void handle(const ValueExpressionBase& e) { reads.insert(&e.symbol); }
+    void handle(const AssignmentExpression& e) {
+        if (e.isNonBlocking()) {
+            if (auto* v = e.left().getSymbolReference()) state.insert(v);
+        }
+        Uses lhs;
+        e.left().visit(lhs);
+        writes.insert(lhs.reads.begin(), lhs.reads.end());
+        visitDefault(e);
+    }
+};
+
+struct Assumptions : ASTVisitor<Assumptions, VisitFlags::Statements> {
+    bool found = false;
+    void handle(const InstanceSymbol&) {}
+    void handle(const ImmediateAssertionStatement& s) {
+        found |= s.assertionKind == AssertionKind::Assume;
+    }
+    void handle(const ConcurrentAssertionStatement& s) {
+        found |= s.assertionKind == AssertionKind::Assume;
+    }
+};
+
+struct Extract {
+    Compilation& comp;
+    Result& out;
+    size_t prefix;
+    std::map<const Symbol*, Symbols> dependencies;
+    std::map<const Symbol*, std::set<string>> drivers;
+    std::map<std::pair<string,string>, Symbols> inputs;
+
+    void slices(const Type& type, const string& path, std::string_view port,
+                const string& select, uint64_t offset) {
+        const Type& t = type.getCanonicalType();
+        auto width = t.getBitWidth();
+        if (auto* record = t.as_if<PackedStructType>()) {
+            for (auto& f : record->membersOfType<FieldSymbol>())
+                slices(f.getType(), path, port, select + "." + string(f.name), offset + f.bitOffset);
+            return;
+        }
+        if (auto* array = t.as_if<PackedArrayType>()) {
+            const auto& elem = array->elementType.getCanonicalType();
+            if (width == 2 || elem.as_if<PackedStructType>() || elem.as_if<PackedArrayType>()) {
+                int64_t index = array->range.right;
+                for (uint64_t i = 0; i < width; i += elem.getBitWidth()) {
+                    slices(elem, path, port, select + "[" + std::to_string(index) + "]", offset+i);
+                    index += array->range.left < array->range.right ? -1 : 1;
+                }
+                return;
+            }
+        }
+        out.add(t.isSigned() ? "signed" : "slice", path, port, select, width, offset);
+    }
+
+    string attr(const Symbol& s) {
+        string result;
+        for (auto* a : comp.getAttributes(s)) {
+            if ((a->name == "anyseq" || a->name == "anyconst") && a->getValue().isTrue()) {
+                if (a->name == "anyseq") return "anyseq";
+                result = a->name;
+            }
+        }
+        return result;
+    }
+    std::vector<const ValueSymbol*> vars;
+    Symbols state;
+    std::set<std::pair<const Symbol*, uint64_t>> indexes;
+
+    void instance(const InstanceSymbol& inst, bool top) {
+        string path = top ? "" : inst.getHierarchicalPath().substr(prefix);
+        out.add("instance", path, inst.getDefinition().name);
+        Assumptions assumptions;
+        inst.body.visit(assumptions);
+        if (assumptions.found) out.add("assume",path,"");
+        for (auto* p : inst.body.getPortList()) {
+            auto* port = p->as_if<PortSymbol>();
+            if (!port || port->direction == ArgumentDirection::Ref)
+                throw std::runtime_error("unsupported port " + string(p->name));
+            auto& t = port->getType();
+            auto width = t.isIntegral() ? t.getBitWidth() : 0;
+            auto dir = port->direction == ArgumentDirection::In ? "input" :
+                       port->direction == ArgumentDirection::Out ? "output" : "inout";
+            out.add("port", path, p->name, dir, width, t.isSigned());
+            if (width) slices(t, path, p->name, "", 0);
+            if (!attr(*port).empty()) out.add("attribute",path,p->name,attr(*port),width);
+            if (top) continue;
+            auto* connection = inst.getPortConnection(*port);
+            if (!connection || !connection->getExpression()) continue;
+            Uses u;
+            connection->getExpression()->visit(u);
+            if (port->direction == ArgumentDirection::In && u.reads.empty())
+                out.add("fixed",path,p->name);
+            if (port->direction == ArgumentDirection::In)
+                inputs[{path,string(p->name)}] = u.reads;
+            else
+                for (auto* s : u.reads) drivers[s].insert(path);
+        }
+        size_t start = vars.size();
+        scan(inst.body, path);
+        for (size_t i = start; i < vars.size(); ++i) {
+            auto* v = vars[i];
+            auto name = v->getHierarchicalPath().substr(prefix);
+            auto& t = v->getType().getCanonicalType();
+            out.add("net", path, name, "", t.getBitWidth());
+            if (state.contains(v)) {
+                auto* array = t.as_if<PackedArrayType>();
+                auto len = array && array->range.right == 0 && array->range.left >= 0
+                               ? array->range.width() : 0;
+                out.add("state", path, name, "", t.getBitWidth(), len);
+            }
+            for (auto [sym, len] : indexes)
+                if (v == sym) out.add("index", path, name, "", t.getBitWidth(), len);
+            for (auto* dep : dependencies[v])
+                if (dep != v && (dep->kind == SymbolKind::Variable || dep->kind == SymbolKind::Net)) {
+                    auto ref = dep->getHierarchicalPath();
+                    if (ref.size() > prefix) out.add("gate", path, name, ref.substr(prefix));
+                }
+        }
+        vars.resize(start);
+    }
+
+    void scan(const Scope& scope, const string& path) {
+        for (auto& s : scope.members()) {
+            Uses u;
+            if (auto* i = s.as_if<InstanceSymbol>()) {
+                if (i->isModule()) instance(*i,false);
+            } else if (auto* a = s.as_if<InstanceArraySymbol>()) scan(*a,path);
+            else if (auto* a = s.as_if<GenerateBlockArraySymbol>()) {
+                for (auto* b : a->entries) if (!b->isUninstantiated) scan(*b,path);
+            } else if (auto* b = s.as_if<GenerateBlockSymbol>()) {
+                if (!b->isUninstantiated) scan(*b,path);
+            } else if (auto* p = s.as_if<ProceduralBlockSymbol>()) p->getBody().visit(u);
+            else if (auto* c = s.as_if<ContinuousAssignSymbol>()) c->getAssignment().visit(u);
+            else if (auto* p = s.as_if<ParameterSymbol>()) {
+                auto& v = p->getValue();
+                if (v.isInteger() && !v.integer().hasUnknown())
+                    out.add("param", path, s.name, v.integer().toString(LiteralBase::Decimal,false));
+            } else if (s.kind == SymbolKind::Net || s.kind == SymbolKind::Variable) {
+                auto& value = s.as<ValueSymbol>();
+                if (auto* expr = value.getInitializer()) {
+                    expr->visit(u);
+                    u.writes.insert(&s);
+                }
+                auto& t = value.getType();
+                if (t.isIntegral() && !s.name.empty()) {
+                    vars.push_back(&value);
+                    auto kind = attr(s);
+                    out.add("variable", path, s.name, kind, t.getBitWidth(), t.isSigned());
+                }
+            }
+            state.insert(u.state.begin(), u.state.end());
+            indexes.insert(u.indexes.begin(), u.indexes.end());
+            for (auto* w : u.writes)
+                dependencies[w].insert(u.reads.begin(), u.reads.end());
+        }
+    }
+    void resolve() {
+        for (auto& [key, pending] : inputs) {
+            for (auto* v : pending) {
+                auto name = v->getHierarchicalPath();
+                if (name.size() > prefix && (v->kind == SymbolKind::Net || v->kind == SymbolKind::Variable))
+                    out.add("gate", key.first, key.first + "." + key.second, name.substr(prefix));
+            }
+            Symbols seen;
+            std::set<string> paths;
+            while (!pending.empty()) {
+                auto* s = *pending.begin();
+                pending.erase(s);
+                if (!seen.insert(s).second) continue;
+                for (auto& path : drivers[s]) paths.insert(path);
+                for (auto* dep : dependencies[s]) pending.insert(dep);
+            }
+            for (auto& path : paths)
+                if (path != key.first) out.add("driver", key.first, key.second, path);
+        }
+    }
+};
+
+extern "C" Result* slang_ffi_read(const char* top, const char* const* files, size_t count,
+    const char* const* inc, size_t ni, const char* const* defs, size_t nd,
+    const Row** rows, size_t* len) noexcept {
+    try {
+        auto result = std::make_unique<Result>();
+        try {
+            SourceManager sm;
+            for (size_t i=0; i<ni; ++i) (void)sm.addUserDirectories(inc[i]);
+            parsing::PreprocessorOptions pp;
+            for (size_t i=0; i<nd; ++i) pp.predefines.emplace_back(defs[i]);
+            CompilationOptions opts;
+            if (top) opts.topModules.emplace(top);
+            Bag bag;
+            bag.set(pp);
+            bag.set(opts);
+            std::vector<std::string_view> paths(files, files+count);
+            auto tree = SyntaxTree::fromFiles(paths, sm, bag);
+            if (!tree) throw std::runtime_error(tree.error().first.message());
+            Compilation comp(bag);
+            comp.addSyntaxTree(*tree);
+            DiagnosticEngine engine(sm);
+            Diagnostics errors;
+            for (auto& d : top ? comp.getAllDiagnostics() : comp.getParseDiagnostics())
+                if (engine.getSeverity(d.code,d.location) >= DiagnosticSeverity::Error)
+                    errors.push_back(d);
+            if (!errors.empty()) throw std::runtime_error(DiagnosticEngine::reportAll(sm,errors));
+            Locations loc(sm,*result);
+            (*tree)->root().visit(loc);
+            if (top) {
+                auto instances = comp.getRoot().topInstances;
+                if (instances.size()!=1) throw std::runtime_error("expected one top");
+                Extract e{comp,*result,instances[0]->getHierarchicalPath().size()+1};
+                e.instance(*instances[0],true);
+                e.resolve();
+            }
+        } catch (const std::exception& e) {
+            result->add("error","",e.what());
+        }
+        *rows = result->rows.data();
+        *len = result->rows.size();
+        return result.release();
+    } catch (...) { return nullptr; }
+}
+extern "C" void slang_ffi_result_free(Result* r) { delete r; }

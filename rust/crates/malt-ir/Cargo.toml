@@ -1,0 +1,15 @@
+[package]
+name = "malt-ir"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+tempfile = "3"
+malt-counter = { path = "../malt-counter" }
+cadical-sys = { path = "../cadical-sys" }
+slang-sys = { path = "../slang-sys", optional = true }
+
+[features]
+simulation = ["dep:slang-sys"]

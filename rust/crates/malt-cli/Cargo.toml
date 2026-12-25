@@ -1,0 +1,18 @@
+[package]
+name = "malt-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+malt-ir = { path = "../malt-ir", features = ["simulation"] }
+malt-counter = { path = "../malt-counter" }
+malt-automaton = { path = "../malt-automaton" }
+malt-sygus = { path = "../malt-sygus" }
+slang-sys = { path = "../slang-sys" }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+
+[[bin]]
+name = "malt"
+path = "src/main.rs"
