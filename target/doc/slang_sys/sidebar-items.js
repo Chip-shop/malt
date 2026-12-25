@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["ElaboratedInstance","ModuleInfo","Port","Slice","Sources","Span"]};

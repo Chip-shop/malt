@@ -1,0 +1,1 @@
+{"rustc":18191788662026315183,"features":"[]","declared_features":"[]","target":6791508000587735498,"profile":14403354456865215262,"path":5744727142056120979,"deps":[[13284906158045295439,"cadical_sys",false,12857607592155483252]],"local":[{"Precalculated":"1798242714.838238256s (src/predicates.rs)"}],"rustflags":["-D","warnings"],"config":9396254390672932401,"compile_kind":0}

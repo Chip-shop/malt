@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Verdict"],"struct":["Design","Monitor","Obligation","Oracle","Proof"]};

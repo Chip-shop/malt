@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Atom"],"fn":["fit"],"struct":["Learned"],"type":["Traces"]};

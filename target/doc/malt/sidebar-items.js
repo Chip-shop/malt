@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Action"],"fn":["execute","main","paths","read","solve","strings"],"mod":["conservation"],"struct":["Conservation"],"type":["Result"]};

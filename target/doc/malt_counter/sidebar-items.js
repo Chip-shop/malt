@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Filter"],"fn":["count","discover","facts_at_ends","laws"],"mod":["mine"],"struct":["Array","ArraySum","Fact","Feature","Ghost","Law"],"type":["LinearLaws"]};

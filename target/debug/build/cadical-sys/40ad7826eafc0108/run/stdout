@@ -1,0 +1,4 @@
+cargo:rerun-if-env-changed=CADICAL_LIB_DIR
+cargo:rustc-link-search=native=/home/magna/Projects/Crisp/experiment/crisp-engineer-sol1-high/chip-shop-submodules-20261204/verify-crisp/src/components/cvc5/packages/1.4.2/lib
+cargo:rustc-link-lib=static=cadical
+cargo:rustc-link-lib=stdc++

@@ -336,8 +336,10 @@ mod tests {
     }
     #[test]
     fn host_rtl() {
-        let root =
-            Path::new("/home/magna/Projects/Crisp/experiment/ebmc-oss-sweep-astra36-high/repos");
+        let Some(root_os) = std::env::var_os("MALT_OSS_REPOS") else {
+            return;
+        };
+        let root = Path::new(&root_os);
         if !root.exists() {
             return;
         }

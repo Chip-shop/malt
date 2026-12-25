@@ -1,0 +1,10 @@
+/home/magna/.gemini/antigravity-cli/brain/bdd74513-4319-4bbb-8e2b-c4e445e51f5a/scratch/malt-pr26/target/debug/build/anstyle/d2069cc7f30bb4d8/out/anstyle-d2069cc7f30bb4d8.d: /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/lib.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/macros.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/color.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/effect.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/reset.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/style.rs
+
+/home/magna/.gemini/antigravity-cli/brain/bdd74513-4319-4bbb-8e2b-c4e445e51f5a/scratch/malt-pr26/target/debug/build/anstyle/d2069cc7f30bb4d8/out/libanstyle-d2069cc7f30bb4d8.rmeta: /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/lib.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/macros.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/color.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/effect.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/reset.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/style.rs
+
+/home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/lib.rs:
+/home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/macros.rs:
+/home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/color.rs:
+/home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/effect.rs:
+/home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/reset.rs:
+/home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/anstyle-1.0.15/src/style.rs:

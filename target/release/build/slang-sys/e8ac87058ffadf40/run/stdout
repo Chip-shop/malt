@@ -1,0 +1,11 @@
+cargo:rustc-link-arg=-no-pie
+cargo:rerun-if-env-changed=SLANG_ROOT
+cargo:rerun-if-env-changed=SLANG_BUILD_DIR
+cargo:rerun-if-env-changed=CXX
+cargo:rerun-if-changed=bridge.cpp
+cargo:rustc-link-search=native=/home/magna/.gemini/antigravity-cli/brain/bdd74513-4319-4bbb-8e2b-c4e445e51f5a/scratch/malt-pr26/target/release/build/slang-sys/e8ac87058ffadf40/out
+cargo:rustc-link-search=native=/home/magna/Projects/Crisp/experiment/crisp-engineer-sol1-high/chip-shop-submodules-20261204/verify-crisp/src/components/slang/build/lib64
+cargo:rustc-link-lib=static=bridge
+cargo:rustc-link-lib=static=svlang
+cargo:rustc-link-lib=static=fmt
+cargo:rustc-link-lib=stdc++

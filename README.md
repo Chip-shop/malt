@@ -1,4 +1,6 @@
-# SMART
+# MALT / SMART
+
+> **New Rust implementation (`rust/`)**: A self-contained, zero-`cvc5` Rust workspace implementing MALT's core hardware **SVA SyGuS** (`malt-sygus`), BFS-canonical **SAT automaton synthesis** (`malt-automaton`), and exact **linear/array-sum conservation mining** (`malt-counter`) directly over Slang (`slang-sys`) and CaDiCaL (`cadical-sys`) is now available under [`rust/`](rust/README.md). Legacy C++ `smart/` remains intact below.
 
 SMART is an automated specification-mining tool for Verilog designs. It mines
 candidate **SystemVerilog Assertions (SVA)** from simulation traces, then uses

@@ -1,0 +1,1 @@
+{"rustc":18191788662026315183,"features":"[]","declared_features":"[]","target":15956036299845361255,"profile":14403354456865215262,"path":14246685913542906849,"deps":[[12806586552170158138,"build_script_build",false,13639921703933030533]],"local":[{"Precalculated":"1798242769.625643275s (src/lib.rs)"}],"rustflags":["-D","warnings"],"config":9396254390672932401,"compile_kind":0}

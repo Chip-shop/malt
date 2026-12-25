@@ -1,0 +1,35 @@
+name: Rust MALT CI
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+
+jobs:
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        working-directory: rust
+        run: cargo fmt --all -- --check
+      - name: Build CaDiCaL static library
+        run: |
+          git clone --depth 1 https://github.com/arminbiere/cadical.git /tmp/cadical
+          cd /tmp/cadical && ./configure && make -j"$(nproc)"
+          echo "CADICAL_LIB_DIR=/tmp/cadical/build" >> "$GITHUB_ENV"
+      - name: Clippy and test core crates (no Slang required)
+        working-directory: rust
+        run: |
+          cargo clippy --locked -p cadical-sys -p malt-ir -p malt-sygus -p malt-automaton -p malt-counter --all-targets -- -D warnings
+          cargo test --locked --release -p cadical-sys -p malt-ir -p malt-sygus -p malt-automaton -p malt-counter
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p cadical-sys -p malt-ir -p malt-sygus -p malt-automaton -p malt-counter

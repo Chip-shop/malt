@@ -1,0 +1,2 @@
+window.ALL_CRATES = [{"c":"cadical_sys"},{"c":"malt"},{"c":"malt_automaton"},{"c":"malt_counter"},{"c":"malt_ir"},{"c":"malt_sygus"},{"c":"slang_sys"}];
+//{"start":21,"fragment_lengths":[19,13,23,21,16,19,18]}

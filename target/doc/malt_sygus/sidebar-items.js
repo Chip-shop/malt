@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Rule","Word"],"mod":["graph"],"struct":["Clause","Examples","LazyLearner"]};

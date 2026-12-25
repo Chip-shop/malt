@@ -1,0 +1,10 @@
+/home/magna/.gemini/antigravity-cli/brain/bdd74513-4319-4bbb-8e2b-c4e445e51f5a/scratch/malt-pr26/target/release/build/autocfg/cf29561edb67288d/out/autocfg-cf29561edb67288d.d: /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/lib.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/error.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/rustc.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/version.rs
+
+/home/magna/.gemini/antigravity-cli/brain/bdd74513-4319-4bbb-8e2b-c4e445e51f5a/scratch/malt-pr26/target/release/build/autocfg/cf29561edb67288d/out/libautocfg-cf29561edb67288d.rlib: /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/lib.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/error.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/rustc.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/version.rs
+
+/home/magna/.gemini/antigravity-cli/brain/bdd74513-4319-4bbb-8e2b-c4e445e51f5a/scratch/malt-pr26/target/release/build/autocfg/cf29561edb67288d/out/libautocfg-cf29561edb67288d.rmeta: /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/lib.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/error.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/rustc.rs /home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/version.rs
+
+/home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/lib.rs:
+/home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/error.rs:
+/home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/rustc.rs:
+/home/magna/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/autocfg-1.5.2/src/version.rs:
