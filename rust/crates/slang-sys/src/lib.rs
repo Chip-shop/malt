@@ -1,0 +1,360 @@
+//! Slang owns the elaboration arena. Only copied metadata crosses into callers.
+use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString, c_char, c_void},
+    ops::Range,
+    path::{Path, PathBuf},
+};
+type Str = *const c_char;
+#[repr(C)]
+struct Row {
+    tag: Str,
+    owner: Str,
+    name: Str,
+    value: Str,
+    a: u64,
+    b: u64,
+}
+unsafe extern "C" {
+    fn slang_ffi_read(
+        top: Str,
+        files: *const Str,
+        n: usize,
+        inc: *const Str,
+        ni: usize,
+        defs: *const Str,
+        nd: usize,
+        rows: *mut *const Row,
+        len: *mut usize,
+    ) -> *mut c_void;
+    fn slang_ffi_result_free(owner: *mut c_void);
+}
+struct Owner(*mut c_void);
+impl Drop for Owner {
+    fn drop(&mut self) {
+        unsafe { slang_ffi_result_free(self.0) }
+    }
+}
+/// Ordered SystemVerilog paths, include directories and macro definitions.
+#[derive(Debug, Default, Clone)]
+pub struct Sources {
+    pub files: Vec<String>,
+    pub includes: Vec<String>,
+    pub defines: Vec<String>,
+}
+#[derive(Debug, Clone)]
+pub struct Slice {
+    pub select: String,
+    pub width: u64,
+    pub lsb: u64,
+    pub signed: bool,
+}
+#[derive(Debug, Clone)]
+pub struct Port {
+    pub name: String,
+    pub direction: String,
+    pub width: u64,
+    pub signed: bool,
+    pub slices: Vec<Slice>,
+    pub drivers: Vec<String>,
+    pub fixed: bool,
+}
+#[derive(Default, Debug, Clone)]
+pub struct ElaboratedInstance {
+    pub path: String,
+    pub module: String,
+    pub ports: Vec<Port>,
+    pub has_assume: bool,
+    /// Relative hierarchical name, packed width, outer dimension.
+    pub state: Vec<(String, u64, u64)>,
+    pub indexes: Vec<(String, u64, u64)>,
+    pub gates: Vec<(String, String)>,
+    pub free_regs: BTreeMap<String, (String, u64)>,
+    pub variables: BTreeMap<String, (u64, bool)>,
+    pub parameters: BTreeMap<String, String>,
+}
+impl ElaboratedInstance {
+    fn control(&self, choices: &[&str]) -> Option<&str> {
+        self.ports
+            .iter()
+            .filter(|p| p.width == 1 && p.direction == "input")
+            .find(|p| choices.contains(&p.name.as_str()))
+            .map(|p| p.name.as_str())
+    }
+    pub fn clock(&self) -> Option<&str> {
+        self.control(&["clk", "clk_i", "clock", "clock_i", "aclk"])
+    }
+    pub fn reset(&self) -> Option<(&str, bool)> {
+        let n = self.control(&[
+            "rst", "rst_i", "reset", "reset_i", "rst_n", "rst_ni", "reset_n", "reset_ni", "aresetn",
+        ])?;
+        Some((n, n.ends_with('n') || n.ends_with("ni")))
+    }
+}
+#[derive(Debug)]
+pub struct Span {
+    pub file: PathBuf,
+    pub name: String,
+    pub start: usize,
+    pub endmodule: usize,
+}
+/// Owned elaboration metadata. Instance paths are relative to the top
+/// and the empty path denotes the top itself.
+#[derive(Default, Debug)]
+pub struct ModuleInfo {
+    pub order: Vec<String>,
+    pub widths: BTreeMap<String, u64>,
+    pub instances: BTreeMap<String, ElaboratedInstance>,
+    pub spans: Vec<Span>,
+    edits: Vec<(PathBuf, Range<usize>, bool)>,
+    macros: bool,
+}
+impl ModuleInfo {
+    pub fn top(&self) -> Option<&ElaboratedInstance> {
+        self.instances.get("")
+    }
+    pub fn insert(&self, file: &Path, module: &str, addition: &str) -> Result<String, String> {
+        let file = file.canonicalize().map_err(|e| e.to_string())?;
+        let matches: Vec<_> = self
+            .spans
+            .iter()
+            .filter(|s| s.file == file && s.name == module)
+            .collect();
+        let [span] = matches.as_slice() else {
+            return Err("missing or ambiguous module".into());
+        };
+        let mut text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+        if text.get(span.endmodule..span.endmodule + 9) != Some("endmodule") {
+            return Err("invalid endmodule span".into());
+        }
+        text.insert_str(span.endmodule, &format!("\n{addition}\n"));
+        Ok(text)
+    }
+    /// Produces simulation input only. Macro expansions cannot be spliced safely.
+    pub fn strip(&self, file: &Path) -> Result<String, String> {
+        if self.macros {
+            return Err("macro-generated assertion".into());
+        }
+        let file = file.canonicalize().map_err(|e| e.to_string())?;
+        let mut text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        for (path, range, member) in self.edits.iter().rev() {
+            if *path == file {
+                if text.get(range.clone()).is_none() {
+                    return Err("invalid assertion range".into());
+                }
+                text.replace_range(range.clone(), if *member { " " } else { ";" });
+            }
+        }
+        Ok(text)
+    }
+}
+impl Sources {
+    /// Elaborate via Slang and copy the result before releasing the C++ arena.
+    pub fn read(&self, top: Option<&str>) -> Result<ModuleInfo, String> {
+        if self.files.is_empty() {
+            return Err("missing source files".into());
+        }
+        let mut includes = self.includes.clone();
+        for f in &self.files {
+            if let Some(p) = Path::new(f).parent() {
+                includes.push(p.display().to_string())
+            }
+        }
+        let defs: Vec<_> = self
+            .defines
+            .iter()
+            .map(|s| {
+                if s.contains('=') {
+                    s.clone()
+                } else {
+                    format!("{s}=")
+                }
+            })
+            .collect();
+        let strings = self
+            .files
+            .iter()
+            .chain(&includes)
+            .chain(&defs)
+            .map(|s| CString::new(s.as_str()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let ptrs: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
+        let (files, rest) = ptrs.split_at(self.files.len());
+        let (inc, defs) = rest.split_at(includes.len());
+        let top = top
+            .map(CString::new)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let mut len = 0;
+        let mut rows = std::ptr::null();
+        let owner = Owner(unsafe {
+            slang_ffi_read(
+                top.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                files.as_ptr(),
+                files.len(),
+                inc.as_ptr(),
+                inc.len(),
+                defs.as_ptr(),
+                defs.len(),
+                &mut rows,
+                &mut len,
+            )
+        });
+        if owner.0.is_null() {
+            return Err("Slang bridge failed".into());
+        }
+        let mut result = ModuleInfo::default();
+        if len == 0 {
+            return Ok(result);
+        }
+        // SAFETY: the owner retains all rows and NUL-terminated strings until the loop finishes.
+        for r in unsafe { std::slice::from_raw_parts(rows, len) } {
+            let copy = |p| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+            let (tag, key, name, value) = (copy(r.tag), copy(r.owner), copy(r.name), copy(r.value));
+            let (width, signed) = (r.a, r.b != 0);
+            match tag.as_str() {
+                "error" => return Err(name),
+                "net" => {
+                    result.widths.insert(name, width);
+                }
+                "macro" => result.macros = true,
+                "module" => result.spans.push(Span {
+                    file: key.into(),
+                    name,
+                    start: r.a as usize,
+                    endmodule: r.b as usize,
+                }),
+                "strip" => {
+                    result
+                        .edits
+                        .push((key.into(), r.a as usize..r.b as usize, name == "member"))
+                }
+                "instance" => {
+                    result.order.push(key.clone());
+                    result.instances.insert(
+                        key.clone(),
+                        ElaboratedInstance {
+                            path: key,
+                            module: name,
+                            ..Default::default()
+                        },
+                    );
+                }
+                _ => {
+                    let inst = result.instances.get_mut(&key).ok_or("invalid instance")?;
+                    match tag.as_str() {
+                        "state" => inst.state.push((name, width, r.b)),
+                        "index" => inst.indexes.push((name, width, r.b)),
+                        "gate" => inst.gates.push((name, value)),
+                        "assume" => inst.has_assume = true,
+                        "fixed" => inst.ports.last_mut().ok_or("missing fixed port")?.fixed = true,
+                        "port" => inst.ports.push(Port {
+                            name,
+                            direction: value,
+                            width,
+                            signed,
+                            slices: vec![],
+                            drivers: vec![],
+                            fixed: false,
+                        }),
+                        "slice" | "signed" => inst
+                            .ports
+                            .last_mut()
+                            .ok_or("invalid slice")?
+                            .slices
+                            .push(Slice {
+                                select: value,
+                                width,
+                                lsb: r.b,
+                                signed: tag == "signed",
+                            }),
+                        "driver" => inst
+                            .ports
+                            .iter_mut()
+                            .find(|p| p.name == name)
+                            .ok_or("invalid driver")?
+                            .drivers
+                            .push(value),
+                        "param" => {
+                            inst.parameters.insert(name, value);
+                        }
+                        "attribute" | "variable" => {
+                            if tag == "variable" {
+                                inst.variables.insert(name.clone(), (width, signed));
+                            }
+                            if !value.is_empty() {
+                                inst.free_regs.insert(name, (value, width));
+                            }
+                        }
+                        _ => return Err("unknown bridge record".into()),
+                    }
+                }
+            }
+        }
+        for i in result.instances.values_mut() {
+            for p in &mut i.ports {
+                p.slices.sort_by_key(|s| s.lsb)
+            }
+        }
+        result.edits.sort_by_key(|e| e.1.start);
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hierarchy_and_splices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("top.sv");
+        let child = dir.path().join("child.sv");
+        std::fs::write(&child,"typedef struct packed {logic [3:0] data; logic flag;} msg; module leaf(input msg [1:0] x, output msg [1:0] y); assign y=x; endmodule").unwrap();
+        std::fs::write(&path,"module top(input logic clk,rst_n); (* anyseq *) logic [9:0] a; wire [9:0] b,c; leaf u(a,b); assign c=~b; leaf v(c,); `EMPTY check_a: assert property (@(posedge clk) a==a); always_comb if(rst_n) assume(a!=0); endmodule").unwrap();
+        let src = Sources {
+            files: vec![child.display().to_string(), path.display().to_string()],
+            defines: vec!["EMPTY".into()],
+            ..Default::default()
+        };
+        let info = src.read(Some("top")).unwrap();
+        let p = &info.instances["v"].ports[0];
+        assert_eq!(p.drivers, ["u"]);
+        assert_eq!(p.slices[0].select, "[0].flag");
+        assert_eq!(p.slices[3].lsb, 6);
+        assert_eq!(info.top().unwrap().free_regs["a"].1, 10);
+        assert_eq!(info.top().unwrap().reset(), Some(("rst_n", true)));
+        assert!(
+            info.insert(&path, "top", "wire extra;")
+                .unwrap()
+                .contains("extra;\nendmodule")
+        );
+        let plain = info.strip(&path).unwrap();
+        assert!(!plain.contains("assert") && !plain.contains("assume"));
+        std::fs::write(path, plain).unwrap();
+        src.read(Some("top")).unwrap();
+    }
+    #[test]
+    fn host_rtl() {
+        let root =
+            Path::new("/home/magna/Projects/Crisp/experiment/ebmc-oss-sweep-astra36-high/repos");
+        if !root.exists() {
+            return;
+        }
+        let files = [
+            "common_cells/src/cc_binary_to_gray.sv",
+            "common_cells/src/cc_gray_to_binary.sv",
+            "ibex/rtl/ibex_counter.sv",
+        ]
+        .map(|f| root.join(f).display().to_string())
+        .to_vec();
+        let src = Sources {
+            files,
+            ..Default::default()
+        };
+        for top in ["cc_gray_to_binary", "cc_binary_to_gray", "ibex_counter"] {
+            assert_eq!(src.read(Some(top)).unwrap().top().unwrap().module, top)
+        }
+        assert!(src.read(Some("missing")).is_err());
+    }
+}

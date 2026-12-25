@@ -1,0 +1,639 @@
+//! Only closed RTL checks can create proof evidence. Search and cut queries
+//! have no API for promoting a trace, solver status or log to a verdict.
+use crate::process::{Output, run};
+use std::{fs, io, path::PathBuf, process::Command, time::Duration};
+/// Only the RTL oracle can issue proof evidence. Unknown includes inconclusive
+/// searches, failed dependencies and unsuccessful certificate checks.
+#[derive(Debug)]
+pub enum Verdict {
+    Proved(Proof),
+    Refuted,
+    Unknown,
+}
+/// Opaque evidence tied to the exact RTL goal and replay engine.
+///
+/// ```compile_fail
+/// use malt_ir::{Verdict,formal::Proof};
+/// let _ = Verdict::Proved(Proof {goal: "fake".into(), engine: "solver"});
+/// ```
+#[derive(Debug)]
+pub struct Proof {
+    goal: String,
+    engine: &'static str,
+}
+impl Proof {
+    pub fn goal(&self) -> &str {
+        &self.goal
+    }
+    pub fn engine(&self) -> &'static str {
+        self.engine
+    }
+}
+/// Ordered absolute paths, elaboration options and sampling controls.
+/// Reset is a signal name paired with its active-low flag.
+#[derive(Clone, Debug, Default)]
+pub struct Design {
+    pub files: Vec<PathBuf>,
+    pub includes: Vec<PathBuf>,
+    pub defines: Vec<String>,
+    pub top: String,
+    pub clock: String,
+    pub reset: Option<(String, bool)>,
+}
+/// Replay using trusted external executables and a fresh absolute work directory.
+/// The timeout applies separately to each process group.
+#[derive(Clone, Debug)]
+pub struct Oracle {
+    pub design: Design,
+    pub ebmc: PathBuf,
+    pub crisp: PathBuf,
+    pub checker: PathBuf,
+    pub work: PathBuf,
+    pub timeout: Duration,
+    pub jobs: usize,
+    pub bound: u32,
+}
+fn valid(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.$[]".contains(&b))
+}
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid RTL query")
+}
+fn result<'a>(o: &'a Output, goal: &str) -> Option<(&'a str, &'a str)> {
+    let prefix = format!("[{goal}] ");
+    let mut lines = o
+        .stdout
+        .rsplit_once("** Results:")?
+        .1
+        .lines()
+        .filter_map(|s| s.strip_prefix(&prefix));
+    let pair = lines.next()?.rsplit_once(": ")?;
+    lines.next().is_none().then_some(pair)
+}
+impl Oracle {
+    /// Build a search command for this RTL. Its output carries no proof evidence.
+    pub fn command(&self) -> io::Result<Command> {
+        let d = &self.design;
+        if !valid(&d.top)
+            || !valid(&d.clock)
+            || d.files.is_empty()
+            || d.files
+                .iter()
+                .chain(&d.includes)
+                .any(|f| !f.is_absolute() || f.to_string_lossy().contains(['\r', '\n']))
+            || d.defines.iter().any(|s| s.contains(['\r', '\n']))
+        {
+            return Err(invalid());
+        }
+        let mut c = Command::new(&self.ebmc);
+        c.current_dir(&self.work)
+            .args(["--frontend", "slang-strict", "--top", &d.top])
+            .args(&d.files);
+        for inc in &d.includes {
+            c.arg("-I").arg(inc);
+        }
+        for def in &d.defines {
+            c.args(["-D", def]);
+        }
+        if let Some((rst, low)) = &d.reset {
+            if !valid(rst) {
+                return Err(invalid());
+            }
+            c.arg("--reset")
+                .arg(format!("{}.{rst}==1'b{}", d.top, u8::from(!low)));
+        }
+        Ok(c)
+    }
+    fn exec(&self, c: &mut Command, name: &str) -> io::Result<Output> {
+        let out = run(c, self.timeout)?;
+        fs::write(
+            self.work.join(format!("{name}.log")),
+            format!("{}\n{}", out.stdout, out.stderr),
+        )?;
+        Ok(out)
+    }
+    /// Resolve a unique safety assertion by full path or local name.
+    pub fn resolve(&self, module: &str, goal: Option<&str>) -> io::Result<String> {
+        let prefix = if module.is_empty() {
+            format!("{}.", self.design.top)
+        } else {
+            format!("{}.{}.", self.design.top, module)
+        };
+        let goals = self
+            .goals()?
+            .into_iter()
+            .filter(|g| match goal {
+                Some(name) if name.starts_with(&format!("{}.", self.design.top)) => g == name,
+                Some(name) => g.starts_with(&prefix) && g.ends_with(&format!(".{name}")),
+                None => g.starts_with(&prefix),
+            })
+            .collect::<Vec<_>>();
+        if goals.len() != 1 {
+            return Err(io::Error::other(format!(
+                "expected one safety assertion, found {goals:?}"
+            )));
+        }
+        Ok(goals[0].clone())
+    }
+    pub fn goals(&self) -> io::Result<Vec<String>> {
+        let out = self.exec(self.command()?.arg("--show-properties"), "properties")?;
+        if !out.status.success() {
+            return Err(io::Error::other(out.stderr));
+        }
+        let prefix = format!("{}.", self.design.top);
+        Ok(out
+            .stdout
+            .lines()
+            .filter_map(|l| l.split_once(": "))
+            .filter(|(n, b)| n.starts_with(&prefix) && valid(n) && b.starts_with("always "))
+            .map(|(id, _)| id.to_string())
+            .collect())
+    }
+    /// Prove existence of a legal infinite behavior under all design assumptions.
+    /// EBMC certifies a lasso or total extension for an actual refutation.
+    fn feasible(&self) -> io::Result<bool> {
+        let d = &self.design;
+        let goal = format!("{}.malt_live.witness", d.top);
+        let monitor = format!(
+            "module malt_live_monitor(input wire clk); wire never_true = 1'b0; witness: assert property (@(posedge clk) never_true); endmodule\nbind {} malt_live_monitor malt_live(.clk({}));\n",
+            d.top, d.clock
+        );
+        let path = self.work.join("live.sv");
+        fs::write(&path, monitor)?;
+        let out = self.exec(
+            self.command()?
+                .arg(path)
+                .args(["--new-ic3", "--property", &goal]),
+            "feasibility",
+        )?;
+        Ok(out.status.code() == Some(10)
+            && result(&out, &goal).is_some_and(|(_, s)| s == "REFUTED"))
+    }
+    /// A bounded failure may refute a safety goal. A bounded success
+    /// cannot discharge it, even at a large horizon.
+    pub fn refuted(&self, goal: &str) -> io::Result<bool> {
+        if !valid(goal) {
+            return Err(invalid());
+        }
+        let out = self.exec(
+            self.command()?
+                .args(["--property", goal, "--bound"])
+                .arg(self.bound.min(6).to_string()),
+            "base",
+        )?;
+        Ok(out.status.code() == Some(10)
+            && result(&out, goal)
+                .is_some_and(|(body, s)| body.starts_with("always ") && s == "REFUTED"))
+    }
+    /// Check a named safety assertion with unbounded induction or IC3.
+    pub fn verify(&self, goal: &str) -> io::Result<Verdict> {
+        if !self.goals()?.iter().any(|g| g == goal) {
+            return Err(invalid());
+        }
+        for (name, args) in [
+            (
+                "kind",
+                vec![
+                    "--k-induction".into(),
+                    "--bound".into(),
+                    self.bound.to_string(),
+                ],
+            ),
+            ("ic3", vec!["--new-ic3".into()]),
+        ] {
+            let out = self.exec(self.command()?.args(["--property", goal]).args(args), name)?;
+            if let Some((body, status)) = result(&out, goal)
+                && body.starts_with("always ")
+            {
+                match (out.status.code(), status) {
+                    (Some(10), "REFUTED") => return Ok(Verdict::Refuted),
+                    (Some(0), "PROVED") => {
+                        if out.stdout.contains(": ASSUMED") && !self.feasible()? {
+                            return Ok(Verdict::Unknown);
+                        }
+                        return Ok(Verdict::Proved(Proof {
+                            goal: goal.into(),
+                            engine: name,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Verdict::Unknown)
+    }
+}
+
+/// Only passive, checked monitor logic can be introduced into composition.
+/// Each signal is a hierarchical reference and a packed width. Predicates
+/// use s0, s1, ... and their previous samples p0, p1, ...
+#[derive(Default, Clone)]
+pub struct Monitor {
+    pub signals: Vec<(String, u8)>,
+    pub facts: Vec<crate::Expr>,
+    pub counters: Vec<(u8, crate::Expr, crate::Expr)>,
+    pub state: Option<(u8, crate::Expr)>,
+}
+impl Monitor {
+    /// Emit a bindable assertion, or an assumption for bounded search.
+    /// Proof replay always regenerates assertion logic from typed facts.
+    pub fn render(&self, d: &Design, assume: bool) -> io::Result<String> {
+        self.named(
+            d,
+            assume,
+            if assume {
+                "malt_candidate"
+            } else {
+                "malt_invariant"
+            },
+        )
+    }
+    fn named(&self, d: &Design, assume: bool, id: &str) -> io::Result<String> {
+        use crate::Expr;
+        if !valid(&d.top) || !valid(&d.clock) || d.reset.as_ref().is_some_and(|(r, _)| !valid(r)) {
+            return Err(invalid());
+        }
+        fn validate(
+            e: &Expr,
+            count: usize,
+            history: &mut std::collections::BTreeSet<usize>,
+        ) -> io::Result<()> {
+            match e {
+                Expr::Signal(s) => {
+                    let id = s
+                        .strip_prefix(['s', 'p'])
+                        .filter(|x| x.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .filter(|&i| i < count)
+                        .ok_or_else(invalid)?;
+                    if s.starts_with('p') {
+                        history.insert(id);
+                    }
+                }
+                Expr::Const(_) => (),
+                Expr::Binary(_, a, b) => {
+                    validate(a, count, history)?;
+                    validate(b, count, history)?;
+                }
+                Expr::Not(x) | Expr::ZeroExtend(x, 1..=128) => validate(x, count, history)?,
+                Expr::Mux(a, b, c) => {
+                    validate(a, count, history)?;
+                    validate(b, count, history)?;
+                    validate(c, count, history)?;
+                }
+                _ => return Err(invalid()),
+            }
+            Ok(())
+        }
+        let mut history = std::collections::BTreeSet::new();
+        let mut sv = format!("module {id}_monitor(input wire clk, rst);\n");
+        let mut widths = vec![];
+        for (i, (path, w)) in self.signals.iter().enumerate() {
+            if !valid(path) || *w == 0 {
+                return Err(invalid());
+            }
+            sv += &format!("wire [{}:0] s{i} = {}.{path};\n", w - 1, d.top);
+            widths.push(*w)
+        }
+        for (w, up, down) in &self.counters {
+            validate(up, widths.len(), &mut history)?;
+            validate(down, widths.len(), &mut history)?;
+            if *w == 0 || *w > 128 || !history.is_empty() {
+                return Err(invalid());
+            }
+            let i = widths.len();
+            widths.push(*w);
+            sv += &format!(
+                "reg [{}:0] s{i} = 0; always @(posedge clk) s{i} <= rst ? 0 : s{i} + {w}'({up}) - {w}'({down});\n",
+                w - 1
+            )
+        }
+        if let Some((width, next)) = &self.state {
+            if !(1..=128).contains(width) {
+                return Err(invalid());
+            }
+            let i = widths.len();
+            widths.push(*width);
+            validate(next, widths.len(), &mut history)?;
+            if !history.is_empty() {
+                return Err(invalid());
+            }
+            sv += &format!(
+                "reg [{}:0] s{i} = 0; always @(posedge clk) s{i} <= rst ? 0 : {next};\n",
+                width - 1
+            );
+        }
+        let mut terms = vec![];
+        let mut facts = String::new();
+        for (i, f) in self.facts.iter().enumerate() {
+            let mut past = std::collections::BTreeSet::new();
+            validate(f, widths.len(), &mut past)?;
+            let gate = if past.is_empty() { "" } else { "!sampled || " };
+            history.extend(past);
+            facts += &format!("wire f{i} = rst || {gate}({f});\n");
+            terms.push(format!("f{i}"))
+        }
+        if !history.is_empty() {
+            sv += "reg sampled = 0; always @(posedge clk) sampled <= !rst;\n";
+            for i in history {
+                sv += &format!(
+                    "reg [{}:0] p{i} = 0; always @(posedge clk) p{i} <= rst ? 0 : s{i};\n",
+                    widths[i] - 1
+                )
+            }
+        }
+        sv += &facts;
+        if terms.is_empty() {
+            return Err(invalid());
+        }
+        let kind = if assume { "assume" } else { "assert" };
+        let reset = d.reset.as_ref().map_or_else(
+            || "1'b0".into(),
+            |(name, low)| format!("{}{name}", if *low { "!" } else { "" }),
+        );
+        sv += &format!(
+            "contract: {kind} property (@(posedge clk) {});\nendmodule\nbind {} {id}_monitor {id} (.clk({}), .rst({reset}));\n",
+            terms.join(" && "),
+            d.top,
+            d.clock
+        );
+        Ok(sv)
+    }
+}
+/// A checked assertion for an external Crisp replay. Only the final
+/// obligation may omit its monitor, in which case it checks the RTL goal.
+pub struct Obligation<'a> {
+    pub name: &'a str,
+    pub monitor: Option<&'a Monitor>,
+    pub cuts: &'a [String],
+    pub uses: Option<&'a str>,
+    /// None selects PDR.
+    pub induction: Option<u32>,
+}
+impl Oracle {
+    /// Replay an ordered list of passive assertions with Crisp. Dependencies
+    /// must point backward. Raw SALT, SV and solver statuses are never inputs.
+    pub fn replay(
+        &self,
+        goal: &str,
+        steps: &[Obligation<'_>],
+        certify: bool,
+    ) -> io::Result<Verdict> {
+        if steps.is_empty() || !self.goals()?.iter().any(|g| g == goal) {
+            return Err(invalid());
+        }
+        let mut plan = String::new();
+        let mut sv = String::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, step) in steps.iter().enumerate() {
+            let name = step.name;
+            if name.is_empty()
+                || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || step.uses.is_some_and(|id| !seen.contains(id))
+                || !seen.insert(name)
+                || step.monitor.is_none() != (i + 1 == steps.len())
+            {
+                return Err(invalid());
+            }
+            plan += &format!("\n[obligation {name}]\n");
+            if let Some(k) = step.induction {
+                plan += &format!("mode kind\ndepth {}\n", k.max(1));
+            } else {
+                plan += "mode pdr\n";
+            }
+            if let Some(id) = step.uses {
+                plan += &format!("use {id}\n");
+            }
+            for net in step.cuts {
+                if !valid(net) {
+                    return Err(invalid());
+                }
+                plan += &format!("cut {net}\n");
+            }
+            if let Some(m) = step.monitor {
+                sv += &m.named(&self.design, false, name)?;
+                plan += &format!("property {}.{name}.contract\n", self.design.top);
+            } else {
+                plan += &format!("property {goal}\n");
+            }
+        }
+        plan += "\n[files]\n";
+        self.run_crisp(
+            goal,
+            &plan,
+            (!sv.is_empty()).then_some(sv.as_str()),
+            certify,
+        )
+    }
+    fn run_crisp(
+        &self,
+        goal: &str,
+        plan: &str,
+        monitor: Option<&str>,
+        certify: bool,
+    ) -> io::Result<Verdict> {
+        let d = &self.design;
+        let check = self.exec(
+            self.command()?.args(["--property", goal, "--bound", "0"]),
+            "preflight",
+        )?;
+        if check.status.code() == Some(10)
+            && result(&check, goal).is_some_and(|(_, s)| s == "REFUTED")
+        {
+            return Ok(Verdict::Refuted);
+        }
+        if !check.status.success()
+            || !result(&check, goal)
+                .is_some_and(|(body, s)| body.starts_with("always ") && s != "ASSUMED")
+        {
+            return Ok(Verdict::Unknown);
+        }
+        if check.stdout.contains(": ASSUMED") && !self.feasible()? {
+            return Ok(Verdict::Unknown);
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("compose-")
+            .tempdir_in(&self.work)?
+            .keep();
+        let mut salt = format!(
+            "[options]\nfrontend slang\nrtl-mode strict\nmode compose\ncertify {}\ngoal {goal}\n",
+            if certify { "on" } else { "off" }
+        );
+        salt += plan;
+        for f in &d.files {
+            salt += &format!("{}\n", f.display())
+        }
+        if let Some(sv) = monitor {
+            fs::write(dir.join("contract.sv"), sv)?;
+            salt += "contract.sv\n"
+        }
+        salt += &format!("\n[design]\ntop {}\nclock {}\n", d.top, d.clock);
+        for inc in &d.includes {
+            salt += &format!("include {}\n", inc.display())
+        }
+        for def in &d.defines {
+            salt += &format!("define {def}\n")
+        }
+        if let Some((name, low)) = &d.reset {
+            salt += &format!("reset {name} {}\n", if *low { "low" } else { "high" })
+        }
+        salt += &format!(
+            "\n[resource]\nthread {}\ntimeout {}\n",
+            self.jobs.clamp(1, 4),
+            self.timeout.as_secs().max(1)
+        );
+        fs::write(dir.join("proof.salt"), salt)?;
+        let mut c = Command::new(&self.crisp);
+        c.current_dir(&dir)
+            .env("CRISP_VMC_CHECK", &self.checker)
+            .env("CRISP_EBMC", &self.ebmc)
+            .arg("proof.salt");
+        if let Some(bin) = self.crisp.parent() {
+            for (key, name) in [("CRISP_CADICAL", "cadical"), ("CRISP_SLANG", "slang")] {
+                if bin.join(name).is_file() {
+                    c.env(key, bin.join(name));
+                }
+            }
+        }
+        let out = run(&mut c, self.timeout)?;
+        fs::write(
+            dir.join("crisp.log"),
+            format!("{}\n{}", out.stdout, out.stderr),
+        )?;
+        let proof = format!("{goal}  proved (composed)");
+        if !out.status.success()
+            || !out
+                .stdout
+                .lines()
+                .any(|l| l.trim_start().starts_with(&proof))
+            || !out
+                .stdout
+                .lines()
+                .any(|l| l.starts_with("1 task, 1 proved, 0 passed, 0 refuted, 0 unknown"))
+        {
+            return Ok(Verdict::Unknown);
+        }
+        if certify {
+            let manifest = dir
+                .join("crisp-out/proof/cert")
+                .join(goal)
+                .join("manifest.json");
+            let lean = run(
+                Command::new(&self.checker)
+                    .current_dir(&dir)
+                    .arg("compose")
+                    .arg(manifest),
+                self.timeout,
+            )?;
+            fs::write(
+                dir.join("lean.log"),
+                format!("{}\n{}", lean.stdout, lean.stderr),
+            )?;
+            if !lean.status.success() || lean.stdout.trim() != "VERIFIED SAFE" {
+                return Ok(Verdict::Unknown);
+            }
+        }
+        Ok(Verdict::Proved(Proof {
+            goal: goal.into(),
+            engine: if certify { "crisp+lean" } else { "crisp" },
+        }))
+    }
+}
+
+impl Oracle {
+    /// Select inductive facts from a mined pool, then replay them and the
+    /// original property on the intact RTL. Certification adds Lean replay.
+    pub fn conserve(
+        &self,
+        goal: &str,
+        signals: &[(String, u8)],
+        pool: &malt_counter::mine::Pool,
+        certify: bool,
+    ) -> io::Result<Verdict> {
+        let d = &self.design;
+        if !self.goals()?.iter().any(|g| g == goal)
+            || !signals.iter().all(|(s, w)| valid(s) && *w > 0)
+        {
+            return Err(invalid());
+        }
+        let (reset, low) = d.reset.as_ref().ok_or_else(invalid)?;
+        let mut header = "module malt_laws(input logic clk,rst);\n".to_string();
+        for (i, (name, w)) in signals.iter().enumerate() {
+            header += &format!("wire [{}:0] s{i} = {}.{name};\n", w - 1, d.top);
+        }
+        let tail = format!(
+            "endmodule\nbind {} malt_laws A_malt(.clk({}), .rst({}{reset}));\n",
+            d.top,
+            d.clock,
+            if *low { "!" } else { "" }
+        );
+        let monitor = |ids: &[usize], search: bool| {
+            let mut sv = header.clone();
+            let mut held = "held".to_string();
+            let mut current = "held".to_string();
+            sv += &pool.declarations(ids);
+            for &i in ids {
+                sv += &format!("wire f{i}=rst || ({});\n", pool.facts()[i].text);
+                held += &format!(" && f{i}");
+                if pool.facts()[i].depth > 1 {
+                    current += &format!(" && f{i}");
+                }
+            }
+            if !search {
+                sv += &format!("logic held=1; always_ff @(posedge clk) held <= {held};\n");
+            }
+            for &i in ids {
+                let guard = if search || pool.facts()[i].depth > 1 {
+                    String::new()
+                } else {
+                    format!("!({current}) || ")
+                };
+                sv += &format!("g{i}: assert property (@(posedge clk) {guard}f{i});\n");
+            }
+            if !search {
+                sv += &format!("contract: assert property (@(posedge clk) {held});\n");
+            }
+            sv + &tail
+        };
+        let all = (0..pool.facts().len()).collect::<Vec<_>>();
+        let path = self.work.join("proposals.sv");
+        fs::write(&path, monitor(&all, true))?;
+        let mut cmd = self.command()?;
+        cmd.arg(path).args(["--property", goal]);
+        for i in &all {
+            cmd.arg("--property").arg(format!("{}.A_malt.g{i}", d.top));
+        }
+        let aig = self.work.join("pool.aag");
+        let result = self.exec(
+            cmd.args(["--buechi", "--aiger", "--outfile"]).arg(&aig),
+            "export",
+        )?;
+        if !result.status.success() {
+            return Err(io::Error::other("could not export candidate circuit"));
+        }
+        let ids = crate::induction::select(&fs::read_to_string(aig)?, pool)?;
+        if ids.is_empty() {
+            return Ok(Verdict::Unknown);
+        }
+        let mut plan = String::new();
+        for &i in &ids {
+            plan += &format!(
+                "\n[obligation g{i}]\nmode kind\ndepth {}\nproperty {}.A_malt.g{i}\n",
+                pool.facts()[i].depth,
+                d.top
+            );
+        }
+        let deps = ids
+            .iter()
+            .map(|i| format!("g{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        plan += &format!(
+            "\n[obligation contract]\nmode kind\ndepth 1\nuse {deps}\nproperty {}.A_malt.contract\n\n[obligation close]\nmode kind\ndepth 1\nuse contract\nproperty {goal}\n\n[files]\n",
+            d.top
+        );
+        self.run_crisp(goal, &plan, Some(&monitor(&ids, false)), certify)
+    }
+}
