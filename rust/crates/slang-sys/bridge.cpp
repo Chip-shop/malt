@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <deque>
 #include <set>
 #include <map>
@@ -17,6 +18,9 @@
 #include "slang/ast/symbols/VariableSymbols.h"
 #include "slang/ast/types/AllTypes.h"
 #include "slang/diagnostics/DiagnosticEngine.h"
+#include "slang/diagnostics/DeclarationsDiags.h"
+#include "slang/diagnostics/ExpressionsDiags.h"
+#include "slang/diagnostics/ParserDiags.h"
 #include "slang/parsing/Preprocessor.h"
 #include "slang/syntax/SyntaxTree.h"
 #include "slang/syntax/SyntaxPrinter.h"
@@ -99,24 +103,43 @@ struct Uses : ASTVisitor<Uses, VisitFlags::AllGood> {
     }
 };
 
-struct Assumptions : ASTVisitor<Assumptions, VisitFlags::Statements> {
-    bool found = false;
+struct Properties : ASTVisitor<Properties, VisitFlags::Statements> {
+    std::map<string, Symbols> refs;
     void handle(const InstanceSymbol&) {}
-    void handle(const ImmediateAssertionStatement& s) {
-        found |= s.assertionKind == AssertionKind::Assume;
+    template<typename T>
+    void collect(const T& s) {
+        string label;
+        if (s.assertionKind != AssertionKind::Assume) {
+            if (s.assertionKind != AssertionKind::Assert || !s.syntax || !s.syntax->label) return;
+            label = s.syntax->label->name.valueText();
+        }
+        Uses u;
+        s.visitExprs(u);
+        refs[label].insert(u.reads.begin(), u.reads.end());
     }
-    void handle(const ConcurrentAssertionStatement& s) {
-        found |= s.assertionKind == AssertionKind::Assume;
-    }
+    void handle(const ImmediateAssertionStatement& s) { collect(s); }
+    void handle(const ConcurrentAssertionStatement& s) { collect(s); }
 };
+
+static bool signal(const Symbol* s) {
+    return s->kind == SymbolKind::Variable || s->kind == SymbolKind::Net;
+}
 
 struct Extract {
     Compilation& comp;
     Result& out;
-    size_t prefix;
+    string root_prefix;
     std::map<const Symbol*, Symbols> dependencies;
     std::map<const Symbol*, std::set<string>> drivers;
     std::map<std::pair<string,string>, Symbols> inputs;
+
+    bool relative(const Symbol* s, string& out_path) const {
+        auto hp = s->getHierarchicalPath();
+        if (hp.size() <= root_prefix.size() || !hp.starts_with(root_prefix))
+            return false;
+        out_path = hp.substr(root_prefix.size());
+        return true;
+    }
 
     void slices(const Type& type, const string& path, std::string_view port,
                 const string& select, uint64_t offset) {
@@ -152,15 +175,22 @@ struct Extract {
         return result;
     }
     std::vector<const ValueSymbol*> vars;
-    Symbols state;
+    Symbols state, combinational;
     std::set<std::pair<const Symbol*, uint64_t>> indexes;
 
     void instance(const InstanceSymbol& inst, bool top) {
-        string path = top ? "" : inst.getHierarchicalPath().substr(prefix);
+        string path = top ? "" : inst.getHierarchicalPath().substr(root_prefix.size());
         out.add("instance", path, inst.getDefinition().name);
-        Assumptions assumptions;
-        inst.body.visit(assumptions);
-        if (assumptions.found) out.add("assume",path,"");
+        Properties props;
+        inst.body.visit(props);
+        for (auto& [label, refs] : props.refs) {
+            if (label.empty()) out.add("assume", path, "");
+            for (auto* ref : refs) {
+                string rel;
+                if (signal(ref) && relative(ref, rel))
+                    out.add("reference", path, label, rel);
+            }
+        }
         for (auto* p : inst.body.getPortList()) {
             auto* port = p->as_if<PortSymbol>();
             if (!port || port->direction == ArgumentDirection::Ref)
@@ -177,18 +207,26 @@ struct Extract {
             if (!connection || !connection->getExpression()) continue;
             Uses u;
             connection->getExpression()->visit(u);
-            if (port->direction == ArgumentDirection::In && u.reads.empty())
-                out.add("fixed",path,p->name);
-            if (port->direction == ArgumentDirection::In)
+            if (port->direction == ArgumentDirection::In) {
+                if (std::none_of(u.reads.begin(), u.reads.end(), signal))
+                    out.add("fixed",path,p->name);
                 inputs[{path,string(p->name)}] = u.reads;
-            else
-                for (auto* s : u.reads) drivers[s].insert(path);
+            } else {
+                for (auto* s : u.writes) {
+                    if (!signal(s)) continue;
+                    drivers[s].insert(path);
+                    string rel;
+                    if (relative(s, rel))
+                        out.add("output", path, rel, path + "." + string(p->name));
+                }
+            }
         }
         size_t start = vars.size();
         scan(inst.body, path);
         for (size_t i = start; i < vars.size(); ++i) {
             auto* v = vars[i];
-            auto name = v->getHierarchicalPath().substr(prefix);
+            string name;
+            if (!relative(v, name)) continue;
             auto& t = v->getType().getCanonicalType();
             out.add("net", path, name, "", t.getBitWidth());
             if (state.contains(v)) {
@@ -199,11 +237,12 @@ struct Extract {
             }
             for (auto [sym, len] : indexes)
                 if (v == sym) out.add("index", path, name, "", t.getBitWidth(), len);
-            for (auto* dep : dependencies[v])
-                if (dep != v && (dep->kind == SymbolKind::Variable || dep->kind == SymbolKind::Net)) {
-                    auto ref = dep->getHierarchicalPath();
-                    if (ref.size() > prefix) out.add("gate", path, name, ref.substr(prefix));
-                }
+            if (combinational.contains(v)) out.add("comb", path, name);
+            for (auto* dep : dependencies[v]) {
+                string rel;
+                if (dep != v && signal(dep) && relative(dep, rel))
+                    out.add("gate", path, name, rel);
+            }
         }
         vars.resize(start);
     }
@@ -219,8 +258,13 @@ struct Extract {
             } else if (auto* b = s.as_if<GenerateBlockSymbol>()) {
                 if (!b->isUninstantiated) scan(*b,path);
             } else if (auto* p = s.as_if<ProceduralBlockSymbol>()) p->getBody().visit(u);
-            else if (auto* c = s.as_if<ContinuousAssignSymbol>()) c->getAssignment().visit(u);
-            else if (auto* p = s.as_if<ParameterSymbol>()) {
+            else if (auto* c = s.as_if<ContinuousAssignSymbol>()) {
+                c->getAssignment().visit(u);
+                if (auto* a = c->getAssignment().as_if<AssignmentExpression>()) {
+                    if (auto* lhs = a->left().as_if<ValueExpressionBase>())
+                        combinational.insert(&lhs->symbol);
+                }
+            } else if (auto* p = s.as_if<ParameterSymbol>()) {
                 auto& v = p->getValue();
                 if (v.isInteger() && !v.integer().hasUnknown())
                     out.add("param", path, s.name, v.integer().toString(LiteralBase::Decimal,false));
@@ -229,6 +273,7 @@ struct Extract {
                 if (auto* expr = value.getInitializer()) {
                     expr->visit(u);
                     u.writes.insert(&s);
+                    if (s.kind == SymbolKind::Net) combinational.insert(&s);
                 }
                 auto& t = value.getType();
                 if (t.isIntegral() && !s.name.empty()) {
@@ -246,9 +291,9 @@ struct Extract {
     void resolve() {
         for (auto& [key, pending] : inputs) {
             for (auto* v : pending) {
-                auto name = v->getHierarchicalPath();
-                if (name.size() > prefix && (v->kind == SymbolKind::Net || v->kind == SymbolKind::Variable))
-                    out.add("gate", key.first, key.first + "." + key.second, name.substr(prefix));
+                string rel;
+                if (signal(v) && relative(v, rel))
+                    out.add("gate", key.first, key.first + "." + key.second, rel);
             }
             Symbols seen;
             std::set<string> paths;
@@ -267,7 +312,7 @@ struct Extract {
 
 extern "C" Result* slang_ffi_read(const char* top, const char* const* files, size_t count,
     const char* const* inc, size_t ni, const char* const* defs, size_t nd,
-    bool preprocess, const Row** rows, size_t* len) noexcept {
+    bool preprocess, bool relaxed, const Row** rows, size_t* len) noexcept {
     try {
         auto result = std::make_unique<Result>();
         try {
@@ -276,6 +321,8 @@ extern "C" Result* slang_ffi_read(const char* top, const char* const* files, siz
             parsing::PreprocessorOptions pp;
             for (size_t i=0; i<nd; ++i) pp.predefines.emplace_back(defs[i]);
             CompilationOptions opts;
+            if (top && !preprocess) opts.flags |= CompilationFlags::DisableInstanceCaching;
+            if (relaxed) opts.flags |= CompilationFlags::AllowUseBeforeDeclare;
             if (top) opts.topModules.emplace(top);
             Bag bag;
             bag.set(pp);
@@ -286,6 +333,12 @@ extern "C" Result* slang_ffi_read(const char* top, const char* const* files, siz
             Compilation comp(bag);
             comp.addSyntaxTree(*tree);
             DiagnosticEngine engine(sm);
+            engine.setBaselineSeverity(diag::AlwaysInChecker, DiagnosticSeverity::Ignored);
+            if (relaxed) {
+                // Slang v11 diagnoses out-of-range enum values separately.
+                engine.setBaselineSeverity(diag::EnumValueSizeMismatch, DiagnosticSeverity::Warning);
+                engine.setBaselineSeverity(diag::DeclarationsAtStart, DiagnosticSeverity::Warning);
+            }
             Diagnostics errors;
             for (auto& d : (top || preprocess) ? comp.getAllDiagnostics() : comp.getParseDiagnostics())
                 if (engine.getSeverity(d.code,d.location) >= DiagnosticSeverity::Error)
@@ -311,7 +364,7 @@ extern "C" Result* slang_ffi_read(const char* top, const char* const* files, siz
                         printer.print(*member).append("\n");
                     result->add("source", instances[0]->name, printer.str());
                 } else {
-                    Extract e{comp,*result,instances[0]->getHierarchicalPath().size()+1};
+                    Extract e{comp,*result,instances[0]->getHierarchicalPath()+"."};
                     e.instance(*instances[0],true);
                     e.resolve();
                 }

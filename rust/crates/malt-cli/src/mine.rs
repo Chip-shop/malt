@@ -5,6 +5,9 @@ use std::{io::Write, path::PathBuf, time::Duration};
 
 #[derive(clap::Args)]
 pub struct Mine {
+    /// Use relaxed Slang elaboration for preprocessing and candidate checks.
+    #[arg(long)]
+    relaxed: bool,
     /// Infer the unique root if omitted.
     #[arg(long)]
     top: Option<String>,
@@ -174,6 +177,7 @@ impl Mine {
         eprintln!("workdir {}", work.display());
         let source = work.join("design.sv");
         let (name, rtl) = Sources {
+            relaxed: self.relaxed,
             files: strings(&paths(&self.files)?),
             includes: strings(&paths(&self.include)?),
             defines: self.defines,
@@ -181,6 +185,7 @@ impl Mine {
         .preprocess(self.top.as_deref())?;
         fs::write(&source, &rtl)?;
         let info = Sources {
+            relaxed: self.relaxed,
             files: vec![source.display().to_string()],
             ..Default::default()
         }
@@ -204,6 +209,7 @@ impl Mine {
         }
         let oracle = Oracle {
             design: Design {
+                relaxed: self.relaxed,
                 files: vec![source.clone()],
                 top: top.module.clone(),
                 clock: clock.unwrap_or_default(),

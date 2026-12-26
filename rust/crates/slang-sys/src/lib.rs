@@ -25,6 +25,7 @@ unsafe extern "C" {
         defs: *const Str,
         nd: usize,
         preprocess: bool,
+        relaxed: bool,
         rows: *mut *const Row,
         len: *mut usize,
     ) -> *mut c_void;
@@ -42,6 +43,7 @@ pub struct Sources {
     pub files: Vec<String>,
     pub includes: Vec<String>,
     pub defines: Vec<String>,
+    pub relaxed: bool,
 }
 #[derive(Debug, Clone)]
 pub struct Slice {
@@ -66,6 +68,11 @@ pub struct ElaboratedInstance {
     pub module: String,
     pub ports: Vec<Port>,
     pub has_assume: bool,
+    /// Labeled assertions and their bound signal references. Empty label collects assumptions.
+    pub references: BTreeMap<String, Vec<String>>,
+    /// Parent actual to child output, in top-relative paths.
+    pub outputs: Vec<(String, String)>,
+    pub combinational: Vec<String>,
     /// Relative hierarchical name, packed width, outer dimension.
     pub state: Vec<(String, u64, u64)>,
     pub indexes: Vec<(String, u64, u64)>,
@@ -210,6 +217,7 @@ impl Sources {
                 defs.as_ptr(),
                 defs.len(),
                 preprocess,
+                self.relaxed,
                 &mut rows,
                 &mut len,
             )
@@ -260,6 +268,9 @@ impl Sources {
                     match tag.as_str() {
                         "state" => inst.state.push((name, width, r.b)),
                         "index" => inst.indexes.push((name, width, r.b)),
+                        "reference" => inst.references.entry(name).or_default().push(value),
+                        "output" => inst.outputs.push((name, value)),
+                        "comb" => inst.combinational.push(name),
                         "gate" => inst.gates.push((name, value)),
                         "assume" => inst.has_assume = true,
                         "fixed" => inst.ports.last_mut().ok_or("missing fixed port")?.fixed = true,
@@ -334,6 +345,8 @@ mod tests {
         let info = src.read(Some("top")).unwrap();
         let p = &info.instances["v"].ports[0];
         assert_eq!(p.drivers, ["u"]);
+        assert_eq!(info.instances["u"].outputs, [("b".into(), "u.y".into())]);
+        assert!(info.top().unwrap().references["check_a"].contains(&"a".into()));
         assert_eq!(p.slices[0].select, "[0].flag");
         assert_eq!(p.slices[3].lsb, 6);
         assert_eq!(info.top().unwrap().free_regs["a"].1, 10);
@@ -348,6 +361,28 @@ mod tests {
         std::fs::write(path, plain).unwrap();
         src.read(Some("top")).unwrap();
     }
+    #[test]
+    fn relaxed_elaboration_keeps_range_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sv");
+        let mut src = Sources {
+            files: vec![path.display().to_string()],
+            ..Default::default()
+        };
+        let rtl = "module sample_unit(output wire y);
+          typedef enum logic [1:0] { A = 3'd2 } kind_t;
+          assign y = later;
+          wire later = 1'b1;
+        endmodule";
+        std::fs::write(&path, rtl).unwrap();
+        assert!(src.read(Some("sample_unit")).is_err());
+        src.relaxed = true;
+        src.read(Some("sample_unit")).unwrap();
+        src.preprocess(None).unwrap();
+        std::fs::write(&path, rtl.replace("3'd2", "3'd4")).unwrap();
+        assert!(src.read(Some("sample_unit")).is_err());
+    }
+
     #[test]
     fn host_rtl() {
         let Some(root_os) = std::env::var_os("MALT_OSS_REPOS") else {

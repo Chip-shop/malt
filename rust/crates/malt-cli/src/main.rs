@@ -57,6 +57,12 @@ struct Conservation {
     cycles: u32,
     #[arg(long)]
     clock: Option<String>,
+    /// Use relaxed Slang elaboration for search and replay.
+    #[arg(long)]
+    relaxed: bool,
+    /// Keep reset for simulation and guards without constraining the initial state.
+    #[arg(long)]
+    no_initial_reset: bool,
     #[arg(long)]
     reset: Option<String>,
     #[arg(long, requires = "reset")]
@@ -101,6 +107,8 @@ enum Action {
     /// Inspect a VCD or elaborate RTL and list instance ports.
     Inspect {
         #[arg(long)]
+        relaxed: bool,
+        #[arg(long)]
         top: Option<String>,
         #[arg(short = 'I')]
         include: Vec<String>,
@@ -115,7 +123,11 @@ fn read(path: &Path) -> Result<Examples> {
 }
 fn execute() -> Result<u8> {
     let t = Instant::now();
-    match Action::parse() {
+    let action = Action::parse();
+    if matches!(action, Action::Mine(_) | Action::Conservation(_)) {
+        malt_ir::process::handle_termination()?;
+    }
+    match action {
         Action::Mine(args) => return args.run(),
         Action::Conservation(args) => return solve(*args),
         Action::Sygus {
@@ -208,6 +220,7 @@ fn execute() -> Result<u8> {
             }
         }
         Action::Inspect {
+            relaxed,
             files,
             top,
             include,
@@ -220,6 +233,7 @@ fn execute() -> Result<u8> {
                 let info = Sources {
                     files,
                     includes: include,
+                    relaxed,
                     defines,
                 }
                 .read(top.as_deref())?;
@@ -267,6 +281,7 @@ fn solve(mut a: Conservation) -> Result<u8> {
         files: strings(&files),
         includes: strings(&includes),
         defines: a.defines.clone(),
+        relaxed: a.relaxed,
     }
     .read(Some(&top))?;
     let root = info.top().ok_or("missing top")?;
@@ -286,7 +301,9 @@ fn solve(mut a: Conservation) -> Result<u8> {
         .tempdir_in(a.workdir.canonicalize()?)?
         .keep();
     eprintln!("workdir {}", work.display());
-    if let Some((r, l)) = &reset {
+    if !a.no_initial_reset
+        && let Some((r, l)) = &reset
+    {
         eprintln!("initial reset {r}={}", u8::from(!l))
     }
     let o = Oracle {
@@ -297,6 +314,8 @@ fn solve(mut a: Conservation) -> Result<u8> {
             top,
             clock,
             reset,
+            initial_reset: !a.no_initial_reset,
+            relaxed: a.relaxed,
         },
         ebmc: tool(a.ebmc.take(), "ebmc-slang"),
         crisp: tool(a.crisp.take(), "crisp"),

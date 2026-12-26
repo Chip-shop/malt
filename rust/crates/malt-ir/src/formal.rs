@@ -39,6 +39,9 @@ pub struct Design {
     pub top: String,
     pub clock: String,
     pub reset: Option<(String, bool)>,
+    /// Also constrain the reset signal in the initial formal state.
+    pub initial_reset: bool,
+    pub relaxed: bool,
 }
 /// Replay using trusted external executables and a fresh absolute work directory.
 /// The timeout applies separately to each process group.
@@ -73,6 +76,19 @@ fn result<'a>(o: &'a Output, goal: &str) -> Option<(&'a str, &'a str)> {
     lines.next().is_none().then_some(pair)
 }
 impl Oracle {
+    fn frontend(&self) -> Command {
+        let mut c = Command::new(&self.ebmc);
+        let d = &self.design;
+        c.current_dir(&self.work).args([
+            "--systemverilog",
+            "--frontend",
+            if d.relaxed { "slang" } else { "slang-strict" },
+            "--top",
+            &d.top,
+        ]);
+        c
+    }
+
     /// Build a search command for this RTL. Its output carries no proof evidence.
     pub fn command(&self) -> io::Result<Command> {
         let d = &self.design;
@@ -87,17 +103,17 @@ impl Oracle {
         {
             return Err(invalid());
         }
-        let mut c = Command::new(&self.ebmc);
-        c.current_dir(&self.work)
-            .args(["--frontend", "slang-strict", "--top", &d.top])
-            .args(&d.files);
+        let mut c = self.frontend();
+        c.args(&d.files);
         for inc in &d.includes {
             c.arg("-I").arg(inc);
         }
         for def in &d.defines {
             c.args(["-D", def]);
         }
-        if let Some((rst, low)) = &d.reset {
+        if d.initial_reset
+            && let Some((rst, low)) = &d.reset
+        {
             if !valid(rst) {
                 return Err(invalid());
             }
@@ -125,10 +141,8 @@ impl Oracle {
             return Err(invalid());
         }
         let command = || {
-            let mut c = Command::new(&self.ebmc);
-            c.current_dir(&self.work)
-                .args(["--frontend", "slang-strict", "--top", &self.design.top])
-                .arg(rtl);
+            let mut c = self.frontend();
+            c.arg(rtl);
             c
         };
         if goals.is_empty() {
@@ -177,15 +191,24 @@ impl Oracle {
         } else {
             format!("{}.{}.", self.design.top, module)
         };
-        let goals = self
-            .goals()?
-            .into_iter()
+        let all = self.goals()?;
+        let mut goals = all
+            .iter()
             .filter(|g| match goal {
-                Some(name) if name.starts_with(&format!("{}.", self.design.top)) => g == name,
+                Some(name) if name.starts_with(&format!("{}.", self.design.top)) => *g == name,
                 Some(name) => g.starts_with(&prefix) && g.ends_with(&format!(".{name}")),
                 None => g.starts_with(&prefix),
             })
             .collect::<Vec<_>>();
+        // A wrapper assertion can select a child boundary by a local goal name.
+        if goals.is_empty() && !module.is_empty() {
+            let top = format!("{}.", self.design.top);
+            goals.extend(all.iter().filter(|g| {
+                g.strip_prefix(&top).is_some_and(|label| {
+                    !label.contains('.') && goal.is_none_or(|name| name == label)
+                })
+            }));
+        }
         if goals.len() != 1 {
             return Err(io::Error::other(format!(
                 "expected one safety assertion, found {goals:?}"
@@ -514,7 +537,8 @@ impl Oracle {
             .tempdir_in(&self.work)?
             .keep();
         let mut salt = format!(
-            "[options]\nfrontend slang\nrtl-mode strict\nmode compose\ncertify {}\ngoal {goal}\n",
+            "[options]\nfrontend slang\nrtl-mode {}\nmode compose\ncertify {}\ngoal {goal}\n",
+            if d.relaxed { "relaxed" } else { "strict" },
             if certify { "on" } else { "off" }
         );
         salt += plan;
@@ -532,7 +556,9 @@ impl Oracle {
         for def in &d.defines {
             salt += &format!("define {def}\n")
         }
-        if let Some((name, low)) = &d.reset {
+        if d.initial_reset
+            && let Some((name, low)) = &d.reset
+        {
             salt += &format!("reset {name} {}\n", if *low { "low" } else { "high" })
         }
         salt += &format!(

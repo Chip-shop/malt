@@ -47,6 +47,8 @@ trace - 1
 03 03
 ```
 
+RTL commands default to strict mode. Use `--relaxed` to allow declaration order and fitting enum literal width mismatches. Conservation constrains the initial reset by default. Use `--no-initial-reset` to retain only simulation and monitor guards. Mining never constrains the initial reset.
+
 Conservation uses the ordered RTL sources, a single positive-edge clock, a reset and a named child safety assertion. Check inferred control names and polarity. Each run writes its observations, candidate pool and replay artifacts under a fresh directory in `--workdir`. Use `--mine-only` for candidates alone. The default timeout is 480 seconds per external command. Exit codes are 0 for success, 1 for operational failure, 2 for unknown or mining alone, and 3 for a refuted goal. A proof depends on the design assumptions. With `--certify`, the checker must independently return `VERIFIED SAFE`.
 
 ## Libraries
