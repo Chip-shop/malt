@@ -1,7 +1,12 @@
 //! Only closed RTL checks can create proof evidence. Search and cut queries
 //! have no API for promoting a trace, solver status or log to a verdict.
 use crate::process::{Output, run};
-use std::{fs, io, path::PathBuf, process::Command, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 /// Only the RTL oracle can issue proof evidence. Unknown includes inconclusive
 /// searches, failed dependencies and unsuccessful certificate checks.
 #[derive(Debug)]
@@ -244,7 +249,7 @@ impl Oracle {
         let out = self.exec(
             self.command()?
                 .arg(path)
-                .args(["--new-ic3", "--property", &goal]),
+                .args(["--coi", "--new-ic3", "--property", &goal]),
             "feasibility",
         )?;
         Ok(out.status.code() == Some(10)
@@ -258,7 +263,7 @@ impl Oracle {
         }
         let out = self.exec(
             self.command()?
-                .args(["--property", goal, "--bound"])
+                .args(["--coi", "--property", goal, "--bound"])
                 .arg(self.bound.min(6).to_string()),
             "base",
         )?;
@@ -282,7 +287,12 @@ impl Oracle {
             ),
             ("ic3", vec!["--new-ic3".into()]),
         ] {
-            let out = self.exec(self.command()?.args(["--property", goal]).args(args), name)?;
+            let out = self.exec(
+                self.command()?
+                    .args(["--coi", "--property", goal])
+                    .args(args),
+                name,
+            )?;
             if let Some((body, status)) = result(&out, goal)
                 && body.starts_with("always ")
             {
@@ -506,6 +516,94 @@ impl Oracle {
             certify,
         )
     }
+    /// Export a search circuit. Only candidate cuts have switchable drivers.
+    pub fn export_aiger(
+        &self,
+        goal: &str,
+        open: &[String],
+        candidates: &[String],
+        extra: Option<&Path>,
+        out_aig: &Path,
+    ) -> io::Result<()> {
+        self.command()?;
+        if !valid(goal)
+            || !open.iter().chain(candidates).all(|s| valid(s))
+            || extra.is_some_and(|p| !p.is_absolute() || p.to_string_lossy().contains(['\r', '\n']))
+        {
+            return Err(invalid());
+        }
+        let dir = tempfile::tempdir_in(&self.work)?;
+        let mut plan = String::new();
+        for (name, nets) in [("candidate", candidates), ("open", open)] {
+            if name == "open" && nets.is_empty() {
+                continue;
+            }
+            plan += &format!("\n[obligation {name}]\nmode pdr\nproperty {goal}\n");
+            for net in nets {
+                plan += &format!("cut {net}\n");
+            }
+        }
+        plan += "\n[files]\n";
+        self.write_salt(dir.path(), goal, &plan, extra, false)?;
+        let out = self.exec(
+            Command::new(&self.crisp)
+                .current_dir(dir.path())
+                .arg("--export-aiger")
+                .arg(std::path::absolute(out_aig)?)
+                .arg("proof.salt"),
+            "aiger",
+        )?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "Crisp export ({}): {}",
+                out.status,
+                out.stderr.lines().last().unwrap_or("see aiger.log")
+            )));
+        }
+        Ok(())
+    }
+
+    fn write_salt(
+        &self,
+        dir: &Path,
+        goal: &str,
+        plan: &str,
+        extra: Option<&Path>,
+        certify: bool,
+    ) -> io::Result<()> {
+        let d = &self.design;
+        let mut salt = format!(
+            "[options]\nfrontend slang\nrtl-mode {}\nmode compose\ncertify {}\ngoal {goal}\n",
+            if d.relaxed { "relaxed" } else { "strict" },
+            if certify { "on" } else { "off" }
+        );
+        salt += plan;
+        for f in &d.files {
+            salt += &format!("{}\n", f.display())
+        }
+        if let Some(path) = extra {
+            salt += &format!("{}\n", path.display())
+        }
+        salt += &format!("\n[design]\ntop {}\nclock {}\n", d.top, d.clock);
+        for inc in &d.includes {
+            salt += &format!("include {}\n", inc.display())
+        }
+        for def in &d.defines {
+            salt += &format!("define {def}\n")
+        }
+        if d.initial_reset
+            && let Some((name, low)) = &d.reset
+        {
+            salt += &format!("reset {name} {}\n", if *low { "low" } else { "high" })
+        }
+        salt += &format!(
+            "\n[resource]\nthread {}\ntimeout {}\n",
+            self.jobs.clamp(1, 4),
+            self.timeout.as_secs().max(1)
+        );
+        fs::write(dir.join("proof.salt"), salt)
+    }
+
     fn run_crisp(
         &self,
         goal: &str,
@@ -513,9 +611,9 @@ impl Oracle {
         monitor: Option<&str>,
         certify: bool,
     ) -> io::Result<Verdict> {
-        let d = &self.design;
         let check = self.exec(
-            self.command()?.args(["--property", goal, "--bound", "0"]),
+            self.command()?
+                .args(["--coi", "--property", goal, "--bound", "0"]),
             "preflight",
         )?;
         if check.status.code() == Some(10)
@@ -536,37 +634,16 @@ impl Oracle {
             .prefix("compose-")
             .tempdir_in(&self.work)?
             .keep();
-        let mut salt = format!(
-            "[options]\nfrontend slang\nrtl-mode {}\nmode compose\ncertify {}\ngoal {goal}\n",
-            if d.relaxed { "relaxed" } else { "strict" },
-            if certify { "on" } else { "off" }
-        );
-        salt += plan;
-        for f in &d.files {
-            salt += &format!("{}\n", f.display())
-        }
         if let Some(sv) = monitor {
             fs::write(dir.join("contract.sv"), sv)?;
-            salt += "contract.sv\n"
         }
-        salt += &format!("\n[design]\ntop {}\nclock {}\n", d.top, d.clock);
-        for inc in &d.includes {
-            salt += &format!("include {}\n", inc.display())
-        }
-        for def in &d.defines {
-            salt += &format!("define {def}\n")
-        }
-        if d.initial_reset
-            && let Some((name, low)) = &d.reset
-        {
-            salt += &format!("reset {name} {}\n", if *low { "low" } else { "high" })
-        }
-        salt += &format!(
-            "\n[resource]\nthread {}\ntimeout {}\n",
-            self.jobs.clamp(1, 4),
-            self.timeout.as_secs().max(1)
-        );
-        fs::write(dir.join("proof.salt"), salt)?;
+        self.write_salt(
+            &dir,
+            goal,
+            plan,
+            monitor.map(|_| Path::new("contract.sv")),
+            certify,
+        )?;
         let mut c = Command::new(&self.crisp);
         c.current_dir(&dir)
             .env("CRISP_VMC_CHECK", &self.checker)
