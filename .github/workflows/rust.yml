@@ -24,7 +24,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Build CaDiCaL static library
         run: |
-          git clone --depth 1 https://github.com/arminbiere/cadical.git /tmp/cadical
+          git clone --depth 1 --branch rel-2.1.3-elevate https://github.com/arminbiere/cadical.git /tmp/cadical
           cd /tmp/cadical && ./configure && make -j"$(nproc)"
           echo "CADICAL_LIB_DIR=/tmp/cadical/build" >> "$GITHUB_ENV"
       - name: Clippy and test core crates (no Slang required)

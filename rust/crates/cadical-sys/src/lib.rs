@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn ccadical_fixed(s: Raw, l: i32) -> i32;
     fn ccadical_freeze(s: Raw, l: i32);
     fn ccadical_limit(s: Raw, name: *const c_char, n: i32);
+    fn ccadical_set_option(s: Raw, name: *const c_char, v: i32);
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct Lit(NonZeroI32);
@@ -51,8 +52,10 @@ pub struct Solver {
 }
 impl Default for Solver {
     fn default() -> Self {
+        let ptr = NonNull::new(unsafe { ccadical_init() }).expect("CaDiCaL allocation");
+        unsafe { ccadical_set_option(ptr.as_ptr(), c"factorcheck".as_ptr(), 0) };
         Self {
-            ptr: NonNull::new(unsafe { ccadical_init() }).expect("CaDiCaL allocation"),
+            ptr,
             status: Status::Unknown,
             max: 0,
         }
