@@ -20,6 +20,7 @@ Slang needs source headers, generated headers under `source/`, fmt headers under
 ## CLI
 
 ```sh
+malt mine --output checked.sv -I include -D ASSERT_ON package.sv design.sv
 malt inspect --top top design.sv
 malt inspect wave.vcd
 malt sygus train.traces --top top --clock clk --reset rst_n --active-low > invariant.sv
@@ -30,6 +31,10 @@ malt bench-counter train.traces
 malt conservation --top top --clock clk --reset rst_n --active-low \
   --goal top.u.empty --certify -I include -D ASSERT_ON package.sv design.sv
 ```
+
+`mine` uses Verilator for sampling and `ebmc-slang` for independent k-induction checks. Select EBMC with `--ebmc`, `MALT_EBMC_BIN` or `PATH`, in that order. Specify `--top` for multiple roots. Override clock inference with `--clock` and guard assertions with `--reset` and optionally `--active-low`. Without a clock, MALT emits immediate assertions in `always_comb`.
+
+The output is a standalone preprocessed design. Only proved candidates are added, subject to the RTL assumptions. A successful run can find zero invariants. The search samples up to 64 integral signals of at most 64 bits, prioritizes ports and state, and checks up to 128 candidates. Use `--traces`, `--cycles` and `--jobs` to control sampling and concurrency. Each external command has its own `--timeout` in seconds. Inspect the run under `--workdir` for simulation and proof logs.
 
 The two trace benchmarks are aliases of the corresponding learners. Supply `--top` to `sygus` for a bindable assertion using trace names relative to that top. Otherwise it prints the rule and training result. Each trace starts in the initial state. The header lists each name and width in bits. A label and row count precede hexadecimal samples.
 

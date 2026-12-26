@@ -1,8 +1,8 @@
 use crate::{formal::Oracle, process::run};
 use slang_sys::ModuleInfo;
 use std::{fs, io, path::Path, process::Command};
-/// Testbench samples just before the active edge. Results are candidates
-/// only. Proof queries always use the original input paths.
+/// Sample settled inputs and outputs before each optional clock edge.
+/// Stripped sources are used only for simulation.
 pub fn simulate(
     o: &Oracle,
     info: &ModuleInfo,
@@ -102,9 +102,14 @@ pub fn simulate(
             tb += &format!("bias_{name} = $urandom_range(1) ? 90 : 10;\n");
         }
     }
+    let tick = if clock.is_empty() {
+        String::new()
+    } else {
+        format!("{clock}=1; #1 {clock}=0;")
+    };
     if let Some((r, low)) = &d.reset {
         tb += &format!(
-            "{r} = {}; repeat(2) begin #1 {clock}=1; #1 {clock}=0; end {r} = {};\n",
+            "{r} = {}; repeat(2) begin #1 {tick} end {r} = {};\n",
             u8::from(!low),
             u8::from(*low)
         )
@@ -115,7 +120,7 @@ pub fn simulate(
         .collect::<Vec<_>>()
         .join(", ");
     tb += &format!(
-        "$display(\"TRACE\"); repeat({cycles}) begin\n{drives}#1 $display(\"ROW{}\", {sample}); {clock}=1; #1 {clock}=0; end end $finish; end endmodule\n",
+        "$display(\"TRACE\"); repeat({cycles}) begin\n{drives}#1 $display(\"ROW{}\", {sample}); {tick} end end $finish; end endmodule\n",
         " %h".repeat(signals.len())
     );
     let path = o.work.join("malt_tb.sv");
@@ -126,7 +131,10 @@ pub fn simulate(
         format!("{}\n{}", build.stdout, build.stderr),
     )?;
     if !build.status.success() {
-        return Err(io::Error::other("Verilator build failed"));
+        return Err(io::Error::other(format!(
+            "Verilator build failed: {}",
+            build.stderr
+        )));
     }
     let output = run(
         Command::new(o.work.join("obj_dir/Vmalt_tb")).current_dir(&o.work),
