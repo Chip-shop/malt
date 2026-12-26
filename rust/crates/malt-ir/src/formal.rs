@@ -470,7 +470,8 @@ impl Oracle {
         steps: &[Obligation<'_>],
         certify: bool,
     ) -> io::Result<Verdict> {
-        if steps.is_empty() || !self.goals()?.iter().any(|g| g == goal) {
+        // Crisp and the preflight both reject a name that is no assertion.
+        if steps.is_empty() || !valid(goal) {
             return Err(invalid());
         }
         let mut plan = String::new();
@@ -517,12 +518,15 @@ impl Oracle {
         )
     }
     /// Export a search circuit. Only candidate cuts have switchable drivers.
+    /// Crisp leaves out logic that the goal does not need, and constraints
+    /// beyond `rounds`, so a violation in it may be spurious.
     pub fn export_aiger(
         &self,
         goal: &str,
         open: &[String],
         candidates: &[String],
         extra: Option<&Path>,
+        rounds: usize,
         out_aig: &Path,
     ) -> io::Result<()> {
         self.command()?;
@@ -550,6 +554,7 @@ impl Oracle {
                 .current_dir(dir.path())
                 .arg("--export-aiger")
                 .arg(std::path::absolute(out_aig)?)
+                .args(["--export-rounds", &rounds.to_string()])
                 .arg("proof.salt"),
             "aiger",
         )?;
@@ -604,6 +609,57 @@ impl Oracle {
         fs::write(dir.join("proof.salt"), salt)
     }
 
+    /// Check at bound 0 that the goal is an assertion, and whether the design
+    /// has assumptions. Without this, the verdict is known.
+    fn preflight(&self, goal: &str) -> io::Result<Result<bool, Verdict>> {
+        let check = self.exec(
+            self.command()?
+                .args(["--coi", "--property", goal, "--bound", "0"]),
+            "preflight",
+        )?;
+        let status = result(&check, goal);
+        if check.status.code() == Some(10) && status.is_some_and(|(_, s)| s == "REFUTED") {
+            return Ok(Err(Verdict::Refuted));
+        }
+        if !check.status.success()
+            || !status.is_some_and(|(body, s)| body.starts_with("always ") && s != "ASSUMED")
+        {
+            return Ok(Err(Verdict::Unknown));
+        }
+        Ok(Ok(check.stdout.contains(": ASSUMED")))
+    }
+
+    /// The verdict of vmc-check on a certificate. Crisp has already run it and
+    /// kept its answer. Only a bundle without an answer is checked here.
+    fn certified(&self, dir: &Path, goal: &str, stdout: &str) -> io::Result<bool> {
+        let cert = dir.join("crisp-out/proof/cert").join(goal);
+        let answer = match fs::read_to_string(cert.join("vmc-check.log")) {
+            Ok(log) => {
+                let line = format!("certificate  {goal}  VERIFIED SAFE");
+                if !stdout.lines().any(|l| l.trim_start().starts_with(&line)) {
+                    return Ok(false);
+                }
+                log
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let lean = run(
+                    Command::new(&self.checker)
+                        .current_dir(dir)
+                        .arg("compose")
+                        .arg(cert.join("manifest.json")),
+                    self.timeout,
+                )?;
+                if !lean.status.success() {
+                    return Ok(false);
+                }
+                lean.stdout
+            }
+            Err(e) => return Err(e),
+        };
+        fs::write(dir.join("lean.log"), &answer)?;
+        Ok(answer.trim() == "VERIFIED SAFE")
+    }
+
     fn run_crisp(
         &self,
         goal: &str,
@@ -611,25 +667,6 @@ impl Oracle {
         monitor: Option<&str>,
         certify: bool,
     ) -> io::Result<Verdict> {
-        let check = self.exec(
-            self.command()?
-                .args(["--coi", "--property", goal, "--bound", "0"]),
-            "preflight",
-        )?;
-        if check.status.code() == Some(10)
-            && result(&check, goal).is_some_and(|(_, s)| s == "REFUTED")
-        {
-            return Ok(Verdict::Refuted);
-        }
-        if !check.status.success()
-            || !result(&check, goal)
-                .is_some_and(|(body, s)| body.starts_with("always ") && s != "ASSUMED")
-        {
-            return Ok(Verdict::Unknown);
-        }
-        if check.stdout.contains(": ASSUMED") && !self.feasible()? {
-            return Ok(Verdict::Unknown);
-        }
         let dir = tempfile::Builder::new()
             .prefix("compose-")
             .tempdir_in(&self.work)?
@@ -672,27 +709,27 @@ impl Oracle {
                 .lines()
                 .any(|l| l.starts_with("1 task, 1 proved, 0 passed, 0 refuted, 0 unknown"))
         {
-            return Ok(Verdict::Unknown);
+            return Ok(self.preflight(goal)?.err().unwrap_or(Verdict::Unknown));
         }
-        if certify {
-            let manifest = dir
-                .join("crisp-out/proof/cert")
-                .join(goal)
-                .join("manifest.json");
-            let lean = run(
-                Command::new(&self.checker)
-                    .current_dir(&dir)
-                    .arg("compose")
-                    .arg(manifest),
-                self.timeout,
-            )?;
-            fs::write(
-                dir.join("lean.log"),
-                format!("{}\n{}", lean.stdout, lean.stderr),
-            )?;
-            if !lean.status.success() || lean.stdout.trim() != "VERIFIED SAFE" {
+        // The certificate names all assumptions, so the preflight adds nothing.
+        let assumed = if certify {
+            if !self.certified(&dir, goal, &out.stdout)? {
                 return Ok(Verdict::Unknown);
             }
+            let list = dir
+                .join("crisp-out/proof/cert")
+                .join(goal)
+                .join("assumptions.json");
+            let list = fs::read_to_string(list).unwrap_or_default();
+            list.split_whitespace().collect::<String>() != "[]"
+        } else {
+            match self.preflight(goal)? {
+                Ok(assumed) => assumed,
+                Err(verdict) => return Ok(verdict),
+            }
+        };
+        if assumed && !self.feasible()? {
+            return Ok(Verdict::Unknown);
         }
         Ok(Verdict::Proved(Proof {
             goal: goal.into(),
@@ -795,4 +832,108 @@ impl Oracle {
         );
         self.run_crisp(goal, &plan, Some(&monitor(&ids, false)), certify)
     }
+}
+
+#[test]
+fn certificates_are_replayed_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().to_owned();
+    let tool = |name: &str, body: &str| {
+        let path = work.join(name);
+        let calls = work.join("calls").display().to_string();
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho {name} >> {calls}\n{body}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let o = Oracle {
+        design: Design {
+            files: vec![work.join("top.sv")],
+            top: "top".into(),
+            clock: "clk".into(),
+            ..Default::default()
+        },
+        ebmc: tool(
+            "ebmc",
+            "echo '** Results:'; echo '[top.p] always x: REFUTED'; exit 10",
+        ),
+        crisp: work.join("crisp"),
+        checker: tool("lean", "echo VERIFIED SAFE"),
+        work: work.clone(),
+        timeout: Duration::from_secs(10),
+        jobs: 1,
+        bound: 2,
+    };
+    // One checker verdict suffices, and only a bundle without one is checked.
+    // The certificate lists the assumptions, whose feasibility is still open.
+    let line = "certificate  top.p  VERIFIED SAFE  cert";
+    for (log, line, assumptions, proved, calls) in [
+        (
+            "echo VERIFIED SAFE > $c/vmc-check.log",
+            line,
+            "[\n]",
+            true,
+            "crisp",
+        ),
+        (":", "certificate  top.p  none", "[]", true, "crisp lean"),
+        (
+            "echo REJECTED > $c/vmc-check.log",
+            line,
+            "[]",
+            false,
+            "crisp",
+        ),
+        (
+            "echo VERIFIED SAFE > $c/vmc-check.log",
+            "",
+            "[]",
+            false,
+            "crisp",
+        ),
+        (
+            "echo VERIFIED SAFE > $c/vmc-check.log",
+            line,
+            "[{}]",
+            false,
+            "crisp ebmc",
+        ),
+    ] {
+        tool(
+            "crisp",
+            &format!(
+                "c=crisp-out/proof/cert/top.p; mkdir -p $c; printf '{assumptions}' > $c/assumptions.json; {log}\necho '  top.p  proved (composed)'; echo '  {line}'\necho '1 task, 1 proved, 0 passed, 0 refuted, 0 unknown'"
+            ),
+        );
+        let _ = fs::remove_file(work.join("calls"));
+        let close = Obligation {
+            name: "close",
+            monitor: None,
+            cuts: &[],
+            uses: None,
+            induction: None,
+        };
+        let verdict = o.replay("top.p", &[close], true).unwrap();
+        assert_eq!(
+            matches!(verdict, Verdict::Proved(_)),
+            proved,
+            "{log} {line}"
+        );
+        let log = fs::read_to_string(work.join("calls")).unwrap();
+        assert_eq!(log.split_whitespace().collect::<Vec<_>>().join(" "), calls);
+    }
+    // Without a proof, the preflight still refutes at bound 0.
+    tool("crisp", "exit 3");
+    let close = Obligation {
+        name: "close",
+        monitor: None,
+        cuts: &["top.x".into()],
+        uses: None,
+        induction: None,
+    };
+    let verdict = o.replay("top.p", &[close], true).unwrap();
+    assert!(matches!(verdict, Verdict::Refuted));
 }
