@@ -15,6 +15,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 mod conservation;
+mod mine;
 #[cfg(test)]
 fn available(name: &str) -> bool {
     tool(None, name).is_file()
@@ -66,6 +67,8 @@ struct Conservation {
 #[derive(Parser)]
 #[command(about = "Mine SVA invariants and conservation laws", version)]
 enum Action {
+    /// Mine and prove invariants without a goal assertion.
+    Mine(Box<mine::Mine>),
     /// Discover conservation laws from raw RTL.
     Conservation(Box<Conservation>),
     /// Synthesize and replay a MALT .traces problem.
@@ -113,6 +116,7 @@ fn read(path: &Path) -> Result<Examples> {
 fn execute() -> Result<u8> {
     let t = Instant::now();
     match Action::parse() {
+        Action::Mine(args) => return args.run(),
         Action::Conservation(args) => return solve(*args),
         Action::Sygus {
             file,

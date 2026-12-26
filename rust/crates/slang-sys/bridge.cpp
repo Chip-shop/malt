@@ -19,6 +19,7 @@
 #include "slang/diagnostics/DiagnosticEngine.h"
 #include "slang/parsing/Preprocessor.h"
 #include "slang/syntax/SyntaxTree.h"
+#include "slang/syntax/SyntaxPrinter.h"
 #include "slang/syntax/SyntaxVisitor.h"
 #include "slang/text/SourceManager.h"
 
@@ -266,7 +267,7 @@ struct Extract {
 
 extern "C" Result* slang_ffi_read(const char* top, const char* const* files, size_t count,
     const char* const* inc, size_t ni, const char* const* defs, size_t nd,
-    const Row** rows, size_t* len) noexcept {
+    bool preprocess, const Row** rows, size_t* len) noexcept {
     try {
         auto result = std::make_unique<Result>();
         try {
@@ -286,18 +287,34 @@ extern "C" Result* slang_ffi_read(const char* top, const char* const* files, siz
             comp.addSyntaxTree(*tree);
             DiagnosticEngine engine(sm);
             Diagnostics errors;
-            for (auto& d : top ? comp.getAllDiagnostics() : comp.getParseDiagnostics())
+            for (auto& d : (top || preprocess) ? comp.getAllDiagnostics() : comp.getParseDiagnostics())
                 if (engine.getSeverity(d.code,d.location) >= DiagnosticSeverity::Error)
                     errors.push_back(d);
             if (!errors.empty()) throw std::runtime_error(DiagnosticEngine::reportAll(sm,errors));
-            Locations loc(sm,*result);
-            (*tree)->root().visit(loc);
-            if (top) {
+            if (!preprocess) {
+                Locations loc(sm,*result);
+                (*tree)->root().visit(loc);
+            }
+            if (top || preprocess) {
                 auto instances = comp.getRoot().topInstances;
-                if (instances.size()!=1) throw std::runtime_error("expected one top");
-                Extract e{comp,*result,instances[0]->getHierarchicalPath().size()+1};
-                e.instance(*instances[0],true);
-                e.resolve();
+                if (instances.empty()) throw std::runtime_error("no top-level module");
+                if (instances.size() != 1) {
+                    string message = "multiple top-level modules";
+                    for (auto* inst : instances) message += " " + string(inst->name);
+                    throw std::runtime_error(message + "; specify --top");
+                }
+                if (preprocess) {
+                    SyntaxPrinter printer(sm);
+                    printer.setExpandMacros(true).setExpandIncludes(true);
+                    // Files need a separator even when the previous one lacks a trailing newline.
+                    for (auto* member : (*tree)->root().as<CompilationUnitSyntax>().members)
+                        printer.print(*member).append("\n");
+                    result->add("source", instances[0]->name, printer.str());
+                } else {
+                    Extract e{comp,*result,instances[0]->getHierarchicalPath().size()+1};
+                    e.instance(*instances[0],true);
+                    e.resolve();
+                }
             }
         } catch (const std::exception& e) {
             result->add("error","",e.what());

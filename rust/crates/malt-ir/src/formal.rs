@@ -114,6 +114,62 @@ impl Oracle {
         )?;
         Ok(out)
     }
+    /// Check each named assertion independently in the standalone RTL. Reset
+    /// guards are part of the assertions, with no extra initial assumptions.
+    pub fn check_candidates(
+        &self,
+        rtl: &std::path::Path,
+        goals: &[String],
+    ) -> io::Result<Vec<bool>> {
+        if !valid(&self.design.top) || goals.iter().any(|g| !valid(g)) {
+            return Err(invalid());
+        }
+        let command = || {
+            let mut c = Command::new(&self.ebmc);
+            c.current_dir(&self.work)
+                .args(["--frontend", "slang-strict", "--top", &self.design.top])
+                .arg(rtl);
+            c
+        };
+        if goals.is_empty() {
+            let out = self.exec(command().arg("--show-properties"), "properties")?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "EBMC failed ({}): {}",
+                    out.status, out.stderr
+                )));
+            }
+        }
+        let check = |goal: &str| {
+            let out = self
+                .exec(
+                    command()
+                        .args(["--property", goal, "--k-induction", "--bound"])
+                        .arg(self.bound.to_string()),
+                    goal,
+                )
+                .map_err(|e| io::Error::new(e.kind(), format!("EBMC {goal}: {e}")))?;
+            match (out.status.code(), result(&out, goal)) {
+                (Some(0), Some((body, "PROVED"))) if body.starts_with("always ") => Ok(true),
+                (Some(10), Some((_, "REFUTED" | "INCONCLUSIVE"))) => Ok(false),
+                _ => Err(io::Error::other(format!(
+                    "EBMC failed for {goal} ({}): {}\n{}",
+                    out.status, out.stderr, out.stdout
+                ))),
+            }
+        };
+        let mut results = Vec::with_capacity(goals.len());
+        for batch in goals.chunks(self.jobs.max(1)) {
+            std::thread::scope(|scope| -> io::Result<()> {
+                let workers: Vec<_> = batch.iter().map(|g| scope.spawn(|| check(g))).collect();
+                for worker in workers {
+                    results.push(worker.join().unwrap()?);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(results)
+    }
     /// Resolve a unique safety assertion by full path or local name.
     pub fn resolve(&self, module: &str, goal: Option<&str>) -> io::Result<String> {
         let prefix = if module.is_empty() {

@@ -24,6 +24,7 @@ unsafe extern "C" {
         ni: usize,
         defs: *const Str,
         nd: usize,
+        preprocess: bool,
         rows: *mut *const Row,
         len: *mut usize,
     ) -> *mut c_void;
@@ -82,7 +83,7 @@ impl ElaboratedInstance {
             .map(|p| p.name.as_str())
     }
     pub fn clock(&self) -> Option<&str> {
-        self.control(&["clk", "clk_i", "clock", "clock_i", "aclk"])
+        self.control(&["clk", "clk_i", "clock", "clock_i", "aclk", "CK", "CLK"])
     }
     pub fn reset(&self) -> Option<(&str, bool)> {
         let n = self.control(&[
@@ -108,6 +109,7 @@ pub struct ModuleInfo {
     pub spans: Vec<Span>,
     edits: Vec<(PathBuf, Range<usize>, bool)>,
     macros: bool,
+    source: Option<(String, String)>,
 }
 impl ModuleInfo {
     pub fn top(&self) -> Option<&ElaboratedInstance> {
@@ -149,8 +151,18 @@ impl ModuleInfo {
     }
 }
 impl Sources {
-    /// Elaborate via Slang and copy the result before releasing the C++ arena.
+    /// Return the explicit or unique root name and a standalone compilation
+    /// unit with includes and macros expanded in source order.
+    pub fn preprocess(&self, top: Option<&str>) -> Result<(String, String), String> {
+        self.load(top, true)?
+            .source
+            .ok_or_else(|| "missing preprocessed source".into())
+    }
+    /// Parse source locations, elaborating the design when a top is provided.
     pub fn read(&self, top: Option<&str>) -> Result<ModuleInfo, String> {
+        self.load(top, false)
+    }
+    fn load(&self, top: Option<&str>, preprocess: bool) -> Result<ModuleInfo, String> {
         if self.files.is_empty() {
             return Err("missing source files".into());
         }
@@ -197,6 +209,7 @@ impl Sources {
                 inc.len(),
                 defs.as_ptr(),
                 defs.len(),
+                preprocess,
                 &mut rows,
                 &mut len,
             )
@@ -215,6 +228,7 @@ impl Sources {
             let (width, signed) = (r.a, r.b != 0);
             match tag.as_str() {
                 "error" => return Err(name),
+                "source" => result.source = Some((key, name)),
                 "net" => {
                     result.widths.insert(name, width);
                 }
