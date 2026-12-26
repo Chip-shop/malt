@@ -59,6 +59,8 @@ pub struct Port {
     pub width: u64,
     pub signed: bool,
     pub slices: Vec<Slice>,
+    pub decl: Option<String>,
+    pub leaves: Vec<(String, u64)>,
     pub drivers: Vec<String>,
     pub fixed: bool,
 }
@@ -280,9 +282,20 @@ impl Sources {
                             width,
                             signed,
                             slices: vec![],
+                            decl: None,
+                            leaves: vec![],
                             drivers: vec![],
                             fixed: false,
                         }),
+                        "decl" => {
+                            inst.ports.last_mut().ok_or("missing decl port")?.decl = Some(value)
+                        }
+                        "leaf" => inst
+                            .ports
+                            .last_mut()
+                            .ok_or("missing leaf port")?
+                            .leaves
+                            .push((value, width)),
                         "slice" | "signed" => inst
                             .ports
                             .last_mut()

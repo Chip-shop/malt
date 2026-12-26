@@ -249,7 +249,7 @@ impl Oracle {
         let out = self.exec(
             self.command()?
                 .arg(path)
-                .args(["--coi", "--new-ic3", "--property", &goal]),
+                .args(["--coi-seed", "--new-ic3", "--property", &goal]),
             "feasibility",
         )?;
         Ok(out.status.code() == Some(10)

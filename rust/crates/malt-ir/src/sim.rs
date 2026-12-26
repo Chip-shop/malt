@@ -50,10 +50,30 @@ pub fn simulate(
         if p.direction != "input" {
             continue;
         }
-        if p.width == 0 {
-            return Err(io::Error::other("non-integral simulation input"));
-        }
         let name = &p.name;
+        if p.width == 0 {
+            let Some(decl) = &p.decl else {
+                return Err(io::Error::other("non-integral simulation input"));
+            };
+            if p.leaves.is_empty() {
+                return Err(io::Error::other("non-integral simulation input"));
+            }
+            tb += &format!("{decl};\n");
+            ports.push(format!(".{name}({name})"));
+            for (sel, w) in &p.leaves {
+                drives += &format!(
+                    "{name}{sel} = type({name}{sel})'({w}'({{{}{{$urandom}}}}));\n",
+                    w.div_ceil(32)
+                );
+                if *w > 1 {
+                    drives += &format!(
+                        "case ($urandom_range({})) 0: {name}{sel} = type({name}{sel})'('0); 1: {name}{sel} = type({name}{sel})'('1); default: ; endcase\n",
+                        if cycles >= 1024 { 4095 } else { 7 }
+                    );
+                }
+            }
+            continue;
+        }
         tb += &format!("logic [{}:0] {name} = '0;\n", p.width - 1);
         ports.push(format!(".{name}({name})"));
         if name != &d.clock && !d.reset.as_ref().is_some_and(|(r, _)| r == name) {
@@ -167,4 +187,58 @@ pub fn simulate(
         return Err(io::Error::other("incomplete simulation"));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formal::Design;
+    use std::time::Duration;
+
+    #[test]
+    fn unpacked_struct_and_array_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let rtl = dir.path().join("unpacked.sv");
+        fs::write(
+            &rtl,
+            "package sim_pkg;
+                typedef enum logic [1:0] { IDLE = 2'd0, RUN = 2'd1 } mode_e;
+                typedef struct { mode_e mode; logic [3:0] data; } req_t;
+            endpackage
+            module top(input logic clk, input sim_pkg::req_t req, input logic [3:0] lane [2], output logic [3:0] y);
+                always_ff @(posedge clk) y <= req.data ^ lane[0] ^ lane[1] ^ {2'd0, req.mode};
+            endmodule",
+        )
+        .unwrap();
+        let info = slang_sys::Sources {
+            files: vec![rtl.display().to_string()],
+            ..Default::default()
+        }
+        .read(Some("top"))
+        .unwrap();
+        let top = info.top().unwrap();
+        let req = top.ports.iter().find(|p| p.name == "req").unwrap();
+        assert_eq!(req.decl.as_deref(), Some("sim_pkg::req_t req"));
+        assert_eq!(req.leaves, [(".mode".into(), 2), (".data".into(), 4)]);
+        let lane = top.ports.iter().find(|p| p.name == "lane").unwrap();
+        assert_eq!(lane.leaves.len(), 2);
+        let o = Oracle {
+            design: Design {
+                files: vec![rtl],
+                top: "top".into(),
+                clock: "clk".into(),
+                ..Default::default()
+            },
+            ebmc: Default::default(),
+            crisp: Default::default(),
+            checker: Default::default(),
+            work: dir.path().to_owned(),
+            timeout: Duration::from_secs(60),
+            jobs: 2,
+            bound: 4,
+        };
+        let traces = simulate(&o, &info, Path::new("verilator"), &[("y".into(), 4)], 2, 8).unwrap();
+        assert_eq!(traces.len(), 2);
+        assert!(traces.iter().all(|t| t.len() == 8));
+    }
 }

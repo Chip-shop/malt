@@ -164,6 +164,66 @@ struct Extract {
         out.add(t.isSigned() ? "signed" : "slice", path, port, select, width, offset);
     }
 
+    string sv_decl(const Type& type, const string& var_name) const {
+        if (auto* alias = type.as_if<TypeAliasType>()) {
+            if (auto* scope = alias->getParentScope()) {
+                auto& sym = scope->asSymbol();
+                if (sym.kind == SymbolKind::Package && !sym.name.empty() && sym.name != "$unit")
+                    return string(sym.name) + "::" + string(alias->name) + " " + var_name;
+                if (sym.kind == SymbolKind::CompilationUnit || sym.name == "$unit")
+                    return string(alias->name) + " " + var_name;
+            }
+        }
+        const Type& t = type.getCanonicalType();
+        if (t.isIntegral() && t.getBitWidth() > 0) {
+            return (t.isSigned() ? "logic signed [" : "logic [") +
+                   std::to_string(t.getBitWidth() - 1) + ":0] " + var_name;
+        }
+        if (auto* arr = t.as_if<FixedSizeUnpackedArrayType>()) {
+            return sv_decl(arr->elementType,
+                           var_name + "[" + std::to_string(arr->range.left) + ":" +
+                               std::to_string(arr->range.right) + "]");
+        }
+        if (auto* st = t.as_if<UnpackedStructType>()) {
+            string body = "struct { ";
+            bool any = false;
+            for (auto& f : st->membersOfType<FieldSymbol>()) {
+                auto d = sv_decl(f.getType(), string(f.name));
+                if (d.empty()) return "";
+                body += d + "; ";
+                any = true;
+            }
+            return any ? body + "} " + var_name : "";
+        }
+        return "";
+    }
+
+    bool unpacked_leaves(const Type& type, const string& select,
+                         std::vector<std::pair<string, uint64_t>>& leaves) const {
+        const Type& t = type.getCanonicalType();
+        if (t.isIntegral() && t.getBitWidth() > 0) {
+            leaves.emplace_back(select, t.getBitWidth());
+            return true;
+        }
+        if (auto* st = t.as_if<UnpackedStructType>()) {
+            size_t before = leaves.size();
+            for (auto& f : st->membersOfType<FieldSymbol>())
+                if (!unpacked_leaves(f.getType(), select + "." + string(f.name), leaves))
+                    return false;
+            return leaves.size() > before;
+        }
+        if (auto* arr = t.as_if<FixedSizeUnpackedArrayType>()) {
+            int64_t idx = arr->range.left;
+            int64_t step = arr->range.left <= arr->range.right ? 1 : -1;
+            for (uint64_t k = 0; k < arr->range.width(); ++k, idx += step)
+                if (!unpacked_leaves(arr->elementType,
+                                     select + "[" + std::to_string(idx) + "]", leaves))
+                    return false;
+            return arr->range.width() > 0;
+        }
+        return false;
+    }
+
     string attr(const Symbol& s) {
         string result;
         for (auto* a : comp.getAttributes(s)) {
@@ -201,6 +261,14 @@ struct Extract {
                        port->direction == ArgumentDirection::Out ? "output" : "inout";
             out.add("port", path, p->name, dir, width, t.isSigned());
             if (width) slices(t, path, p->name, "", 0);
+            else if (top && port->direction == ArgumentDirection::In) {
+                std::vector<std::pair<string, uint64_t>> leaves;
+                auto decl = sv_decl(t, string(p->name));
+                if (!decl.empty() && unpacked_leaves(t, "", leaves) && !leaves.empty()) {
+                    out.add("decl", path, p->name, decl);
+                    for (auto& [sel, w] : leaves) out.add("leaf", path, p->name, sel, w);
+                }
+            }
             if (!attr(*port).empty()) out.add("attribute",path,p->name,attr(*port),width);
             if (top) continue;
             auto* connection = inst.getPortConnection(*port);
