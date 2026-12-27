@@ -171,12 +171,14 @@ impl<'a> Unrolling<'a> {
     }
 
     /// Unroll one more frame. None if no run reaches it.
-    fn frame(&mut self) -> Option<Frame> {
+    fn frame(&mut self, stop: &dyn Fn() -> bool) -> io::Result<Option<Frame>> {
         let c = self.c;
         let first = self.nodes.len() as u32;
         let mut inputs: Vec<Edge> = c.inputs.iter().map(|_| self.leaf()).collect();
         let mark = self.nodes.len();
         loop {
+            // Folding a long chain of forced inputs can outlast the SAT budget.
+            check_stop(stop)?;
             for (input, &edge) in c.inputs.iter().zip(&inputs) {
                 self.value[input.lit / 2] = edge;
             }
@@ -218,7 +220,7 @@ impl<'a> Unrolling<'a> {
         }
         for constraint in &c.constraints {
             match self.read(constraint.lit) {
-                0 => return None,
+                0 => return Ok(None),
                 1 => {}
                 edge => {
                     let lit = self.lit(edge);
@@ -238,18 +240,18 @@ impl<'a> Unrolling<'a> {
         }
         self.state = next;
         self.inputs.push(inputs);
-        Some(Frame {
+        Ok(Some(Frame {
             bad: self.read(c.bad.lit),
             settled,
-        })
+        }))
     }
 
     /// Unroll one more frame, if a run can reach it.
-    fn grow(&mut self, frames: &mut Vec<Frame>) -> bool {
-        let frame = self.frame();
+    fn grow(&mut self, frames: &mut Vec<Frame>, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+        let frame = self.frame(stop)?;
         let grown = frame.is_some();
         frames.extend(frame);
-        grown
+        Ok(grown)
     }
 
     /// Whether one of these edges is true.
@@ -375,6 +377,17 @@ pub fn violation(
     found
 }
 
+fn check_stop(stop: &dyn Fn() -> bool) -> io::Result<()> {
+    if stop() {
+        crate::process::check_cancelled()?;
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "search interrupted",
+        ));
+    }
+    Ok(())
+}
+
 fn search(
     u: &mut Unrolling,
     frames: u32,
@@ -393,14 +406,9 @@ fn search(
     };
     let mut all: Vec<Frame> = vec![];
     loop {
-        if stop() {
-            crate::process::check_cancelled()?;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "search interrupted",
-            ));
-        }
-        let more = all.len() < frames as usize && u.nodes.len() < GATES && u.grow(&mut all);
+        check_stop(stop)?;
+        let more =
+            all.len() < frames as usize && u.nodes.len() < GATES && u.grow(&mut all, stop)?;
         if more && !all.len().is_power_of_two() | (all.len().trailing_zeros() % 2 == 1) {
             continue;
         }
@@ -412,7 +420,10 @@ fn search(
             // It rests within a frame of the bad state, or a few more.
             let mut rest = usize::from(forever);
             while rest > 0 {
-                while all.len() <= bad + rest && u.nodes.len() < 2 * GATES && u.grow(&mut all) {}
+                while all.len() <= bad + rest
+                    && u.nodes.len() < 2 * GATES
+                    && u.grow(&mut all, stop)?
+                {}
                 let settled: Vec<Edge> = all[bad..].iter().map(|f| f.settled).collect();
                 let settled = u.any(&settled);
                 if u.solve(&[all[bad].bad, settled])? {
@@ -509,9 +520,9 @@ mod tests {
         let c = counter(6, "2\n");
         let mut u = Unrolling::new(&c, || false);
         for _ in 0..63 {
-            assert_eq!(u.frame().unwrap().bad, 0);
+            assert_eq!(u.frame(&|| false).unwrap().unwrap().bad, 0);
         }
-        assert_eq!(u.frame().unwrap().bad, 1);
+        assert_eq!(u.frame(&|| false).unwrap().unwrap().bad, 1);
         assert_eq!(u.nodes.len(), 1 + 64);
         let run = violation(&c, 64, false, || false).unwrap().run.unwrap();
         assert_eq!(run.replay(&c, false), Some(63));
@@ -544,5 +555,9 @@ mod tests {
         let c = counter(12, "");
         let e = violation(&c, 5000, false, || true).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        let started = std::cell::Cell::new(false);
+        let forced = counter(2, "2\n");
+        let e = Unrolling::new(&forced, || false).frame(&|| started.replace(true));
+        assert_eq!(e.err().unwrap().kind(), io::ErrorKind::TimedOut);
     }
 }
