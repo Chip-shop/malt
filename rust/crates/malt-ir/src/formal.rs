@@ -2,7 +2,8 @@
 //! have no API for promoting a trace, solver status or log to a verdict.
 use crate::process::{Output, run};
 use std::{
-    fs, io,
+    fs,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -279,12 +280,50 @@ impl Oracle {
         Ok(out.status.code() == Some(10)
             && result(&out, &goal).is_some_and(|(_, s)| s == "REFUTED"))
     }
-    /// A bounded failure may refute a safety goal. A bounded success
-    /// cannot discharge it, even at a large horizon.
-    pub fn refuted(&self, goal: &str) -> io::Result<bool> {
+    /// Look for a run of the whole design that violates the goal, in the
+    /// cone that Crisp exports without any cut and with every constraint.
+    /// The run counts once it has been computed again on that circuit. If
+    /// the design has assumptions, it also comes to rest in one state, so it
+    /// goes on forever. No run in this many frames discharges nothing, and
+    /// neither does a search that `stop` ends: that one has timed out.
+    pub fn refuted(
+        &self,
+        goal: &str,
+        frames: u32,
+        stop: impl Fn() -> bool + 'static,
+    ) -> io::Result<bool> {
         if !valid(goal) {
             return Err(invalid());
         }
+        let path = self.work.join("violation.aig");
+        let all = Some(usize::MAX);
+        let exported = self.export(goal, &[], &[], None, all, &path, "--export-aiger");
+        let circuit = match exported.and_then(|()| crate::aiger::parse(&fs::read(&path)?)) {
+            Ok(c) if c.bad.name.ends_with(goal) => c,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                return Err(e);
+            }
+            _ => return self.refuted_early(goal),
+        };
+        // Only an assumption of the design has a name in a cone without cuts.
+        let forever = circuit.constraints.iter().any(|k| !k.name.is_empty());
+        let stop = move || stop() || crate::process::stopping();
+        let found = crate::bmc::violation(&circuit, frames, forever, stop)?;
+        let mut log = format!("{} frames without a violation\n", found.clean);
+        if let Some(t) = found.stuck {
+            log += &format!("no run goes on from the violation in frame {t}\n");
+        }
+        if let Some(run) = &found.run {
+            let frame = run.replay(&circuit, forever).ok_or_else(invalid)?;
+            log += &format!("violation in frame {frame}, see violation.cex\n");
+            fs::write(self.work.join("violation.cex"), run.witness(&circuit))?;
+        }
+        fs::write(self.work.join("violation.log"), log)?;
+        Ok(found.run.is_some())
+    }
+    /// The first frames of the whole design in EBMC, for a design without
+    /// an export.
+    fn refuted_early(&self, goal: &str) -> io::Result<bool> {
         let out = self.exec(
             self.command()?
                 .args(["--coi", "--property", goal, "--bound"])
@@ -1036,6 +1075,88 @@ fn certificates_are_replayed_once() {
     };
     let verdict = o.replay("top.p", &[close], true).unwrap();
     assert!(matches!(verdict, Verdict::Refuted));
+}
+
+#[test]
+fn only_a_run_of_the_whole_design_refutes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().to_owned();
+    let tool = |name: &str, body: &str| {
+        let path = work.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let o = Oracle {
+        design: Design {
+            files: vec![work.join("top.sv")],
+            top: "top".into(),
+            clock: "clk".into(),
+            ..Default::default()
+        },
+        ebmc: tool("ebmc", "exit 1"),
+        // The export has no cut and every constraint, or there is none.
+        crisp: tool(
+            "crisp",
+            &format!(
+                "! grep -q '^cut ' proof.salt && [ \"$4\" = {} ] && cat {}/design > $2",
+                usize::MAX,
+                work.display()
+            ),
+        ),
+        checker: Default::default(),
+        work: work.clone(),
+        timeout: Duration::from_secs(10),
+        jobs: 1,
+        bound: 2,
+    };
+    // A one moves through fourteen latches. It is in latch k in frame k - 1.
+    let design = |bad: usize, assumed: Option<usize>| {
+        let mut text = format!("aag 14 0 14 0 0 1 {}\n2 0 1\n", assumed.iter().count());
+        for q in 2..=14 {
+            text += &format!("{} {}\n", 2 * q, 2 * q - 2);
+        }
+        text += &format!("{bad}\n");
+        if let Some(lit) = assumed {
+            text += &format!("{lit}\n");
+        }
+        text += "b0 top.p\n";
+        text += if assumed.is_some() { "c0 top.a\n" } else { "" };
+        fs::write(work.join("design"), text).unwrap();
+    };
+    let refuted = |frames| o.refuted("top.p", frames, || false).unwrap();
+    let log = || fs::read_to_string(work.join("violation.log")).unwrap();
+    // Latch 13 is bad in frame 12, which is beyond the first frames.
+    design(26, None);
+    assert!(!refuted(8) && log() == "8 frames without a violation\n");
+    assert!(refuted(64) && log().ends_with("violation in frame 12, see violation.cex\n"));
+    let witness = fs::read_to_string(work.join("violation.cex")).unwrap();
+    assert_eq!(witness.lines().count(), 3 + 13 + 1);
+    let stopped = o.refuted("top.p", 64, || true).unwrap_err();
+    assert_eq!(stopped.kind(), ErrorKind::TimedOut);
+    // Nothing is bad in a design that holds.
+    design(0, None);
+    assert!(!refuted(64) && log() == "64 frames without a violation\n");
+    // With an assumption, the run has to go on. It rests once the one is
+    // gone, but not if the assumption excludes the frame after the bad one.
+    design(26, Some(1));
+    assert!(refuted(64));
+    design(26, Some(29));
+    assert!(!refuted(64) && log().contains("no run goes on from the violation in frame 12"));
+    // A design without an export has its first frames in EBMC.
+    fs::remove_file(work.join("design")).unwrap();
+    assert!(!refuted(64));
+    let calls = work.join("calls").display().to_string();
+    tool(
+        "ebmc",
+        &format!(
+            "echo \"$@\" > {calls}; echo '** Results:'; echo '[top.p] always x: REFUTED'; exit 10"
+        ),
+    );
+    assert!(refuted(64));
+    let args = fs::read_to_string(calls).unwrap();
+    assert!(args.contains("--property top.p --bound 2") && !args.contains("--cutpoint"));
 }
 
 #[test]

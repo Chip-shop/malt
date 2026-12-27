@@ -1,5 +1,6 @@
 //! Shared, unsigned bit-vector semantics and property syntax.
 pub mod aiger;
+pub mod bmc;
 pub mod formal;
 mod induction;
 pub mod process;
