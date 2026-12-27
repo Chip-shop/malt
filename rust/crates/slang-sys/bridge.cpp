@@ -410,6 +410,8 @@ extern "C" Result* slang_ffi_read(const char* top, const char* const* files, siz
             comp.addSyntaxTree(*tree);
             DiagnosticEngine engine(sm);
             engine.setBaselineSeverity(diag::AlwaysInChecker, DiagnosticSeverity::Ignored);
+            engine.setBaselineSeverity(diag::RangeWidthOOB, relaxed ? DiagnosticSeverity::Warning
+                                                                     : DiagnosticSeverity::Error);
             if (relaxed) {
                 // Slang v11 diagnoses out-of-range enum values separately.
                 engine.setBaselineSeverity(diag::EnumValueSizeMismatch, DiagnosticSeverity::Warning);

@@ -375,6 +375,26 @@ mod tests {
         src.read(Some("top")).unwrap();
     }
     #[test]
+    fn relaxed_elaboration_allows_wide_indexed_select() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sv");
+        std::fs::write(
+            &path,
+            "module top(input logic [1:0] x, input logic i, output wire [3:0] y);
+                assign y = x[i +: 4];
+            endmodule",
+        )
+        .unwrap();
+        let mut src = Sources {
+            files: vec![path.display().to_string()],
+            ..Default::default()
+        };
+        assert!(src.read(Some("top")).is_err());
+        src.relaxed = true;
+        src.read(Some("top")).unwrap();
+    }
+
+    #[test]
     fn relaxed_elaboration_keeps_range_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sv");
