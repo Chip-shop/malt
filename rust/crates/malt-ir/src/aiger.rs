@@ -207,7 +207,7 @@ pub fn parse(mut data: &[u8]) -> io::Result<Circuit> {
 /// Choose zero for uninitialized bits and reuse the last inputs when legal.
 /// Only concrete replay can succeed. A miss leaves feasibility open.
 pub(crate) fn fixed_point(data: &[u8], deadline: std::time::Instant) -> Option<usize> {
-    let c = parse(data).ok()?;
+    let mut c = parse(data).ok()?;
     if c.constraints.is_empty() {
         return None;
     }
@@ -269,7 +269,16 @@ pub(crate) fn fixed_point(data: &[u8], deadline: std::time::Instant) -> Option<u
                 v[input.lit / 2] &= 1;
             }
             if !legal(&mut v, &state) {
-                return None;
+                // Propagation cannot choose between alternatives such as a | b.
+                // Search from reset with a true target, keeping every constraint.
+                // The bounded checker replays the entire prefix and final self-loop.
+                c.bad.lit = 1;
+                let run = crate::bmc::violation(&c, 1, true, move || {
+                    std::time::Instant::now() >= deadline || crate::process::stopping()
+                })
+                .ok()?
+                .run?;
+                return run.inputs.len().checked_sub(1);
             }
         }
         let mut same = true;
@@ -302,6 +311,13 @@ mod tests {
         assert_eq!(run(b"aig 3 1 2 0 0 1 1\n2\n4\n0\n2\n"), Some(2));
         assert_eq!(run(b"aig 3 1 2 0 0 1 2\n2\n4\n0\n2\n7\n"), None);
         assert_eq!(run(b"aig 1 1 0 0 0 1 2\n0\n2\n3\n"), None);
+        // Either input must be high. Both are guessed low. The last
+        // constraint in the second circuit forbids the eventual state.
+        let prefix = "2\n4\n6 1\n8 6\n0\n11\n";
+        let run_pair =
+            |n, extra| run(format!("aag 5 2 2 0 1 1 {n}\n{prefix}{extra}10 3 5\n").as_bytes());
+        assert_eq!(run_pair(1, ""), Some(2));
+        assert_eq!(run_pair(2, "9\n"), None);
     }
 
     #[test]
