@@ -1,6 +1,6 @@
 //! Owning, single-threaded binding. No unterminated clause can escape a call.
 use std::{
-    ffi::{c_char, c_void},
+    ffi::{c_char, c_int, c_void},
     num::NonZeroI32,
     ptr::NonNull,
 };
@@ -17,6 +17,16 @@ unsafe extern "C" {
     fn ccadical_freeze(s: Raw, l: i32);
     fn ccadical_limit(s: Raw, name: *const c_char, n: i32);
     fn ccadical_set_option(s: Raw, name: *const c_char, v: i32);
+    fn ccadical_set_terminate(
+        s: Raw,
+        state: *mut c_void,
+        stop: extern "C" fn(*mut c_void) -> c_int,
+    );
+}
+type Stop = Box<dyn Fn() -> bool>;
+extern "C" fn stopped(state: *mut c_void) -> c_int {
+    // SAFETY: the solver owns the closure that it registered with this state.
+    c_int::from(unsafe { (*state.cast::<Stop>())() })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct Lit(NonZeroI32);
@@ -49,6 +59,7 @@ pub struct Solver {
     ptr: NonNull<c_void>,
     status: Status,
     max: i32,
+    stop: Option<Box<Stop>>,
 }
 impl Default for Solver {
     fn default() -> Self {
@@ -58,6 +69,7 @@ impl Default for Solver {
             ptr,
             status: Status::Unknown,
             max: 0,
+            stop: None,
         }
     }
 }
@@ -113,6 +125,12 @@ impl Solver {
         self.track(l);
         unsafe { ccadical_freeze(self.ptr.as_ptr(), l.get()) }
     }
+    /// Give up a search, with an unknown status, as soon as this holds.
+    pub fn interrupt(&mut self, stop: impl Fn() -> bool + 'static) {
+        let stop = self.stop.insert(Box::new(Box::new(stop)));
+        let state = (&raw mut **stop).cast();
+        unsafe { ccadical_set_terminate(self.ptr.as_ptr(), state, stopped) }
+    }
     pub fn limit(&mut self, limit: Limit, n: i32) {
         let name = match limit {
             Limit::Conflicts => c"conflicts",
@@ -139,5 +157,26 @@ fn incremental() {
     assert_eq!(s.fixed(!b), Some(true));
     s.clause(&[]);
     assert_eq!(s.val(a), None);
+    assert_eq!(s.solve(), Status::Unsat);
+}
+
+#[test]
+fn an_interrupted_search_is_unknown() {
+    // Three pigeons in two holes need a search.
+    let mut s = Solver::default();
+    let x: Vec<[Lit; 2]> = (0..3).map(|_| [s.fresh(), s.fresh()]).collect();
+    for p in &x {
+        s.clause(p);
+    }
+    for hole in 0..2 {
+        for (i, p) in x.iter().enumerate() {
+            for q in &x[..i] {
+                s.clause(&[!p[hole], !q[hole]]);
+            }
+        }
+    }
+    s.interrupt(|| true);
+    assert_eq!(s.solve(), Status::Unknown);
+    s.interrupt(|| false);
     assert_eq!(s.solve(), Status::Unsat);
 }
