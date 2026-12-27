@@ -18,7 +18,25 @@ impl Trace {
         Self::decode(text, true)
     }
     fn decode(text: &str, ebmc: bool) -> Result<Self, &'static str> {
-        let mut words = text.split_ascii_whitespace();
+        // EBMC writes escaped hierarchy components with their terminating
+        // space, even inside the VCD identifier. Keep it in the key so
+        // distinct escaped paths do not alias.
+        let mut rest = text;
+        let mut words = std::iter::from_fn(|| {
+            rest = rest.trim_ascii_start();
+            let mut end = 0;
+            loop {
+                let part = rest[end..].split_ascii_whitespace().next()?;
+                end += part.len();
+                if !ebmc || !part.contains('\\') || !rest[end..].starts_with(" .") {
+                    break;
+                }
+                end += 1;
+            }
+            let (word, tail) = rest.split_at(end);
+            rest = tail;
+            Some(word)
+        });
         let mut result = Self::default();
         let mut ids: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut scope = vec![];
@@ -129,4 +147,17 @@ fn vectors() {
     assert_eq!(t.rising(0).next().unwrap()[2].unwrap().bits(), 3);
     assert!(t.frames[1][1].is_none());
     assert!(Trace::parse(&format!("{v} #1")).is_err());
+}
+
+#[test]
+fn escaped_ebmc_identifiers() {
+    let v = r"$var wire 1 top.\a.b .c flag $end
+             $var wire 2 top.\a .b.c data [1:0] $end
+             $enddefinitions $end
+             1top.\a.b .c
+             b10 top.\a .b.c";
+    let t = Trace::parse_ebmc(v).unwrap();
+    assert_eq!(t.signals, [("flag".into(), 1), ("data".into(), 2)]);
+    assert_eq!(t.frames[0], [Value::new(1, 1), Value::new(2, 2)]);
+    assert!(Trace::parse(v).is_err());
 }
