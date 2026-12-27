@@ -236,8 +236,25 @@ impl Oracle {
             .collect())
     }
     /// Prove existence of a legal infinite behavior under all design assumptions.
-    /// EBMC certifies a lasso or total extension for an actual refutation.
-    fn feasible(&self) -> io::Result<bool> {
+    fn feasible(&self, cert: Option<&Path>) -> io::Result<bool> {
+        // Only the full model from this verified bundle includes every
+        // driver and assumption. A reduced proof cone may omit constraints.
+        let start = std::time::Instant::now();
+        if let Some(dir) = cert
+            && let Ok(data) = fs::read(dir.join("top.aig"))
+            && let Some(t) = crate::aiger::fixed_point(&data, start + self.timeout)
+        {
+            fs::write(
+                self.work.join("feasibility.log"),
+                format!(
+                    "top.aig: legal self-loop at frame {t} in {:?}\n",
+                    start.elapsed()
+                ),
+            )?;
+            return Ok(true);
+        }
+        // EBMC must certify an infinite extension even for a frame-zero
+        // refutation. Bound the memory of its full-model lasso search.
         let d = &self.design;
         let goal = format!("{}.malt_live.witness", d.top);
         let monitor = format!(
@@ -247,9 +264,16 @@ impl Oracle {
         let path = self.work.join("live.sv");
         fs::write(&path, monitor)?;
         let out = self.exec(
-            self.command()?
-                .arg(path)
-                .args(["--coi-seed", "--new-ic3", "--property", &goal]),
+            self.command()?.arg(path).args([
+                "--coi-seed",
+                "--k-induction",
+                "--bound",
+                "1",
+                "--witness-lasso-memory",
+                "4096",
+                "--property",
+                &goal,
+            ]),
             "feasibility",
         )?;
         Ok(out.status.code() == Some(10)
@@ -299,7 +323,7 @@ impl Oracle {
                 match (out.status.code(), status) {
                     (Some(10), "REFUTED") => return Ok(Verdict::Refuted),
                     (Some(0), "PROVED") => {
-                        if out.stdout.contains(": ASSUMED") && !self.feasible()? {
+                        if out.stdout.contains(": ASSUMED") && !self.feasible(None)? {
                             return Ok(Verdict::Unknown);
                         }
                         return Ok(Verdict::Proved(Proof {
@@ -788,14 +812,12 @@ impl Oracle {
             return Ok(self.preflight(goal)?.err().unwrap_or(Verdict::Unknown));
         }
         // The certificate names all assumptions, so the preflight adds nothing.
+        let cert = dir.join("crisp-out/proof/cert").join(goal);
         let assumed = if certify {
             if !self.certified(&dir, goal, &out.stdout)? {
                 return Ok(Verdict::Unknown);
             }
-            let list = dir
-                .join("crisp-out/proof/cert")
-                .join(goal)
-                .join("assumptions.json");
+            let list = cert.join("assumptions.json");
             let list = fs::read_to_string(list).unwrap_or_default();
             list.split_whitespace().collect::<String>() != "[]"
         } else {
@@ -804,7 +826,7 @@ impl Oracle {
                 Err(verdict) => return Ok(verdict),
             }
         };
-        if assumed && !self.feasible()? {
+        if assumed && !self.feasible(certify.then_some(&cert))? {
             return Ok(Verdict::Unknown);
         }
         Ok(Verdict::Proved(Proof {
