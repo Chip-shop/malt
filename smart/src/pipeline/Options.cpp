@@ -151,7 +151,7 @@ std::vector<OptionSpec> buildTable() {
         // Deciding whether a random state is REACHABLE is a different
         // question from checking a candidate, so it gets its own depth. The
         // default matches block_bound because deepening it alone was measured
-        // to change nothing: on plena_data_flow_control_flat, reachability 40
+        // to change nothing: on a control FSM, reachability 40
         // with block_bound 10 found 0 assertions, exactly as reachability 10
         // did — while block_bound 40 found 2. Whatever the depth buys there,
         // it is bought in the candidate check, not in reachability.

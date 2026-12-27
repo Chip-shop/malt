@@ -807,7 +807,7 @@ std::string SyGuSGenerater::createExprXGrammar()
 // Universally quantifying the position instead would say more, and was tried:
 // it makes the SyGuS problem so much harder that the number of blocks
 // returning any candidate at all inside the per-call limit dropped from 139
-// to 9 on plena_data_flow_control_flat. Saying less, cheaply, is worth more
+// to 9 on a control FSM. Saying less, cheaply, is worth more
 // here than saying everything.
 std::string SyGuSGenerater::renderArguments(
     const std::vector<std::vector<Value*>>& values, int index) const

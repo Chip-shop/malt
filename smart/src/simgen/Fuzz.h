@@ -4,7 +4,7 @@
 // The motivating case is a control FSM whose interesting states sit behind a
 // run of consecutive cycles holding one input steady. Drawing every input
 // independently every cycle, the probability of such a run falls off
-// exponentially in its length — on plena_data_flow_control_flat, completing one
+// exponentially in its length. In this example, completing one
 // load needs eight consecutive cycles out of a 3-in-16 subset, about 1.5e-6 per
 // starting position, so a random trace never gets there and no constraint can
 // ever mention those states.

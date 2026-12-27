@@ -78,6 +78,10 @@ struct Locations : SyntaxVisitor<Locations> {
     void handle(const SequenceDeclarationSyntax& n) { strip(n,true); }
 };
 
+static bool signal(const Symbol* s) {
+    return s->kind == SymbolKind::Variable || s->kind == SymbolKind::Net;
+}
+
 using Symbols = std::set<const Symbol*>;
 struct Uses : ASTVisitor<Uses, VisitFlags::AllGood> {
     Symbols reads, writes, state;
@@ -93,12 +97,16 @@ struct Uses : ASTVisitor<Uses, VisitFlags::AllGood> {
     void handle(const ImmediateAssertionStatement&) {}
     void handle(const ValueExpressionBase& e) { reads.insert(&e.symbol); }
     void handle(const AssignmentExpression& e) {
-        if (e.isNonBlocking()) {
-            if (auto* v = e.left().getSymbolReference()) state.insert(v);
+        auto* v = e.left().getSymbolReference();
+        if (e.isNonBlocking() && v) state.insert(v);
+        // An indexed assignment reads its selector but writes only the array.
+        if (v && signal(v)) {
+            writes.insert(v);
+        } else {
+            Uses lhs;
+            e.left().visit(lhs);
+            writes.insert(lhs.reads.begin(), lhs.reads.end());
         }
-        Uses lhs;
-        e.left().visit(lhs);
-        writes.insert(lhs.reads.begin(), lhs.reads.end());
         visitDefault(e);
     }
 };
@@ -120,10 +128,6 @@ struct Properties : ASTVisitor<Properties, VisitFlags::Statements> {
     void handle(const ImmediateAssertionStatement& s) { collect(s); }
     void handle(const ConcurrentAssertionStatement& s) { collect(s); }
 };
-
-static bool signal(const Symbol* s) {
-    return s->kind == SymbolKind::Variable || s->kind == SymbolKind::Net;
-}
 
 struct Extract {
     Compilation& comp;
@@ -296,16 +300,18 @@ struct Extract {
             string name;
             if (!relative(v, name)) continue;
             auto& t = v->getType().getCanonicalType();
-            out.add("net", path, name, "", t.getBitWidth());
-            if (state.contains(v)) {
-                auto* array = t.as_if<PackedArrayType>();
-                auto len = array && array->range.right == 0 && array->range.left >= 0
-                               ? array->range.width() : 0;
-                out.add("state", path, name, "", t.getBitWidth(), len);
+            if (t.isIntegral()) {
+                out.add("net", path, name, "", t.getBitWidth());
+                if (state.contains(v)) {
+                    auto* array = t.as_if<PackedArrayType>();
+                    auto len = array && array->range.right == 0 && array->range.left >= 0
+                                   ? array->range.width() : 0;
+                    out.add("state", path, name, "", t.getBitWidth(), len);
+                }
+                for (auto [sym, len] : indexes)
+                    if (v == sym) out.add("index", path, name, "", t.getBitWidth(), len);
+                if (combinational.contains(v)) out.add("comb", path, name);
             }
-            for (auto [sym, len] : indexes)
-                if (v == sym) out.add("index", path, name, "", t.getBitWidth(), len);
-            if (combinational.contains(v)) out.add("comb", path, name);
             for (auto* dep : dependencies[v]) {
                 string rel;
                 if (dep != v && signal(dep) && relative(dep, rel))
@@ -344,10 +350,12 @@ struct Extract {
                     if (s.kind == SymbolKind::Net) combinational.insert(&s);
                 }
                 auto& t = value.getType();
-                if (t.isIntegral() && !s.name.empty()) {
+                if (!s.name.empty()) {
                     vars.push_back(&value);
-                    auto kind = attr(s);
-                    out.add("variable", path, s.name, kind, t.getBitWidth(), t.isSigned());
+                    if (t.isIntegral()) {
+                        auto kind = attr(s);
+                        out.add("variable", path, s.name, kind, t.getBitWidth(), t.isSigned());
+                    }
                 }
             }
             state.insert(u.state.begin(), u.state.end());

@@ -397,6 +397,38 @@ mod tests {
     }
 
     #[test]
+    fn unpacked_aggregate_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agg.sv");
+        std::fs::write(
+            &path,
+            "typedef struct { logic [7:0] a; logic en; } req_t;
+            module bank(input logic clk, input req_t req, input logic [1:0] idx, output logic [7:0] out);
+                req_t saved;
+                logic [7:0] mem [0:3];
+                always_ff @(posedge clk) begin
+                    saved <= req;
+                    if (saved.en) mem[idx] <= saved.a;
+                    out <= mem[idx];
+                end
+            endmodule",
+        )
+        .unwrap();
+        let info = Sources {
+            files: vec![path.display().to_string()],
+            ..Default::default()
+        }
+        .read(Some("bank"))
+        .unwrap();
+        let gates = &info.top().unwrap().gates;
+        assert!(gates.contains(&("saved".into(), "req".into())));
+        assert!(gates.contains(&("mem".into(), "saved".into())));
+        assert!(gates.contains(&("mem".into(), "idx".into())));
+        assert!(gates.contains(&("out".into(), "mem".into())));
+        assert!(!gates.iter().any(|(lhs, _)| lhs == "idx"));
+    }
+
+    #[test]
     fn host_rtl() {
         let Some(root_os) = std::env::var_os("MALT_OSS_REPOS") else {
             return;

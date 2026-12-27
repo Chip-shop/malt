@@ -28,7 +28,7 @@ import time
 
 
 REPO = Path(__file__).resolve().parents[2]
-STAGE_A = ("s27", "s953", "plena_data_flow_control_flat")
+STAGE_A = ("s27", "s953")
 STAGE_B = (
     "c17", "c432", "c499", "c880", "c1355", "s27", "s298", "s344",
     "s349", "s382", "s386", "s400", "s420", "s444", "s510", "s641",
