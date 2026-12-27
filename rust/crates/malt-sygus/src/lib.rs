@@ -471,14 +471,42 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
             words.push(Var(i))
         }
     }
-    for bit in &flags {
-        cover.bounds(&[], bit)
-    }
     let mut guards = vec![vec![]];
     for v in &flags {
         for b in [true, false] {
             guards.push(vec![(v.clone(), b)])
         }
+    }
+    // Try payload transport before fitting any sample-dependent constants.
+    // With no field metadata a wide word is opaque, including to the
+    // arithmetic and automaton grammars below.
+    for (i, (_, w)) in data.signals.iter().enumerate().filter(|(_, s)| s.1 > 1) {
+        for (j, (_, other)) in data.signals.iter().enumerate() {
+            if w != other || i == j {
+                continue;
+            }
+            for g in &guards {
+                if i < j {
+                    cover.offer(g, Var(i).bin(Op::Eq, &Var(j)));
+                }
+                let pg = g
+                    .iter()
+                    .map(|(v, b)| {
+                        let Var(k) = v else { unreachable!() };
+                        (Past(*k), *b)
+                    })
+                    .collect::<Vec<_>>();
+                cover.offer(&pg, Var(i).bin(Op::Eq, &Past(j)));
+            }
+        }
+    }
+    if let Some(cs) = cover.select() {
+        return Some(Rule::Clauses(cs));
+    }
+    let payloads = words.clone();
+    words.retain(|w| matches!(w, Var(i) if data.signals[*i].1 <= 8));
+    for bit in &flags {
+        cover.bounds(&[], bit)
     }
     for g in &guards {
         for w in &words {
@@ -556,7 +584,7 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
                         }
                     }
                     if flags.len() <= 8 {
-                        for w in &words {
+                        for w in &payloads {
                             cover.offer(&pg, w.bin(Op::Eq, &past(w)))
                         }
                     }
@@ -646,7 +674,7 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
     }
     // A relational bit can replace several cubes (e.g. phase equality).
     // Reuse the small-alphabet search before widening to masked words.
-    if words.is_empty()
+    if payloads.is_empty()
         && (2..=3).contains(&flags.len())
         && cover
             .positive
@@ -695,4 +723,50 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
         }
     }
     None
+}
+
+/// Learn a guard for a fixed next-sample predicate evaluated in RTL.
+/// Each row is a control valuation at the preceding edge of a failed
+/// transfer. Producer rows are legal (exclude them from the guard);
+/// consumer counterexamples must all activate it.
+pub fn transfer_guard(
+    positive: &[Vec<bool>],
+    negative: &[Vec<bool>],
+) -> Option<Vec<(usize, bool)>> {
+    let first = negative.first()?;
+    if positive
+        .iter()
+        .chain(negative)
+        .any(|row| row.len() != first.len())
+    {
+        return None;
+    }
+    let common = (0..first.len())
+        .filter(|&i| negative.iter().all(|row| row[i] == first[i]))
+        .collect::<Vec<_>>();
+    fn search(
+        cols: &[usize],
+        first: &[bool],
+        positive: &[Vec<bool>],
+        guard: &mut Vec<(usize, bool)>,
+        left: usize,
+    ) -> bool {
+        if left == 0 {
+            return positive
+                .iter()
+                .all(|row| guard.iter().any(|&(i, b)| row[i] != b));
+        }
+        for (k, &i) in cols.iter().enumerate() {
+            guard.push((i, first[i]));
+            if search(&cols[k + 1..], first, positive, guard, left - 1) {
+                return true;
+            }
+            guard.pop();
+        }
+        false
+    }
+    let mut guard = vec![];
+    (0..=3)
+        .any(|n| search(&common, first, positive, &mut guard, n))
+        .then_some(guard)
 }

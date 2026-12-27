@@ -320,7 +320,9 @@ impl Oracle {
 /// use s0, s1, ... and their previous samples p0, p1, ...
 #[derive(Default, Clone)]
 pub struct Monitor {
-    pub signals: Vec<(String, u8)>,
+    pub signals: Vec<(String, u16)>,
+    /// Same-cycle equations can be required even while reset is asserted.
+    pub ungated_reset: bool,
     pub facts: Vec<crate::Expr>,
     pub counters: Vec<(u8, crate::Expr, crate::Expr)>,
     pub state: Option<(u8, crate::Expr)>,
@@ -339,9 +341,13 @@ impl Monitor {
             },
         )
     }
-    fn named(&self, d: &Design, assume: bool, id: &str) -> io::Result<String> {
+    pub fn named(&self, d: &Design, assume: bool, id: &str) -> io::Result<String> {
         use crate::Expr;
-        if !valid(&d.top) || !valid(&d.clock) || d.reset.as_ref().is_some_and(|(r, _)| !valid(r)) {
+        if !valid(id)
+            || !valid(&d.top)
+            || !valid(&d.clock)
+            || d.reset.as_ref().is_some_and(|(r, _)| !valid(r))
+        {
             return Err(invalid());
         }
         fn validate(
@@ -380,7 +386,17 @@ impl Monitor {
         let mut sv = format!("module {id}_monitor(input wire clk, rst);\n");
         let mut widths = vec![];
         for (i, (path, w)) in self.signals.iter().enumerate() {
-            if !valid(path) || *w == 0 {
+            let slice = || {
+                let (base, range) = path.strip_suffix(']')?.rsplit_once('[')?;
+                let (hi, lo) = range.split_once(':')?;
+                let width = hi
+                    .parse::<u16>()
+                    .ok()?
+                    .checked_sub(lo.parse().ok()?)?
+                    .checked_add(1)?;
+                Some(valid(base) && width == *w)
+            };
+            if *w == 0 || !(valid(path) || slice() == Some(true)) {
                 return Err(invalid());
             }
             sv += &format!("wire [{}:0] s{i} = {}.{path};\n", w - 1, d.top);
@@ -393,7 +409,7 @@ impl Monitor {
                 return Err(invalid());
             }
             let i = widths.len();
-            widths.push(*w);
+            widths.push(u16::from(*w));
             sv += &format!(
                 "reg [{}:0] s{i} = 0; always @(posedge clk) s{i} <= rst ? 0 : s{i} + {w}'({up}) - {w}'({down});\n",
                 w - 1
@@ -404,7 +420,7 @@ impl Monitor {
                 return Err(invalid());
             }
             let i = widths.len();
-            widths.push(*width);
+            widths.push(u16::from(*width));
             validate(next, widths.len(), &mut history)?;
             if !history.is_empty() {
                 return Err(invalid());
@@ -421,7 +437,13 @@ impl Monitor {
             validate(f, widths.len(), &mut past)?;
             let gate = if past.is_empty() { "" } else { "!sampled || " };
             history.extend(past);
-            facts += &format!("wire f{i} = rst || {gate}({f});\n");
+            let reset = if self.ungated_reset { "" } else { "rst || " };
+            if self.ungated_reset
+                && (!history.is_empty() || !self.counters.is_empty() || self.state.is_some())
+            {
+                return Err(invalid());
+            }
+            facts += &format!("wire f{i} = {reset}{gate}({f});\n");
             terms.push(format!("f{i}"))
         }
         if !history.is_empty() {
@@ -457,13 +479,67 @@ pub struct Obligation<'a> {
     pub name: &'a str,
     pub monitor: Option<&'a Monitor>,
     pub cuts: &'a [String],
-    pub uses: Option<&'a str>,
+    pub uses: &'a [&'a str],
+    pub past: &'a [&'a str],
     /// None selects PDR.
     pub induction: Option<u32>,
 }
+fn composition(
+    design: &Design,
+    goal: &str,
+    steps: &[Obligation<'_>],
+) -> io::Result<(String, String)> {
+    let mut plan = String::new();
+    let mut sv = String::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, step) in steps.iter().enumerate() {
+        let name = step.name;
+        if name.is_empty()
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || step.uses.iter().any(|id| !seen.contains(id))
+            || step
+                .past
+                .iter()
+                .any(|id| !steps.iter().any(|s| s.name == *id))
+            || !seen.insert(name)
+            || step.monitor.is_none() != (i + 1 == steps.len())
+        {
+            return Err(invalid());
+        }
+        plan += &format!("\n[obligation {name}]\n");
+        if let Some(k) = step.induction {
+            plan += &format!("mode kind\ndepth {}\n", k.max(1));
+        } else {
+            plan += "mode pdr\n";
+        }
+        let mut deps = std::collections::BTreeSet::new();
+        for (kind, ids) in [("use", step.uses), ("past", step.past)] {
+            for id in ids {
+                if !deps.insert(id) {
+                    return Err(invalid());
+                }
+                plan += &format!("{kind} {id}\n");
+            }
+        }
+        for net in step.cuts {
+            if !valid(net) {
+                return Err(invalid());
+            }
+            plan += &format!("cut {net}\n");
+        }
+        if let Some(m) = step.monitor {
+            sv += &m.named(design, false, name)?;
+            plan += &format!("property {}.{name}.contract\n", design.top);
+        } else {
+            plan += &format!("property {goal}\n");
+        }
+    }
+    plan += "\n[files]\n";
+    Ok((plan, sv))
+}
 impl Oracle {
     /// Replay an ordered list of passive assertions with Crisp. Dependencies
-    /// must point backward. Raw SALT, SV and solver statuses are never inputs.
+    /// for the current cycle must point backward. Raw SALT, SV and solver statuses are never inputs.
     pub fn replay(
         &self,
         goal: &str,
@@ -474,42 +550,7 @@ impl Oracle {
         if steps.is_empty() || !valid(goal) {
             return Err(invalid());
         }
-        let mut plan = String::new();
-        let mut sv = String::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for (i, step) in steps.iter().enumerate() {
-            let name = step.name;
-            if name.is_empty()
-                || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                || step.uses.is_some_and(|id| !seen.contains(id))
-                || !seen.insert(name)
-                || step.monitor.is_none() != (i + 1 == steps.len())
-            {
-                return Err(invalid());
-            }
-            plan += &format!("\n[obligation {name}]\n");
-            if let Some(k) = step.induction {
-                plan += &format!("mode kind\ndepth {}\n", k.max(1));
-            } else {
-                plan += "mode pdr\n";
-            }
-            if let Some(id) = step.uses {
-                plan += &format!("use {id}\n");
-            }
-            for net in step.cuts {
-                if !valid(net) {
-                    return Err(invalid());
-                }
-                plan += &format!("cut {net}\n");
-            }
-            if let Some(m) = step.monitor {
-                sv += &m.named(&self.design, false, name)?;
-                plan += &format!("property {}.{name}.contract\n", self.design.top);
-            } else {
-                plan += &format!("property {goal}\n");
-            }
-        }
-        plan += "\n[files]\n";
+        let (plan, sv) = composition(&self.design, goal, steps)?;
         self.run_crisp(
             goal,
             &plan,
@@ -528,6 +569,33 @@ impl Oracle {
         extra: Option<&Path>,
         rounds: usize,
         out_aig: &Path,
+    ) -> io::Result<()> {
+        self.export(
+            goal,
+            open,
+            candidates,
+            extra,
+            Some(rounds),
+            out_aig,
+            "--export-aiger",
+        )
+    }
+
+    /// Untrusted route hints from the uncut elaboration.
+    pub fn routes(&self, goal: &str, cuts: &[String], out_path: &Path) -> io::Result<()> {
+        self.export(goal, &[], cuts, None, None, out_path, "--routes")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export(
+        &self,
+        goal: &str,
+        open: &[String],
+        candidates: &[String],
+        extra: Option<&Path>,
+        rounds: Option<usize>,
+        out_path: &Path,
+        option: &str,
     ) -> io::Result<()> {
         self.command()?;
         if !valid(goal)
@@ -549,20 +617,27 @@ impl Oracle {
         }
         plan += "\n[files]\n";
         self.write_salt(dir.path(), goal, &plan, extra, false)?;
+        let mut cmd = Command::new(&self.crisp);
+        cmd.current_dir(dir.path())
+            .arg(option)
+            .arg(std::path::absolute(out_path)?);
+        if let Some(rounds) = rounds {
+            cmd.args(["--export-rounds", &rounds.to_string()]);
+        }
+        cmd.arg("proof.salt");
         let out = self.exec(
-            Command::new(&self.crisp)
-                .current_dir(dir.path())
-                .arg("--export-aiger")
-                .arg(std::path::absolute(out_aig)?)
-                .args(["--export-rounds", &rounds.to_string()])
-                .arg("proof.salt"),
-            "aiger",
+            &mut cmd,
+            if option == "--routes" {
+                "routes"
+            } else {
+                "aiger"
+            },
         )?;
         if !out.status.success() {
             return Err(io::Error::other(format!(
                 "Crisp export ({}): {}",
                 out.status,
-                out.stderr.lines().last().unwrap_or("see aiger.log")
+                out.stderr.lines().last().unwrap_or("see export log")
             )));
         }
         Ok(())
@@ -667,6 +742,7 @@ impl Oracle {
         monitor: Option<&str>,
         certify: bool,
     ) -> io::Result<Verdict> {
+        let certify = certify || monitor.is_some();
         let dir = tempfile::Builder::new()
             .prefix("compose-")
             .tempdir_in(&self.work)?
@@ -740,7 +816,7 @@ impl Oracle {
 
 impl Oracle {
     /// Select inductive facts from a mined pool, then replay them and the
-    /// original property on the intact RTL. Certification adds Lean replay.
+    /// original property on the intact RTL with Lean replay.
     pub fn conserve(
         &self,
         goal: &str,
@@ -823,11 +899,10 @@ impl Oracle {
         }
         let deps = ids
             .iter()
-            .map(|i| format!("g{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
+            .map(|i| format!("use g{i}\n"))
+            .collect::<String>();
         plan += &format!(
-            "\n[obligation contract]\nmode kind\ndepth 1\nuse {deps}\nproperty {}.A_malt.contract\n\n[obligation close]\nmode kind\ndepth 1\nuse contract\nproperty {goal}\n\n[files]\n",
+            "\n[obligation contract]\nmode kind\ndepth 1\n{deps}property {}.A_malt.contract\n\n[obligation close]\nmode kind\ndepth 1\nuse contract\nproperty {goal}\n\n[files]\n",
             d.top
         );
         self.run_crisp(goal, &plan, Some(&monitor(&ids, false)), certify)
@@ -913,7 +988,8 @@ fn certificates_are_replayed_once() {
             name: "close",
             monitor: None,
             cuts: &[],
-            uses: None,
+            uses: &[],
+            past: &[],
             induction: None,
         };
         let verdict = o.replay("top.p", &[close], true).unwrap();
@@ -931,9 +1007,58 @@ fn certificates_are_replayed_once() {
         name: "close",
         monitor: None,
         cuts: &["top.x".into()],
-        uses: None,
+        uses: &[],
+        past: &[],
         induction: None,
     };
     let verdict = o.replay("top.p", &[close], true).unwrap();
     assert!(matches!(verdict, Verdict::Refuted));
+}
+
+#[test]
+fn composition_edges_and_wide_history() {
+    use crate::{Expr, Op};
+    let d = Design {
+        top: "top".into(),
+        clock: "clk".into(),
+        ..Default::default()
+    };
+    let m = Monitor {
+        signals: vec![("q".into(), 256), ("d".into(), 256)],
+        facts: vec![Expr::signal("s0").binary(Op::Eq, Expr::signal("p1"))],
+        ..Default::default()
+    };
+    let mut steps = [
+        Obligation {
+            name: "a",
+            monitor: Some(&m),
+            cuts: &[],
+            uses: &[],
+            past: &["b"],
+            induction: None,
+        },
+        Obligation {
+            name: "b",
+            monitor: Some(&m),
+            cuts: &[],
+            uses: &[],
+            past: &["a", "b"],
+            induction: None,
+        },
+        Obligation {
+            name: "close",
+            monitor: None,
+            cuts: &[],
+            uses: &["a", "b"],
+            past: &[],
+            induction: None,
+        },
+    ];
+    let (salt, sv) = composition(&d, "top.goal", &steps).unwrap();
+    assert!(salt.contains("use a\nuse b\n") && salt.contains("past a\npast b\n"));
+    assert!(sv.contains("reg [255:0] p1") && sv.contains("rst || !sampled"));
+    for bad in [&["a", "a"][..], &["missing"], &["close"]] {
+        steps[2].uses = bad;
+        assert!(composition(&d, "top.goal", &steps).is_err());
+    }
 }

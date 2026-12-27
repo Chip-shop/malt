@@ -129,7 +129,7 @@ pub fn simulate(
     };
     if let Some((r, low)) = &d.reset {
         tb += &format!(
-            "{r} = {}; repeat(2) begin #1 {tick} end {r} = {};\n",
+            "{r} = {}; repeat(1 + trial % 4) begin #1 {tick} end {r} = {};\n",
             u8::from(!low),
             u8::from(*low)
         )

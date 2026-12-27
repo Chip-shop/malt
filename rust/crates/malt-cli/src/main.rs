@@ -163,7 +163,11 @@ fn execute() -> Result<u8> {
                     ..Default::default()
                 };
                 let m = r.monitor(Monitor {
-                    signals: data.signals,
+                    signals: data
+                        .signals
+                        .into_iter()
+                        .map(|(s, w)| (s, w.into()))
+                        .collect(),
                     ..Default::default()
                 });
                 print!("{}", m.render(&d, false)?);

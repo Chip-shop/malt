@@ -55,9 +55,30 @@ fn interface_filter_invalidates_cached_output_bound() {
     let _ = learner.learn(&data).unwrap();
     let rule = learner.learn_with_columns(&data, &[0, 1]).unwrap();
     let monitor = rule.monitor(malt_ir::formal::Monitor {
-        signals: data.signals,
+        signals: data
+            .signals
+            .into_iter()
+            .map(|(s, w)| (s, w.into()))
+            .collect(),
         ..Default::default()
     });
     let fact = monitor.facts[0].to_string();
     assert!(fact.contains("s0") && fact.contains("s1") && !fact.contains("s2"));
+}
+
+#[test]
+fn payloads_and_transfer_guards() {
+    use malt_sygus::transfer_guard;
+    let rows = Examples::parse("signals 1 d 64 trace + 2 2 4 trace - 1 3").unwrap();
+    assert!(LazyLearner::default().learn(&rows).is_none());
+    let rows = Examples::parse("signals 2 q 64 d 64 trace + 2 0 4 4 2 trace - 2 0 4 3 2").unwrap();
+    let rule = LazyLearner::default().learn(&rows).unwrap();
+    assert!(rule.accepts(&[vec![0, u64::MAX], vec![u64::MAX, 3]]));
+    let legal = [vec![true, false, false], vec![false, true, false]];
+    let bad = [vec![true, true, false], vec![true, true, true]];
+    assert_eq!(
+        transfer_guard(&legal, &bad),
+        Some(vec![(0, true), (1, true)])
+    );
+    assert_eq!(transfer_guard(&legal, &legal), None);
 }

@@ -143,7 +143,7 @@ impl Expr {
             Self::Past(e, t) => write!(f, "$past({e}, {t})")?,
             Self::Not(e) => {
                 write!(f, "!")?;
-                e.render(f, p)?
+                e.render(f, p + 1)?
             }
             Self::Binary(op, a, b) => {
                 a.render(f, p + u8::from(*op == Op::Implies))?;
