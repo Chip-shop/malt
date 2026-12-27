@@ -232,7 +232,7 @@ pub(crate) fn fixed_point(data: &[u8], deadline: std::time::Instant) -> Option<u
         c.constraints.iter().all(|k| read(v, k.lit) == 1)
     };
     for t in 0..128 {
-        if std::time::Instant::now() >= deadline {
+        if std::time::Instant::now() >= deadline || crate::process::stopping() {
             return None;
         }
         if !legal(&mut v, &state) {

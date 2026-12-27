@@ -700,10 +700,11 @@ impl Oracle {
         {
             salt += &format!("reset {name} {}\n", if *low { "low" } else { "high" })
         }
+        let left = crate::process::remaining().map_or(self.timeout, |d| d.min(self.timeout));
         salt += &format!(
             "\n[resource]\nthread {}\ntimeout {}\n",
             self.jobs.clamp(1, 4),
-            self.timeout.as_secs().max(1)
+            left.as_secs().max(1)
         );
         fs::write(dir.join("proof.salt"), salt)
     }

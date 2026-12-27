@@ -1,15 +1,53 @@
 //! Linux process groups. Keep the group leader waitable until after killpg
 //! so even a leader which exits early cannot have its PID reused.
 use std::{
+    cell::RefCell,
     fs::File,
     io::{self, Read, Seek},
     os::unix::process::CommandExt,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 static TERMINATING: AtomicBool = AtomicBool::new(false);
+static DEADLINE: OnceLock<Instant> = OnceLock::new();
+
+/// Opt in at CLI startup. The whole process then has this much time, and a
+/// tool that is still running at the end of it has timed out.
+pub fn limit(budget: Duration) {
+    DEADLINE.get_or_init(|| Instant::now() + budget);
+}
+
+/// The time that the limit leaves, if there is one.
+pub fn remaining() -> Option<Duration> {
+    Some(DEADLINE.get()?.saturating_duration_since(Instant::now()))
+}
+
+thread_local! {
+    static ANSWERED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// The work of this thread is of no use once the flag is set: another
+/// thread then has the answer. The tools and searches of this thread end.
+pub fn give_way(to: Option<Arc<AtomicBool>>) {
+    ANSWERED.set(to);
+}
+
+fn interrupted() -> bool {
+    TERMINATING.load(Ordering::Relaxed)
+        || ANSWERED.with_borrow(|a| a.as_ref().is_some_and(|a| a.load(Ordering::Relaxed)))
+}
+
+/// Whether the work of this thread has to end: the process was told to
+/// end or is out of time, or another thread has the answer. A search
+/// inside the process has to ask, as no signal stops it.
+pub fn stopping() -> bool {
+    interrupted() || remaining().is_some_and(|d| d.is_zero())
+}
 
 /// Opt in at CLI startup. An external timeout signals the CLI's group,
 /// while each tool runs in a separate group owned by its waiting thread.
@@ -28,12 +66,16 @@ pub fn handle_termination() -> io::Result<()> {
     Ok(())
 }
 
-fn check_cancelled() -> io::Result<()> {
-    if TERMINATING.load(Ordering::Relaxed) {
+/// The error of a search that had to stop, if it has to.
+pub fn check_cancelled() -> io::Result<()> {
+    if interrupted() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "tool run interrupted",
         ));
+    }
+    if remaining().is_some_and(|d| d.is_zero()) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "out of time"));
     }
     Ok(())
 }
