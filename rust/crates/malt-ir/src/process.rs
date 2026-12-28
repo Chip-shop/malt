@@ -4,7 +4,7 @@ use std::{
     cell::RefCell,
     fs::File,
     io::{self, Read, Seek},
-    os::unix::process::CommandExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, OnceLock,
@@ -126,6 +126,30 @@ fn read(mut f: File) -> io::Result<String> {
     f.take(96 << 20).read_to_end(&mut data)?;
     Ok(String::from_utf8_lossy(&data).into_owned())
 }
+
+#[derive(Debug)]
+struct ToolKilled {
+    program: std::ffi::OsString,
+    signal: i32,
+}
+
+impl std::fmt::Display for ToolKilled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: tool killed by signal {}",
+            self.program.display(),
+            self.signal
+        )
+    }
+}
+impl std::error::Error for ToolKilled {}
+
+/// Only the child died. A signal alone does not identify an OOM kill.
+pub fn tool_killed(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|cause| cause.is::<ToolKilled>())
+}
+
 /// Execute one tool, killing its process group before returning on success,
 /// timeout or early error. Capture up to 96 MiB per output stream.
 pub fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
@@ -152,6 +176,13 @@ pub fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
         std::thread::sleep(Duration::from_millis(5))
     }
     let status = group.finish()?;
+    check_cancelled()?;
+    if let Some(signal) = status.signal() {
+        return Err(io::Error::other(ToolKilled {
+            program: cmd.get_program().to_owned(),
+            signal,
+        }));
+    }
     Ok(Output {
         status,
         stdout: read(stdout)?,
@@ -170,6 +201,28 @@ pub fn tool(path: Option<std::path::PathBuf>, name: &str) -> std::path::PathBuf 
         return std::path::absolute(&found).unwrap_or(found);
     }
     std::path::absolute(&p).unwrap_or(p)
+}
+
+#[test]
+fn parent_termination_interrupts_the_run() {
+    // Isolate the process-wide signal handler and cancellation flag.
+    if std::env::var_os("MALT_TEST_TERMINATE").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("parent_termination_interrupts_the_run")
+            .env("MALT_TEST_TERMINATE", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    handle_termination().unwrap();
+    let err = run(
+        Command::new("sh").args(["-c", "kill -TERM $PPID; exec sleep 5"]),
+        Duration::from_secs(2),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    assert!(stopping() && !tool_killed(&err));
 }
 
 #[test]

@@ -256,6 +256,7 @@ impl Oracle {
         }
         // EBMC must certify an infinite extension even for a frame-zero
         // refutation. Bound the memory of its full-model lasso search.
+        crate::process::check_cancelled()?;
         let d = &self.design;
         let goal = format!("{}.malt_live.witness", d.top);
         let monitor = format!(
@@ -300,7 +301,10 @@ impl Oracle {
         let exported = self.export(goal, &[], &[], None, all, &path, "--export-aiger");
         let circuit = match exported.and_then(|()| crate::aiger::parse(&fs::read(&path)?)) {
             Ok(c) if c.bad.name.ends_with(goal) => c,
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+            Err(e)
+                if crate::process::tool_killed(&e)
+                    || matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) =>
+            {
                 return Err(e);
             }
             _ => return self.refuted_early(goal),
@@ -609,6 +613,19 @@ impl Oracle {
         steps: &[Obligation<'_>],
         certify: bool,
     ) -> io::Result<Verdict> {
+        Ok(self
+            .try_replay(goal, steps, certify)?
+            .unwrap_or(Verdict::Unknown))
+    }
+
+    /// None leaves other cuts to try. Some(Unknown) ends a cut search when
+    /// the proof is certified but the uncut environment remains unconfirmed.
+    pub fn try_replay(
+        &self,
+        goal: &str,
+        steps: &[Obligation<'_>],
+        certify: bool,
+    ) -> io::Result<Option<Verdict>> {
         // Crisp and the preflight both reject a name that is no assertion.
         if steps.is_empty() || !valid(goal) {
             return Err(invalid());
@@ -805,7 +822,7 @@ impl Oracle {
         plan: &str,
         monitor: Option<&str>,
         certify: bool,
-    ) -> io::Result<Verdict> {
+    ) -> io::Result<Option<Verdict>> {
         let certify = certify || monitor.is_some();
         let dir = tempfile::Builder::new()
             .prefix("compose-")
@@ -849,13 +866,16 @@ impl Oracle {
                 .lines()
                 .any(|l| l.starts_with("1 task, 1 proved, 0 passed, 0 refuted, 0 unknown"))
         {
-            return Ok(self.preflight(goal)?.err().unwrap_or(Verdict::Unknown));
+            return Ok(self
+                .preflight(goal)?
+                .err()
+                .filter(|v| matches!(v, Verdict::Refuted)));
         }
         // The certificate names all assumptions, so the preflight adds nothing.
         let cert = dir.join("crisp-out/proof/cert").join(goal);
         let assumed = if certify {
             if !self.certified(&dir, goal, &out.stdout)? {
-                return Ok(Verdict::Unknown);
+                return Ok(None);
             }
             let list = cert.join("assumptions.json");
             let list = fs::read_to_string(list).unwrap_or_default();
@@ -863,16 +883,31 @@ impl Oracle {
         } else {
             match self.preflight(goal)? {
                 Ok(assumed) => assumed,
-                Err(verdict) => return Ok(verdict),
+                Err(Verdict::Unknown) => return Ok(None),
+                Err(verdict) => return Ok(Some(verdict)),
             }
         };
-        if assumed && !self.feasible(certify.then_some(&cert))? {
-            return Ok(Verdict::Unknown);
+        let feasible = !assumed
+            || match self.feasible(certify.then_some(&cert)) {
+                Err(e) if certify && e.kind() == ErrorKind::TimedOut => {
+                    eprintln!("feasibility: {e}");
+                    false
+                }
+                result => result?,
+            };
+        if !feasible {
+            // Another cut cannot change the full design's assumptions. A
+            // different monitor, however, gives a different replay circuit.
+            if certify && monitor.is_none() {
+                eprintln!("certified safe, but environment feasibility could not be established");
+                return Ok(Some(Verdict::Unknown));
+            }
+            return Ok(None);
         }
-        Ok(Verdict::Proved(Proof {
+        Ok(Some(Verdict::Proved(Proof {
             goal: goal.into(),
             engine: if certify { "crisp+lean" } else { "crisp" },
-        }))
+        })))
     }
 }
 
@@ -967,7 +1002,9 @@ impl Oracle {
             "\n[obligation contract]\nmode kind\ndepth 1\n{deps}property {}.A_malt.contract\n\n[obligation close]\nmode kind\ndepth 1\nuse contract\nproperty {goal}\n\n[files]\n",
             d.top
         );
-        self.run_crisp(goal, &plan, Some(&monitor(&ids, false)), certify)
+        Ok(self
+            .run_crisp(goal, &plan, Some(&monitor(&ids, false)), certify)?
+            .unwrap_or(Verdict::Unknown))
     }
 }
 
@@ -1054,27 +1091,46 @@ fn certificates_are_replayed_once() {
             past: &[],
             induction: None,
         };
-        let verdict = o.replay("top.p", &[close], true).unwrap();
+        let verdict = o.try_replay("top.p", &[close], true).unwrap();
         assert_eq!(
-            matches!(verdict, Verdict::Proved(_)),
+            matches!(verdict, Some(Verdict::Unknown)),
+            assumptions == "[{}]"
+        );
+        assert_eq!(
+            matches!(verdict, Some(Verdict::Proved(_))),
             proved,
             "{log} {line}"
         );
         let log = fs::read_to_string(work.join("calls")).unwrap();
         assert_eq!(log.split_whitespace().collect::<Vec<_>>().join(" "), calls);
+        if assumptions == "[{}]" {
+            // With a monitor the same miss leaves other contracts to try.
+            assert!(
+                o.run_crisp("top.p", "", Some("module m; endmodule"), true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
     // Without a proof, the preflight still refutes at bound 0.
     tool("crisp", "exit 3");
-    let close = Obligation {
+    let steps = [Obligation {
         name: "close",
         monitor: None,
         cuts: &["top.x".into()],
         uses: &[],
         past: &[],
         induction: None,
-    };
-    let verdict = o.replay("top.p", &[close], true).unwrap();
+    }];
+    let verdict = o.replay("top.p", &steps, true).unwrap();
     assert!(matches!(verdict, Verdict::Refuted));
+    // A killed tool must not reach the refuting preflight, even if it
+    // managed to print part of a result before it died.
+    tool("crisp", "echo 'top.p  proved (composed)'; kill -KILL $$");
+    let err = o.replay("top.p", &steps, true).unwrap_err();
+    assert!(crate::process::tool_killed(&err));
+    assert!(err.to_string().contains("signal 9"));
+    assert!(!crate::process::stopping());
 }
 
 #[test]
