@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <concepts>
 #include <deque>
+#include <utility>
 #include <set>
 #include <map>
 #include "slang/ast/ASTVisitor.h"
@@ -84,30 +86,91 @@ static bool signal(const Symbol* s) {
 
 using Symbols = std::set<const Symbol*>;
 struct Uses : ASTVisitor<Uses, VisitFlags::AllGood> {
-    Symbols reads, writes, state;
+    Symbols reads, writes, state, controls;
+    Symbols* targets = nullptr;
+    std::map<const Symbol*, Symbols> locals;
+    std::map<const Symbol*, Symbols>* dependencies = nullptr;
     std::vector<std::pair<const Symbol*, uint64_t>> indexes;
+
+    void handle(const ValueExpressionBase& e) {
+        if (targets) targets->insert(&e.symbol);
+        else if (auto it = locals.find(&e.symbol); it != locals.end())
+            reads.insert(it->second.begin(), it->second.end());
+        else reads.insert(&e.symbol);
+    }
+    // Only the base of a select inherits the enclosing lvalue context.
     void handle(const ElementSelectExpression& e) {
         if (auto* v = e.selector().getSymbolReference()) {
             if (auto* t = e.value().type->getCanonicalType().as_if<PackedArrayType>())
                 indexes.emplace_back(v, t->range.width());
         }
-        visitDefault(e);
+        e.value().visit(*this);
+        auto* saved = std::exchange(targets, nullptr);
+        e.selector().visit(*this);
+        targets = saved;
+    }
+    void handle(const RangeSelectExpression& e) {
+        e.value().visit(*this);
+        auto* saved = std::exchange(targets, nullptr);
+        e.left().visit(*this);
+        e.right().visit(*this);
+        targets = saved;
     }
     void handle(const ConcurrentAssertionStatement&) {}
     void handle(const ImmediateAssertionStatement&) {}
-    void handle(const ValueExpressionBase& e) { reads.insert(&e.symbol); }
-    void handle(const AssignmentExpression& e) {
-        auto* v = e.left().getSymbolReference();
-        if (e.isNonBlocking() && v) state.insert(v);
-        // An indexed assignment reads its selector but writes only the array.
-        if (v && signal(v)) {
-            writes.insert(v);
-        } else {
-            Uses lhs;
-            e.left().visit(lhs);
-            writes.insert(lhs.reads.begin(), lhs.reads.end());
+
+    // Slang separates headers (including patterns, case items, loop steps and
+    // timing controls) from the statements they govern.
+    template<typename T>
+        requires std::derived_from<T, Statement> && requires(const T& s, Uses& u) {
+            s.visitExprs(u);
+            s.visitStmts(u);
         }
-        visitDefault(e);
+    void handle(const T& s) {
+        auto outer = controls;
+        reads.clear();
+        s.visitExprs(*this);
+        if constexpr (std::same_as<T, ForLoopStatement>) {
+            for (auto* var : s.loopVars) {
+                auto& init = locals[var];
+                reads.insert(init.begin(), init.end());
+            }
+        }
+        controls.insert(reads.begin(), reads.end());
+        s.visitStmts(*this);
+        controls = std::move(outer);
+    }
+    void handle(const VariableDeclStatement& s) {
+        auto& deps = locals[&s.symbol];
+        if (auto* init = s.symbol.getInitializer()) {
+            reads.clear();
+            init->visit(*this);
+            deps = controls;
+            deps.insert(reads.begin(), reads.end());
+        }
+    }
+    void handle(const AssignmentExpression& e) {
+        Symbols lhs, outer;
+        outer.swap(reads);
+        auto* saved = std::exchange(targets, &lhs);
+        e.left().visit(*this);
+        targets = nullptr;
+        if (e.timingControl) e.timingControl->visit(*this);
+        e.right().visit(*this);
+        targets = saved;
+        for (auto* w : lhs) {
+            if (e.isNonBlocking()) state.insert(w);
+            if (!dependencies) {
+                writes.insert(w);
+                continue;
+            }
+            auto& deps = locals.contains(w) ? locals.at(w) : (*dependencies)[w];
+            deps.insert(controls.begin(), controls.end());
+            deps.insert(reads.begin(), reads.end());
+        }
+        // A nested assignment also contributes its value to the enclosing expression.
+        outer.merge(reads);
+        reads.swap(outer);
     }
 };
 
@@ -331,8 +394,10 @@ struct Extract {
                 for (auto* b : a->entries) if (!b->isUninstantiated) scan(*b,path);
             } else if (auto* b = s.as_if<GenerateBlockSymbol>()) {
                 if (!b->isUninstantiated) scan(*b,path);
-            } else if (auto* p = s.as_if<ProceduralBlockSymbol>()) p->getBody().visit(u);
-            else if (auto* c = s.as_if<ContinuousAssignSymbol>()) {
+            } else if (auto* p = s.as_if<ProceduralBlockSymbol>()) {
+                u.dependencies = &dependencies;
+                p->getBody().visit(u);
+            } else if (auto* c = s.as_if<ContinuousAssignSymbol>()) {
                 c->getAssignment().visit(u);
                 if (auto* a = c->getAssignment().as_if<AssignmentExpression>()) {
                     if (auto* lhs = a->left().as_if<ValueExpressionBase>())
