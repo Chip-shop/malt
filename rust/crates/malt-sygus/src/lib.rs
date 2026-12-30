@@ -278,9 +278,12 @@ impl Cover<'_> {
             guard: guard.to_vec(),
             test,
         };
-        if self.positive.iter().any(|&f| c.fails(f)) {
-            return;
+        if !self.positive.iter().any(|&f| c.fails(f)) {
+            self.admit(c)
         }
+    }
+    /// Keep the cheapest clause for each set of negative traces it excludes.
+    fn admit(&mut self, c: Clause) {
         let mut hits = vec![0u64; self.negative.len().div_ceil(64)];
         for (i, t) in self.negative.iter().enumerate() {
             if frames(t).any(|f| c.fails(f)) {
@@ -292,6 +295,100 @@ impl Cover<'_> {
         {
             self.best.insert(hits, c);
         }
+    }
+    /// Responses to an event of the cycle before. Where a negative trace
+    /// breaks a test, its previous sample is the event, one fact per column.
+    /// A guard is at most three of those facts such that no positive frame
+    /// breaks the test after them, and no part of the guard achieves that.
+    /// It leaves the source of the test open, which a fact would turn into
+    /// a constant. Positive frames that follow the guard witness it. They
+    /// corroborate the clause if they outweigh it: each of them saves the
+    /// bits of a test that holds by chance, and each symbol costs one.
+    /// Corroborated clauses come first, and smaller guards before larger.
+    fn responses(&self, facts: &[(usize, bool)], tests: &[Word]) -> [Vec<Clause>; 6] {
+        use Word::*;
+        let mut tiers: [Vec<Clause>; 6] = Default::default();
+        let n = facts.len();
+        let positive: Vec<_> = self
+            .positive
+            .iter()
+            .filter_map(|f| Some((*f, f.1?)))
+            .collect();
+        // Sixty-four tests at a time, each a bit of a word.
+        for tests in tests.chunks(64) {
+            let breaks = |f: Frame<'_>| -> u64 {
+                let bit = |(t, w): (usize, &Word)| u64::from(w.value(f) == Some(0)) << t;
+                tests.iter().enumerate().map(bit).sum()
+            };
+            let broken: Vec<u64> = positive.iter().map(|f| breaks(f.0)).collect();
+            let worth = |t: usize| {
+                let kept = broken.iter().filter(|x| *x >> t & 1 == 0).count();
+                -(kept as f64 / broken.len() as f64).log2()
+            };
+            for at in self.negative.iter().flat_map(|t| frames(t)) {
+                let Some(event) = at.1 else { continue };
+                let due = breaks(at);
+                // Positive frames by the facts that their history contradicts:
+                // how many they are, and the tests that they break.
+                let mut groups: HashMap<usize, (u32, u64)> = HashMap::new();
+                for ((_, past), x) in positive.iter().zip(&broken) {
+                    let differ =
+                        |(b, c): (usize, &(usize, bool))| usize::from(past[c.0] != event[c.0]) << b;
+                    let g = groups.entry(facts.iter().enumerate().map(differ).sum());
+                    let g = g.or_default();
+                    *g = (g.0 + 1, g.1 | x)
+                }
+                let after = |s: usize| {
+                    let agree = groups.iter().filter(|(m, _)| *m & s == 0);
+                    agree.fold((0, 0), |a, (_, g)| (a.0 + g.0, a.1 | g.1))
+                };
+                let mut offer = |s: usize, parts: &[u64]| {
+                    let (witnesses, broken) = after(s);
+                    let minimal = parts.iter().fold(due & !broken, |a, x| a & x);
+                    if witnesses == 0 || minimal == 0 {
+                        return broken;
+                    }
+                    let guard: Vec<_> = (0..n)
+                        .filter(|b| s >> b & 1 != 0)
+                        .map(|b| match facts[b] {
+                            (k, true) => (Past(k), event[k] != 0),
+                            (k, false) => (Past(k).bin(Op::Eq, &Constant(event[k].into())), true),
+                        })
+                        .collect();
+                    for (t, test) in tests.iter().enumerate() {
+                        let Bin(_, _, source) = test else { continue };
+                        if minimal >> t & 1 == 0
+                            || guard
+                                .iter()
+                                .any(|(w, _)| matches!(w, Bin(_, a, _) if a == source))
+                        {
+                            continue;
+                        }
+                        let (guard, test) = (guard.clone(), test.clone());
+                        let c = Clause { guard, test };
+                        let weak = f64::from(witnesses) * worth(t) < c.cost() as f64;
+                        tiers[3 * usize::from(weak) + c.guard.len() - 1].push(c)
+                    }
+                    broken
+                };
+                // What one fact and what two facts leave broken, of the
+                // facts that a positive frame has seen.
+                let live: Vec<usize> = (0..n).filter(|b| after(1 << b).0 != 0).collect();
+                let (mut one, mut two) = (vec![0; n], vec![0; n * n]);
+                let none = after(0).1;
+                for (i, &a) in live.iter().enumerate() {
+                    one[a] = offer(1 << a, &[none]);
+                    for (j, &b) in live[..i].iter().enumerate() {
+                        two[a * n + b] = offer(1 << a | 1 << b, &[one[a], one[b]]);
+                        for &c in &live[..j] {
+                            let parts = [two[a * n + b], two[a * n + c], two[b * n + c]];
+                            offer(1 << a | 1 << b | 1 << c, &parts);
+                        }
+                    }
+                }
+            }
+        }
+        tiers
     }
     fn bounds(&mut self, g: &[(Word, bool)], w: &Word) {
         use Word::*;
@@ -479,29 +576,35 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
     }
     // Try payload transport before fitting any sample-dependent constants.
     // With no field metadata a wide word is opaque, including to the
-    // arithmetic and automaton grammars below.
-    for (i, (_, w)) in data.signals.iter().enumerate().filter(|(_, s)| s.1 > 1) {
-        for (j, (_, other)) in data.signals.iter().enumerate() {
-            if w != other || i == j {
-                continue;
-            }
-            for g in &guards {
-                if i < j {
-                    cover.offer(g, Var(i).bin(Op::Eq, &Var(j)));
+    // arithmetic and automaton grammars below. A wire keeps its width.
+    // Only if no such cover exists is an unsigned value compared with one
+    // of another width. A column wider than a sample holds no value, so
+    // it equals nothing but itself.
+    let value = |w: u8| (2..=64).contains(&w);
+    for exact in [true, false] {
+        for (i, (_, w)) in data.signals.iter().enumerate().filter(|(_, s)| s.1 > 1) {
+            for (j, (_, other)) in data.signals.iter().enumerate() {
+                if i == j || (w == other) != exact || !(exact || value(*w) && value(*other)) {
+                    continue;
                 }
-                let pg = g
-                    .iter()
-                    .map(|(v, b)| {
-                        let Var(k) = v else { unreachable!() };
-                        (Past(*k), *b)
-                    })
-                    .collect::<Vec<_>>();
-                cover.offer(&pg, Var(i).bin(Op::Eq, &Past(j)));
+                for g in &guards {
+                    if i < j {
+                        cover.offer(g, Var(i).bin(Op::Eq, &Var(j)));
+                    }
+                    let pg = g
+                        .iter()
+                        .map(|(v, b)| {
+                            let Var(k) = v else { unreachable!() };
+                            (Past(*k), *b)
+                        })
+                        .collect::<Vec<_>>();
+                    cover.offer(&pg, Var(i).bin(Op::Eq, &Past(j)));
+                }
             }
         }
-    }
-    if let Some(cs) = cover.select() {
-        return Some(Rule::Clauses(cs));
+        if let Some(cs) = cover.select() {
+            return Some(Rule::Clauses(cs));
+        }
     }
     let payloads = words.clone();
     words.retain(|w| matches!(w, Var(i) if data.signals[*i].1 <= 8));
@@ -594,6 +697,40 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
     }
     if let Some(cs) = cover.select() {
         return Some(Rule::Clauses(cs));
+    }
+    // An interface answers an event one cycle later: a flag is driven, or
+    // a word carries a value of the event. The answer is read on a
+    // required column, and the event is at most three facts of the cycle
+    // before, over the first sixteen columns that hold a value. Larger
+    // events are tried only where smaller ones do not cover, and events
+    // that are merely witnessed only where no corroborated ones do.
+    let facts: Vec<_> = (data.signals.iter().enumerate())
+        .filter(|(_, s)| s.1 <= 64)
+        .map(|(k, s)| (k, s.1 == 1))
+        .collect();
+    let mut answers = vec![];
+    for (i, (_, w)) in data.signals.iter().enumerate() {
+        if !cover.required.is_empty() && !cover.required.contains(&i) {
+            continue;
+        }
+        if *w == 1 {
+            answers.extend([0, 1].map(|x| Var(i).bin(Op::Eq, &Constant(x))));
+            continue;
+        }
+        for (j, (_, other)) in data.signals.iter().enumerate() {
+            if i == j || value(*w) && value(*other) {
+                answers.push(Var(i).bin(Op::Eq, &Past(j)))
+            }
+        }
+    }
+    for tier in cover.responses(&facts[..facts.len().min(16)], &answers) {
+        if tier.is_empty() {
+            continue;
+        }
+        tier.into_iter().for_each(|c| cover.admit(c));
+        if let Some(cs) = cover.select() {
+            return Some(Rule::Clauses(cs));
+        }
     }
     if words.len() <= 10 {
         let mut terms = words.clone();
