@@ -416,6 +416,122 @@ mod tests {
         assert!(src.read(Some("sample_unit")).is_err());
     }
 
+    fn check_gates(rtl: &str, expected: &[(&str, &[&str])]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("top.sv");
+        std::fs::write(&path, rtl).unwrap();
+        let info = Sources {
+            files: vec![path.display().to_string()],
+            ..Default::default()
+        }
+        .read(Some("top"))
+        .unwrap();
+        let mut gates = info.top().unwrap().gates.clone();
+        gates.sort();
+        let expected: Vec<_> = expected
+            .iter()
+            .flat_map(|(lhs, deps)| deps.iter().map(|rhs| (lhs.to_string(), rhs.to_string())))
+            .collect();
+        assert_eq!(gates, expected);
+    }
+
+    #[test]
+    fn independent_clocked_assignments() {
+        check_gates(
+            "module top(input logic clk, rst, x, y, output logic a, b);
+                always_ff @(posedge clk or posedge rst) begin
+                    a <= x;
+                    b <= y;
+                end
+            endmodule",
+            &[("a", &["clk", "rst", "x"]), ("b", &["clk", "rst", "y"])],
+        );
+    }
+
+    #[test]
+    fn nested_controls_stop_at_their_branches() {
+        check_gates(
+            "module top(input logic en, sel, key, x, y, z, output logic a, b, c);
+                always_comb begin
+                    if (en) case (sel)
+                        key: a = x;
+                        default: a = 0;
+                    endcase
+                    else b = y;
+                    c = z;
+                end
+            endmodule",
+            &[
+                ("a", &["en", "key", "sel", "x"]),
+                ("b", &["en", "y"]),
+                ("c", &["z"]),
+            ],
+        );
+    }
+
+    #[test]
+    fn indexed_targets_read_only_their_selectors() {
+        check_gates(
+            "module top(input logic clk, idx, din, x, y);
+                logic mem[2], b, flag;
+                struct packed {logic [1:0] data;} words[2];
+                always_ff @(posedge clk) begin
+                    mem[idx] <= din;
+                    {words[idx].data[x], flag} <= {din, din};
+                    b <= y;
+                end
+            endmodule",
+            &[
+                ("b", &["clk", "y"]),
+                ("flag", &["clk", "din", "idx", "x"]),
+                ("mem", &["clk", "din", "idx"]),
+                ("words", &["clk", "din", "idx", "x"]),
+            ],
+        );
+    }
+
+    #[test]
+    fn local_temporaries_forward_dependencies() {
+        check_gates(
+            "module top(input logic x, y, output logic a, b);
+                always_comb begin
+                    automatic logic seed = x;
+                    logic tmp;
+                    tmp = seed;
+                    a = tmp;
+                    b = y;
+                end
+            endmodule",
+            &[("a", &["x"]), ("b", &["y"])],
+        );
+    }
+
+    #[test]
+    fn loop_headers_and_events_are_scoped() {
+        check_gates(
+            "module top(input logic clk, start, stop, stride, x, y, input logic items[2]);
+                logic a, b, c, d, e, f, g;
+                initial begin
+                    for (int i = start; i < stop; i = i + stride) a = x;
+                    @(posedge clk) b = y;
+                    while (x) c = 0;
+                    do d = 0; while (y);
+                    repeat (stop) e = 0;
+                    foreach (items[j]) f = 0;
+                    g = 0;
+                end
+            endmodule",
+            &[
+                ("a", &["start", "stop", "stride", "x"]),
+                ("b", &["clk", "y"]),
+                ("c", &["x"]),
+                ("d", &["y"]),
+                ("e", &["stop"]),
+                ("f", &["items"]),
+            ],
+        );
+    }
+
     #[test]
     fn unpacked_aggregate_dependencies() {
         let dir = tempfile::tempdir().unwrap();
