@@ -261,6 +261,7 @@ fn letters(rows: &[Vec<u64>], words: &[Word]) -> Vec<u128> {
 }
 struct Cover<'a> {
     required: &'a [usize],
+    targets_only: bool,
     positive: Vec<Frame<'a>>,
     negative: Vec<&'a [Vec<u64>]>,
     best: HashMap<Vec<u64>, Clause>,
@@ -270,7 +271,7 @@ impl Cover<'_> {
     fn offer(&mut self, guard: &[(Word, bool)], test: Word) {
         if !self.required.is_empty()
             && !test.uses(self.required)
-            && !guard.iter().any(|(w, _)| w.uses(self.required))
+            && (self.targets_only || !guard.iter().any(|(w, _)| w.uses(self.required)))
         {
             return;
         }
@@ -491,6 +492,7 @@ pub struct LazyLearner {
     terms: Vec<(graph::Id, Word)>,
     previous: Option<Rule>,
     required: Vec<usize>,
+    targets_only: bool,
 }
 impl LazyLearner {
     /// Return a training separator, or None if the grammar or budget is exhausted.
@@ -501,13 +503,35 @@ impl LazyLearner {
     /// Restrict each guarded clause to mention at least one selected column.
     /// An empty list leaves the grammar unrestricted. Machine search is unchanged.
     pub fn learn_with_columns(&mut self, data: &Examples, required: &[usize]) -> Option<Rule> {
+        self.learn_filtered(data, required, false)
+    }
+
+    /// Learn a separator where every clause's consequence involves a target.
+    /// Other columns remain available as guards and comparison sources.
+    pub fn learn_for_targets(&mut self, data: &Examples, targets: &[usize]) -> Option<Rule> {
+        if targets.is_empty() {
+            return None;
+        }
+        self.learn_filtered(data, targets, true)
+    }
+
+    fn learn_filtered(
+        &mut self,
+        data: &Examples,
+        required: &[usize],
+        targets_only: bool,
+    ) -> Option<Rule> {
         if !data.traces.iter().any(|t| !t.0) || !data.traces.iter().any(|t| t.0) {
             return None;
         }
-        if self.signals != data.signals || self.required != required {
+        if self.signals != data.signals
+            || self.required != required
+            || self.targets_only != targets_only
+        {
             *self = Self {
                 signals: data.signals.clone(),
                 required: required.to_vec(),
+                targets_only,
                 ..Default::default()
             };
         }
@@ -544,6 +568,7 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
     use Word::*;
     let mut cover = Cover {
         required: &learner.required,
+        targets_only: learner.targets_only,
         positive: data
             .traces
             .iter()
@@ -672,7 +697,13 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
             for x in [true, false] {
                 for y in [true, false] {
                     let g = vec![(a.clone(), x), (b.clone(), y)];
-                    cover.offer(&g, Constant(0));
+                    if cover.targets_only {
+                        // Forbid the pair by constraining either flag under the other.
+                        cover.offer(&g[..1], b.bin(Op::Eq, &Constant(u128::from(!y))));
+                        cover.offer(&g[1..], a.bin(Op::Eq, &Constant(u128::from(!x))));
+                    } else {
+                        cover.offer(&g, Constant(0));
+                    }
                     if flags.len() <= 8 {
                         guards.push(g)
                     }
@@ -809,6 +840,22 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
             return Some(Rule::Clauses(cs));
         }
     }
+    // Only predicates selected by transition or rejection masks affect a machine.
+    let uses_target = |predicates: &[Word], machine: &Machine| {
+        if !cover.targets_only {
+            return true;
+        }
+        let used = machine
+            .edges
+            .iter()
+            .flatten()
+            .flatten()
+            .fold(0, |mask, cube| mask | cube.mask);
+        predicates
+            .iter()
+            .enumerate()
+            .any(|(i, w)| used >> i & 1 != 0 && w.uses(cover.required))
+    };
     // A relational bit can replace several cubes (e.g. phase equality).
     // Reuse the small-alphabet search before widening to masked words.
     if payloads.is_empty()
@@ -820,7 +867,7 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
     {
         use malt_automaton::predicates::{Atom, fit};
         if let Ok(m) = fit(&vec![1; flags.len()], &data.traces, 5) {
-            let predicates = m
+            let predicates: Vec<_> = m
                 .atoms
                 .into_iter()
                 .map(|a| match a {
@@ -829,7 +876,9 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
                     _ => unreachable!(),
                 })
                 .collect();
-            return Some(Rule::Automaton(predicates, m.machine));
+            if uses_target(&predicates, &m.machine) {
+                return Some(Rule::Automaton(predicates, m.machine));
+            }
         }
     }
     let mut predicates = flags;
@@ -856,7 +905,9 @@ fn synthesize(data: &Examples, learner: &mut LazyLearner) -> Option<Rule> {
             .collect();
         if let Ok(mut m) = malt_automaton::learn(&samples, predicates.len(), Options::default()) {
             m.prefer_set(&samples);
-            return Some(Rule::Automaton(predicates, m));
+            if uses_target(&predicates, &m) {
+                return Some(Rule::Automaton(predicates, m));
+            }
         }
     }
     None

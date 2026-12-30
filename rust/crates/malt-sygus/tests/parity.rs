@@ -208,6 +208,13 @@ fn an_event_of_three_facts_is_answered_one_cycle_later() {
         (event(Some(true)), size(5)),
     ];
     assert_eq!(learned, expected);
+    let targeted = LazyLearner::default()
+        .learn_for_targets(&data, &[0, 1])
+        .unwrap();
+    assert_eq!(
+        facts(targeted, &data.signals),
+        facts(rule.clone(), &data.signals)
+    );
     // Runs that the learner has not seen, with other payloads.
     let fresh = answered((0..64).map(|_| command(&mut seed, Some(3))).collect());
     assert!(rule.accepts(&fresh));
@@ -233,4 +240,83 @@ fn a_single_flag_still_guards_a_transport() {
         facts(rule, &data.signals),
         ["!p0 || 128'($unsigned(s1)) == 128'($unsigned(p2))"]
     );
+}
+
+#[test]
+fn target_in_a_past_guard_is_insufficient() {
+    use malt_sygus::{Rule, Word::*};
+    // Both target && !env |=> env and start |=> target fit the samples.
+    let data = Examples::parse(
+        "signals 3 target 1 env 1 start 1
+         trace + 2 1 0 1  1 1 0
+         trace + 2 1 0 0  0 1 1
+         trace + 2 0 0 1  1 0 0
+         trace + 2 1 1 1  1 0 1
+         trace + 2 0 1 0  0 0 0
+         trace - 2 1 0 1  0 0 0",
+    )
+    .unwrap();
+    let mut learner = LazyLearner::default();
+    let old = learner.learn_with_columns(&data, &[0]).unwrap();
+    let next = learner.learn_for_targets(&data, &[0]).unwrap();
+    let legal = [vec![1, 0, 1], vec![1, 0, 0]];
+    assert!(!old.accepts(&legal));
+    assert!(next.accepts(&legal));
+    let Rule::Clauses(cs) = next else { panic!() };
+    assert_eq!(cs.len(), 1);
+    assert_eq!(
+        cs[0].test,
+        Bin(malt_ir::Op::Eq, Var(0).into(), Constant(1).into())
+    );
+}
+
+#[test]
+fn flag_implication_can_constrain_either_port() {
+    use malt_sygus::{Rule, Word::*};
+    let data =
+        Examples::parse("signals 2 valid_in 1 valid_out 1 trace + 3 0 0 0 1 1 1 trace - 1 1 0")
+            .unwrap();
+    let mut learner = LazyLearner::default();
+    for (target, guard, value) in [(0, (Var(1), false), 0), (1, (Var(0), true), 1)] {
+        let Rule::Clauses(cs) = learner.learn_for_targets(&data, &[target]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].guard, [guard]);
+        assert_eq!(
+            cs[0].test,
+            Bin(malt_ir::Op::Eq, Var(target).into(), Constant(value).into())
+        );
+    }
+}
+
+#[test]
+fn local_invariants_remain_available_outside_target_mode() {
+    let data = Examples::parse("signals 2 port 1 local 1 trace + 2 0 0 1 0 trace - 1 1 1").unwrap();
+    let mut learner = LazyLearner::default();
+    let local = learner.learn(&data).unwrap();
+    assert!(!local.accepts(&[vec![0, 1]]));
+    assert!(
+        !learner
+            .learn_with_columns(&data, &[1])
+            .unwrap()
+            .accepts(&[vec![0, 1]])
+    );
+    assert!(learner.learn_for_targets(&data, &[]).is_none());
+}
+
+#[test]
+fn machine_must_use_a_target() {
+    // Every adjacent pair in the negative trace also occurs in a positive trace.
+    let data = Examples::parse(
+        "signals 2 flag 1 idle 1
+         trace + 3 1 0 1 0 0 0
+         trace + 3 0 0 1 0 1 0
+         trace - 3 1 0 1 0 1 0",
+    )
+    .unwrap();
+    let mut learner = LazyLearner::default();
+    let rule = learner.learn_for_targets(&data, &[0]).unwrap();
+    assert!(matches!(rule, malt_sygus::Rule::Automaton(..)));
+    assert!(learner.learn_for_targets(&data, &[1]).is_none());
 }

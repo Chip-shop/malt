@@ -85,36 +85,73 @@ static bool signal(const Symbol* s) {
 }
 
 using Symbols = std::set<const Symbol*>;
+struct Dependencies {
+    Symbols comb, clocked;
+};
 struct Uses : ASTVisitor<Uses, VisitFlags::AllGood> {
     Symbols reads, writes, state, controls;
-    Symbols* targets = nullptr;
+    Symbols structural, reset_guard;
+    bool clocked = false;
+    unsigned depth = 0;
     std::map<const Symbol*, Symbols> locals;
-    std::map<const Symbol*, Symbols>* dependencies = nullptr;
+    std::map<const Symbol*, Dependencies>* dependencies = nullptr;
     std::vector<std::pair<const Symbol*, uint64_t>> indexes;
 
     void handle(const ValueExpressionBase& e) {
-        if (targets) targets->insert(&e.symbol);
-        else if (auto it = locals.find(&e.symbol); it != locals.end())
+        if (auto it = locals.find(&e.symbol); it != locals.end())
             reads.insert(it->second.begin(), it->second.end());
         else reads.insert(&e.symbol);
     }
-    // Only the base of a select inherits the enclosing lvalue context.
-    void handle(const ElementSelectExpression& e) {
+    void record_index(const ElementSelectExpression& e) {
         if (auto* v = e.selector().getSymbolReference()) {
             if (auto* t = e.value().type->getCanonicalType().as_if<PackedArrayType>())
                 indexes.emplace_back(v, t->range.width());
         }
-        e.value().visit(*this);
-        auto* saved = std::exchange(targets, nullptr);
-        e.selector().visit(*this);
-        targets = saved;
     }
-    void handle(const RangeSelectExpression& e) {
-        e.value().visit(*this);
-        auto* saved = std::exchange(targets, nullptr);
-        e.left().visit(*this);
-        e.right().visit(*this);
-        targets = saved;
+    void handle(const ElementSelectExpression& e) {
+        record_index(e);
+        visitDefault(e);
+    }
+    void collect_lhs(const Expression& e, Symbols& targets, Symbols& index_reads) {
+        auto collect = [&](const Expression& base) { collect_lhs(base, targets, index_reads); };
+        auto index = [&](const Expression& expr) {
+            index_reads.swap(reads);
+            expr.visit(*this);
+            index_reads.swap(reads);
+        };
+        if (auto* v = e.as_if<ValueExpressionBase>())
+            targets.insert(&v->symbol);
+        else if (auto* m = e.as_if<MemberAccessExpression>())
+            collect(m->value());
+        else if (auto* sel = e.as_if<ElementSelectExpression>()) {
+            record_index(*sel);
+            collect(sel->value());
+            index(sel->selector());
+        } else if (auto* range = e.as_if<RangeSelectExpression>()) {
+            collect(range->value());
+            index(range->left());
+            index(range->right());
+        } else if (auto* cat = e.as_if<ConcatenationExpression>()) {
+            for (auto* part : cat->operands()) collect(*part);
+        } else if (auto* conv = e.as_if<ConversionExpression>())
+            collect(conv->operand());
+        else if (e.kind == ExpressionKind::SimpleAssignmentPattern ||
+                 e.kind == ExpressionKind::StructuredAssignmentPattern ||
+                 e.kind == ExpressionKind::ReplicatedAssignmentPattern) {
+            for (auto* part : static_cast<const AssignmentPatternExpressionBase&>(e).elements())
+                collect(*part);
+        }
+    }
+    void handle(const SignalEventControl& event) {
+        if (event.edge != EdgeKind::None) {
+            clocked = true;
+            Symbols outer;
+            outer.swap(reads);
+            event.expr.visit(*this);
+            structural.insert(reads.begin(), reads.end());
+            reads.merge(outer);
+        } else event.expr.visit(*this);
+        if (event.iffCondition) event.iffCondition->visit(*this);
     }
     void handle(const ConcurrentAssertionStatement&) {}
     void handle(const ImmediateAssertionStatement&) {}
@@ -128,6 +165,7 @@ struct Uses : ASTVisitor<Uses, VisitFlags::AllGood> {
         }
     void handle(const T& s) {
         auto outer = controls;
+        bool was_clocked = clocked;
         reads.clear();
         s.visitExprs(*this);
         if constexpr (std::same_as<T, ForLoopStatement>) {
@@ -136,8 +174,17 @@ struct Uses : ASTVisitor<Uses, VisitFlags::AllGood> {
                 reads.insert(init.begin(), init.end());
             }
         }
+        if constexpr (std::same_as<T, ConditionalStatement>) {
+            if (clocked && depth == 0) reset_guard = reads;
+        }
         controls.insert(reads.begin(), reads.end());
+        if constexpr (!std::same_as<T, TimedStatement>) ++depth;
         s.visitStmts(*this);
+        if constexpr (!std::same_as<T, TimedStatement>) --depth;
+        if constexpr (std::same_as<T, ConditionalStatement>) {
+            if (depth == 0) reset_guard.clear();
+        }
+        clocked = was_clocked;
         controls = std::move(outer);
     }
     void handle(const VariableDeclStatement& s) {
@@ -150,21 +197,24 @@ struct Uses : ASTVisitor<Uses, VisitFlags::AllGood> {
         }
     }
     void handle(const AssignmentExpression& e) {
-        Symbols lhs, outer;
+        Symbols lhs, outer, index_reads;
         outer.swap(reads);
-        auto* saved = std::exchange(targets, &lhs);
-        e.left().visit(*this);
-        targets = nullptr;
+        collect_lhs(e.left(), lhs, index_reads);
         if (e.timingControl) e.timingControl->visit(*this);
         e.right().visit(*this);
-        targets = saved;
+        bool registered = clocked && e.isNonBlocking();
+        // A top-level branch loading a constant is a synchronous reset candidate.
+        if (registered && depth == 1 && std::none_of(reads.begin(), reads.end(), signal))
+            structural.insert(reset_guard.begin(), reset_guard.end());
+        reads.merge(index_reads);
         for (auto* w : lhs) {
-            if (e.isNonBlocking()) state.insert(w);
+            if (registered) state.insert(w);
             if (!dependencies) {
                 writes.insert(w);
                 continue;
             }
-            auto& deps = locals.contains(w) ? locals.at(w) : (*dependencies)[w];
+            auto& deps = locals.contains(w) ? locals.at(w) :
+                         registered ? (*dependencies)[w].clocked : (*dependencies)[w].comb;
             deps.insert(controls.begin(), controls.end());
             deps.insert(reads.begin(), reads.end());
         }
@@ -176,13 +226,30 @@ struct Uses : ASTVisitor<Uses, VisitFlags::AllGood> {
 
 struct Properties : ASTVisitor<Properties, VisitFlags::Statements> {
     std::map<string, Symbols> refs;
+    string prefix;
+    size_t module_prefix;
+    void handle(const GenerateBlockSymbol& b) {
+        if (b.isUninstantiated) return;
+        auto outer = prefix;
+        prefix = b.getHierarchicalPath().substr(module_prefix) + ".";
+        visitDefault(b);
+        prefix = std::move(outer);
+    }
+    void handle(const BlockStatement& b) {
+        auto outer = prefix;
+        // Slang also wraps a labeled assertion in its own statement block.
+        if (b.blockSymbol && !b.blockSymbol->name.empty() && b.syntax != b.body.syntax)
+            prefix += string(b.blockSymbol->name) + ".";
+        visitDefault(b);
+        prefix = std::move(outer);
+    }
     void handle(const InstanceSymbol&) {}
     template<typename T>
     void collect(const T& s) {
         string label;
         if (s.assertionKind != AssertionKind::Assume) {
             if (s.assertionKind != AssertionKind::Assert || !s.syntax || !s.syntax->label) return;
-            label = s.syntax->label->name.valueText();
+            label = prefix + string(s.syntax->label->name.valueText());
         }
         Uses u;
         s.visitExprs(u);
@@ -196,7 +263,7 @@ struct Extract {
     Compilation& comp;
     Result& out;
     string root_prefix;
-    std::map<const Symbol*, Symbols> dependencies;
+    std::map<const Symbol*, Dependencies> dependencies;
     std::map<const Symbol*, std::set<string>> drivers;
     std::map<std::pair<string,string>, Symbols> inputs;
 
@@ -301,7 +368,7 @@ struct Extract {
         }
         return result;
     }
-    std::vector<const ValueSymbol*> vars;
+    std::map<string, std::vector<const ValueSymbol*>> vars;
     Symbols state, combinational;
     std::set<std::pair<const Symbol*, uint64_t>> indexes;
 
@@ -309,6 +376,7 @@ struct Extract {
         string path = top ? "" : inst.getHierarchicalPath().substr(root_prefix.size());
         out.add("instance", path, inst.getDefinition().name);
         Properties props;
+        props.module_prefix = inst.getHierarchicalPath().size() + 1;
         inst.body.visit(props);
         for (auto& [label, refs] : props.refs) {
             if (label.empty()) out.add("assume", path, "");
@@ -350,16 +418,20 @@ struct Extract {
                 for (auto* s : u.writes) {
                     if (!signal(s)) continue;
                     drivers[s].insert(path);
+                    auto& deps = dependencies[s].comb;
+                    deps.insert(u.reads.begin(), u.reads.end());
+                    if (port->internalSymbol) deps.insert(port->internalSymbol);
                     string rel;
                     if (relative(s, rel))
                         out.add("output", path, rel, path + "." + string(p->name));
                 }
             }
         }
-        size_t start = vars.size();
         scan(inst.body, path);
-        for (size_t i = start; i < vars.size(); ++i) {
-            auto* v = vars[i];
+    }
+
+    void emit(const string& path, const std::vector<const ValueSymbol*>& values) {
+        for (auto* v : values) {
             string name;
             if (!relative(v, name)) continue;
             auto& t = v->getType().getCanonicalType();
@@ -375,13 +447,17 @@ struct Extract {
                     if (v == sym) out.add("index", path, name, "", t.getBitWidth(), len);
                 if (combinational.contains(v)) out.add("comb", path, name);
             }
-            for (auto* dep : dependencies[v]) {
-                string rel;
-                if (dep != v && signal(dep) && relative(dep, rel))
-                    out.add("gate", path, name, rel);
+            auto& deps = dependencies[v];
+            for (auto* group : {&deps.comb, &deps.clocked}) {
+                for (auto* dep : *group) {
+                    string rel;
+                    if (dep == v || !signal(dep) || !relative(dep, rel)) continue;
+                    bool comb = group == &deps.comb;
+                    out.add(comb ? "comb_gate" : "clocked_gate", path, name, rel);
+                    if (comb || !deps.comb.contains(dep)) out.add("gate", path, name, rel);
+                }
             }
         }
-        vars.resize(start);
     }
 
     void scan(const Scope& scope, const string& path) {
@@ -395,8 +471,15 @@ struct Extract {
             } else if (auto* b = s.as_if<GenerateBlockSymbol>()) {
                 if (!b->isUninstantiated) scan(*b,path);
             } else if (auto* p = s.as_if<ProceduralBlockSymbol>()) {
+                if (p->procedureKind == ProceduralBlockKind::Initial ||
+                    p->procedureKind == ProceduralBlockKind::Final) continue;
+                u.clocked = p->procedureKind == ProceduralBlockKind::AlwaysFF;
                 u.dependencies = &dependencies;
                 p->getBody().visit(u);
+                for (auto* control : u.structural) {
+                    string rel;
+                    if (signal(control) && relative(control, rel)) out.add("control", path, rel);
+                }
             } else if (auto* c = s.as_if<ContinuousAssignSymbol>()) {
                 c->getAssignment().visit(u);
                 if (auto* a = c->getAssignment().as_if<AssignmentExpression>()) {
@@ -416,7 +499,7 @@ struct Extract {
                 }
                 auto& t = value.getType();
                 if (!s.name.empty()) {
-                    vars.push_back(&value);
+                    vars[path].push_back(&value);
                     if (t.isIntegral()) {
                         auto kind = attr(s);
                         out.add("variable", path, s.name, kind, t.getBitWidth(), t.isSigned());
@@ -426,15 +509,18 @@ struct Extract {
             state.insert(u.state.begin(), u.state.end());
             indexes.insert(u.indexes.begin(), u.indexes.end());
             for (auto* w : u.writes)
-                dependencies[w].insert(u.reads.begin(), u.reads.end());
+                dependencies[w].comb.insert(u.reads.begin(), u.reads.end());
         }
     }
     void resolve() {
+        for (auto& [path, values] : vars) emit(path, values);
         for (auto& [key, pending] : inputs) {
             for (auto* v : pending) {
                 string rel;
-                if (signal(v) && relative(v, rel))
+                if (signal(v) && relative(v, rel)) {
                     out.add("gate", key.first, key.first + "." + key.second, rel);
+                    out.add("comb_gate", key.first, key.first + "." + key.second, rel);
+                }
             }
             Symbols seen;
             std::set<string> paths;
@@ -443,7 +529,9 @@ struct Extract {
                 pending.erase(s);
                 if (!seen.insert(s).second) continue;
                 for (auto& path : drivers[s]) paths.insert(path);
-                for (auto* dep : dependencies[s]) pending.insert(dep);
+                auto& deps = dependencies[s];
+                pending.insert(deps.comb.begin(), deps.comb.end());
+                pending.insert(deps.clocked.begin(), deps.clocked.end());
             }
             for (auto& path : paths)
                 if (path != key.first) out.add("driver", key.first, key.second, path);

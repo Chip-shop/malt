@@ -78,7 +78,12 @@ pub struct ElaboratedInstance {
     /// Relative hierarchical name, packed width, outer dimension.
     pub state: Vec<(String, u64, u64)>,
     pub indexes: Vec<(String, u64, u64)>,
+    /// All (target, source) pairs in top-relative paths.
     pub gates: Vec<(String, String)>,
+    pub comb_gates: Vec<(String, String)>,
+    pub clocked_gates: Vec<(String, String)>,
+    /// Edge triggers and outer clocked branch controls, relative to the top.
+    pub controls: Vec<String>,
     pub free_regs: BTreeMap<String, (String, u64)>,
     pub variables: BTreeMap<String, (u64, bool)>,
     pub parameters: BTreeMap<String, String>,
@@ -274,6 +279,9 @@ impl Sources {
                         "output" => inst.outputs.push((name, value)),
                         "comb" => inst.combinational.push(name),
                         "gate" => inst.gates.push((name, value)),
+                        "comb_gate" => inst.comb_gates.push((name, value)),
+                        "clocked_gate" => inst.clocked_gates.push((name, value)),
+                        "control" => inst.controls.push(name),
                         "assume" => inst.has_assume = true,
                         "fixed" => inst.ports.last_mut().ok_or("missing fixed port")?.fixed = true,
                         "port" => inst.ports.push(Port {
@@ -331,6 +339,8 @@ impl Sources {
             }
         }
         for i in result.instances.values_mut() {
+            i.controls.sort();
+            i.controls.dedup();
             for p in &mut i.ports {
                 p.slices.sort_by_key(|s| s.lsb)
             }
@@ -416,23 +426,130 @@ mod tests {
         assert!(src.read(Some("sample_unit")).is_err());
     }
 
-    fn check_gates(rtl: &str, expected: &[(&str, &[&str])]) {
+    fn elaborate(rtl: &str) -> ModuleInfo {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("top.sv");
         std::fs::write(&path, rtl).unwrap();
-        let info = Sources {
+        Sources {
             files: vec![path.display().to_string()],
             ..Default::default()
         }
         .read(Some("top"))
-        .unwrap();
-        let mut gates = info.top().unwrap().gates.clone();
+        .unwrap()
+    }
+
+    fn check_gates(rtl: &str, expected: &[(&str, &[&str])]) {
+        let mut gates = elaborate(rtl).top().unwrap().gates.clone();
         gates.sort();
         let expected: Vec<_> = expected
             .iter()
             .flat_map(|(lhs, deps)| deps.iter().map(|rhs| (lhs.to_string(), rhs.to_string())))
             .collect();
         assert_eq!(gates, expected);
+    }
+
+    #[test]
+    fn clocked_feedback_and_controls() {
+        let info = elaborate(
+            "module top(input logic hclk, arst_ni, clear, sel, rf);
+                logic wb, fwd, sample, startup;
+                wire alu_out = ~fwd;
+                always_comb fwd = sel ? wb : rf;
+                always_ff @(posedge hclk or negedge arst_ni)
+                    if (!arst_ni) wb <= 0; else wb <= alu_out;
+                always @(posedge hclk) begin
+                    if (clear) sample <= 0; else sample <= rf;
+                end
+                initial startup = rf;
+                final startup = sel;
+            endmodule",
+        );
+        let top = info.top().unwrap();
+        assert_eq!(top.controls, ["arst_ni", "clear", "hclk"]);
+        assert!(top.comb_gates.contains(&("fwd".into(), "wb".into())));
+        assert!(top.comb_gates.contains(&("alu_out".into(), "fwd".into())));
+        let feedback = ("wb".into(), "alu_out".into());
+        assert!(top.clocked_gates.contains(&feedback));
+        assert!(!top.comb_gates.contains(&feedback));
+        assert!(!top.gates.iter().any(|(lhs, _)| lhs == "startup"));
+        let mut union = top.comb_gates.clone();
+        union.extend_from_slice(&top.clocked_gates);
+        union.sort();
+        let mut gates = top.gates.clone();
+        gates.sort();
+        assert_eq!(gates, union);
+    }
+
+    #[test]
+    fn aggregate_writes_and_output_selectors() {
+        let info = elaborate(
+            "module leaf(output logic q); assign q = 1; endmodule
+            module top(input logic clk, idx, x, d, input logic [1:0] y);
+                typedef struct packed {logic field;} item;
+                item s;
+                item [1:0] arr; item sink[2];
+                logic a, b;
+                always_ff @(posedge clk) begin
+                    s.field <= x;
+                    {a,b} <= y;
+                    arr[idx].field <= d;
+                end
+                leaf u(.q(sink[1].field));
+            endmodule",
+        );
+        let top = info.top().unwrap();
+        for (lhs, rhs) in [
+            ("s", "x"),
+            ("a", "y"),
+            ("b", "y"),
+            ("arr", "d"),
+            ("arr", "idx"),
+        ] {
+            assert!(top.state.iter().any(|(name, _, _)| name == lhs));
+            assert!(top.clocked_gates.contains(&(lhs.into(), rhs.into())));
+        }
+        assert!(!top.gates.iter().any(|(lhs, _)| lhs == "idx"));
+        assert_eq!(info.instances["u"].outputs, [("sink".into(), "u.q".into())]);
+        assert!(top.comb_gates.contains(&("sink".into(), "u.q".into())));
+    }
+
+    #[test]
+    fn generated_properties_and_hierarchical_writes() {
+        let info = elaborate(
+            "module child(input logic clk);
+                wire w;
+                if (0) begin : dead
+                    assume property (@(posedge clk) w);
+                    bogus: assert property (@(posedge clk) w);
+                end
+                for (genvar i=0; i<2; i++) begin : gen
+                    p: assert property (@(posedge clk) w);
+                    always_comb begin : checks
+                        q: assert(w);
+                    end
+                end
+            endmodule
+            module top(input logic clk, x);
+                child u_child(clk);
+                assign u_child.w = x;
+            endmodule",
+        );
+        let child = &info.instances["u_child"];
+        assert!(!child.has_assume);
+        assert_eq!(child.references.len(), 4);
+        for i in 0..2 {
+            for label in ["p", "checks.q"] {
+                assert!(
+                    child.references[&format!("gen[{i}].{label}")].contains(&"u_child.w".into())
+                );
+            }
+        }
+        assert!(child.comb_gates.contains(&("u_child.w".into(), "x".into())));
+        assert!(
+            child
+                .comb_gates
+                .contains(&("u_child.clk".into(), "clk".into()))
+        );
     }
 
     #[test]
@@ -511,7 +628,7 @@ mod tests {
         check_gates(
             "module top(input logic clk, start, stop, stride, x, y, input logic items[2]);
                 logic a, b, c, d, e, f, g;
-                initial begin
+                always begin
                     for (int i = start; i < stop; i = i + stride) a = x;
                     @(posedge clk) b = y;
                     while (x) c = 0;
